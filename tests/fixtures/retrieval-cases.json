@@ -1,0 +1,46 @@
+{
+  "queryCases": [
+    {
+      "query": "Find INV-2024-001 in the report",
+      "expected": {
+        "queryType": "exact_identifier",
+        "useExactChannel": true,
+        "exactTerms": ["INV-2024-001"],
+        "reason": "exact_identifier_pattern"
+      }
+    },
+    {
+      "query": "COVID-19 cases",
+      "expected": {
+        "queryType": "semantic",
+        "useExactChannel": false,
+        "exactTerms": [],
+        "reason": "default_semantic"
+      }
+    },
+    {
+      "query": "What is the refund policy?",
+      "expected": {
+        "queryType": "semantic",
+        "useExactChannel": false,
+        "exactTerms": [],
+        "reason": "default_semantic"
+      }
+    }
+  ],
+  "rrfCase": {
+    "lists": {
+      "dense": [
+        { "chunkId": "a", "score": 0.9 },
+        { "chunkId": "b", "score": 0.8 }
+      ],
+      "lexical": [
+        { "chunkId": "b", "score": 5.0 },
+        { "chunkId": "c", "score": 3.0 }
+      ]
+    },
+    "k": 60,
+    "expectedOrder": ["b", "a", "c"],
+    "expectedTopScore": 0.03252247488101534
+  }
+}

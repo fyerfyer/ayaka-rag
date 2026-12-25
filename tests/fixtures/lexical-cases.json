@@ -1,0 +1,37 @@
+{
+  "textCases": [
+    {
+      "input": "GraphRAG-based, A100 (2023)!!",
+      "expected": "graphrag based a100 2023"
+    },
+    {
+      "input": "知识图谱",
+      "expected": "知识 识图 图谱"
+    },
+    {
+      "input": "GraphRAG社区检测",
+      "expected": "graphrag 社区 区检 检测"
+    },
+    {
+      "input": "图",
+      "expected": "图"
+    }
+  ],
+  "queryCases": [
+    {
+      "query": "What is the graph graph? the",
+      "stopwords": ["what", "is", "the"],
+      "expected": ["graph"]
+    },
+    {
+      "query": "GraphRAG community GRAPHRAG",
+      "stopwords": [],
+      "expected": ["graphrag", "community"]
+    },
+    {
+      "query": "知识知识",
+      "stopwords": [],
+      "expected": ["知识", "识知"]
+    }
+  ]
+}
