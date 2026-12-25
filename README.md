@@ -1,5 +1,7 @@
 # ayaka-rag
 
+[![CI](https://github.com/fyerfyer/ayaka-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/fyerfyer/ayaka-rag/actions/workflows/ci.yml)
+
 Evidence-first minimal TypeScript retrieval library (Slice 1a).
 
 - Default parser: MinerU HTTP (`MinerUAdapter`)
@@ -47,15 +49,29 @@ const rag = await Rag.open(
 );
 ```
 
+## CI/CD
+
+- `.github/workflows/ci.yml` is the authoritative quality gate on pushes to `main`, pull requests,
+  and manual dispatch: Node `22.x` + `24.x` matrix on `ubuntu-latest`, frozen pnpm install,
+  typecheck, lint, tests, build, and package verification.
+- `.github/workflows/release.yml` runs on `v*` tags (or manual dispatch for a dry run): it
+  re-verifies the package, packs the npm tarball as an artifact, and creates a GitHub Release
+  attached to the tarball. Publishing to npm is intentionally not enabled yet.
+- `./scripts/check.sh` remains a local convenience shortcut; it is not the CI gate.
+
 ## Scripts
 
 ```bash
-pnpm install --frozen-lockfile   # 当前锁文件为 pnpm-lock.yaml
-npm run typecheck
-npm run lint
-npm test
-npm run build
-node scripts/verify-package.mjs
+pnpm install --frozen-lockfile   # lockfile: pnpm-lock.yaml
+pnpm typecheck
+pnpm lint
+pnpm test
+pnpm build
+pnpm verify:package
 ./scripts/check.sh
-AYAKA_INTEGRATION=1 npm run test:integration   # optional, requires local MinerU/Qdrant/embedding
+AYAKA_INTEGRATION=1 pnpm test:integration   # optional, requires local MinerU/Qdrant/embedding
 ```
+
+## License
+
+MIT
