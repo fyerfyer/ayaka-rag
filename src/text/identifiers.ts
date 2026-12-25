@@ -1,0 +1,203 @@
+import { isIP } from "node:net";
+import { InvalidArgumentError } from "../errors.js";
+
+export interface ExactIdentifierOptions {
+  maxTerms?: number;
+}
+
+export type ExactIdentifierKind =
+  | "url"
+  | "doi"
+  | "uuid"
+  | "email"
+  | "ipv4"
+  | "separated_code"
+  | "compact_code";
+
+export interface ExactIdentifierMatch {
+  value: string;
+  kind: ExactIdentifierKind;
+  strong: boolean;
+}
+
+interface RawIdentifierMatch {
+  value: string;
+  index: number;
+  end: number;
+  kind: ExactIdentifierKind;
+  strong: boolean;
+}
+
+const DEFAULT_MAX_TERMS = 4;
+
+const URL_RE = /https?:\/\/[^\s<>"'\x60]+/gi;
+const DOI_RE = /(?<![A-Za-z0-9])10\.\d{4,9}\/[^\s"'<>]+/g;
+const UUID_RE =
+  /(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])/g;
+const EMAIL_RE =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])/g;
+const IPV4_RE = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g;
+const SEPARATED_CODE_RE =
+  /(?<![A-Za-z0-9_-])[A-Z]{2,}(?:[-_][A-Z0-9]{3,})(?:[-_][A-Z0-9]{2,})*(?![A-Za-z0-9_-])/g;
+const COMPACT_CODE_RE = /(?<![A-Za-z0-9_-])[A-Za-z0-9]{5,}(?![A-Za-z0-9_-])/g;
+const PERIOD_PREFIX_RE = /^(?:FY|CY|Q|H|MONTH|WEEK|YEAR|PRE|BEGINNING|OF|IN)\d/i;
+const SIMPLE_CUE_RE =
+  /\b(?:identifiers?|ids?|codes?|uuid|guid|doi|urls?|links?|isbn|issn|arxiv|accession|serials?|tickets?)\b/i;
+const PHRASE_CUE_RE =
+  /\b(?:reference|document|form)\s+(?:numbers?|nos?)\b|\b(?:reference|document|form)\s*#/i;
+
+function countChar(value: string, char: string): number {
+  let count = 0;
+  for (const current of value) {
+    if (current === char) count += 1;
+  }
+  return count;
+}
+
+function trimTrailingPunctuation(value: string): string {
+  let result = value;
+  while (result.length > 0) {
+    const last = result[result.length - 1] ?? "";
+    if (".,;:!?\x60".includes(last)) {
+      result = result.slice(0, -1);
+      continue;
+    }
+    if (last === ")" || last === "]" || last === "}") {
+      const opener = last === ")" ? "(" : last === "]" ? "[" : "{";
+      if (countChar(result, last) > countChar(result, opener)) {
+        result = result.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return result;
+}
+
+function hasPeriodPrefix(value: string): boolean {
+  return PERIOD_PREFIX_RE.test(value.replace(/[-_]/g, ""));
+}
+
+export function hasIdentifierCue(text: string): boolean {
+  return SIMPLE_CUE_RE.test(text) || PHRASE_CUE_RE.test(text);
+}
+
+function overlapsAccepted(accepted: RawIdentifierMatch[], start: number, end: number): boolean {
+  return accepted.some((match) => start < match.end && end > match.index);
+}
+
+function collectPattern(
+  text: string,
+  pattern: RegExp,
+  accepted: RawIdentifierMatch[],
+  build: (raw: string) => Omit<RawIdentifierMatch, "index" | "end"> | null,
+): void {
+  for (const match of text.matchAll(pattern)) {
+    const raw = match[0];
+    const start = match.index ?? 0;
+    const built = build(raw);
+    if (built === null) continue;
+    const end = start + built.value.length;
+    if (built.value.length === 0) continue;
+    if (overlapsAccepted(accepted, start, end)) continue;
+    accepted.push({ ...built, index: start, end });
+  }
+}
+
+function findIdentifierMatches(text: string): RawIdentifierMatch[] {
+  const accepted: RawIdentifierMatch[] = [];
+
+  collectPattern(text, URL_RE, accepted, (raw) => {
+    const cleaned = trimTrailingPunctuation(raw);
+    if (cleaned.length === 0) return null;
+    try {
+      const parsed = new URL(cleaned);
+      if (
+        (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+        !parsed.hostname.includes(".")
+      ) {
+        return null;
+      }
+      return { value: cleaned, kind: "url", strong: true };
+    } catch {
+      return null;
+    }
+  });
+
+  collectPattern(text, DOI_RE, accepted, (raw) => {
+    const cleaned = trimTrailingPunctuation(raw);
+    const slash = cleaned.indexOf("/");
+    if (!/^10\.\d{4,9}\//.test(cleaned) || slash < 0 || slash === cleaned.length - 1) {
+      return null;
+    }
+    return { value: cleaned, kind: "doi", strong: true };
+  });
+
+  collectPattern(text, UUID_RE, accepted, (raw) => ({
+    value: raw,
+    kind: "uuid",
+    strong: true,
+  }));
+
+  collectPattern(text, EMAIL_RE, accepted, (raw) => {
+    const at = raw.lastIndexOf("@");
+    if (at <= 0) return null;
+    const local = raw.slice(0, at);
+    if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) return null;
+    return { value: raw, kind: "email", strong: true };
+  });
+
+  collectPattern(text, IPV4_RE, accepted, (raw) =>
+    isIP(raw) === 4 ? { value: raw, kind: "ipv4", strong: true } : null,
+  );
+
+  collectPattern(text, SEPARATED_CODE_RE, accepted, (raw) => {
+    if (!/[\d]/.test(raw) || !/[A-Z]/.test(raw)) return null;
+    if (hasPeriodPrefix(raw)) return null;
+    return { value: raw, kind: "separated_code", strong: true };
+  });
+
+  if (hasIdentifierCue(text)) {
+    collectPattern(text, COMPACT_CODE_RE, accepted, (raw) => {
+      if (!/[A-Za-z]/.test(raw) || !/\d/.test(raw)) return null;
+      if (hasPeriodPrefix(raw)) return null;
+      return { value: raw, kind: "compact_code", strong: false };
+    });
+  }
+
+  accepted.sort((left, right) => left.index - right.index);
+  const seen = new Set<string>();
+  const deduped: RawIdentifierMatch[] = [];
+  for (const match of accepted) {
+    if (seen.has(match.value)) continue;
+    seen.add(match.value);
+    deduped.push(match);
+  }
+  return deduped;
+}
+
+function resolveMaxTerms(options?: ExactIdentifierOptions): number {
+  const maxTerms = options?.maxTerms ?? DEFAULT_MAX_TERMS;
+  if (!Number.isInteger(maxTerms) || maxTerms < 1) {
+    throw new InvalidArgumentError("maxTerms must be a positive integer");
+  }
+  return maxTerms;
+}
+
+export function extractExactIdentifierMatches(
+  text: string,
+  options?: ExactIdentifierOptions,
+): ExactIdentifierMatch[] {
+  const maxTerms = resolveMaxTerms(options);
+  return findIdentifierMatches(text)
+    .slice(0, maxTerms)
+    .map((match) => ({
+      value: match.value,
+      kind: match.kind,
+      strong: match.strong,
+    }));
+}
+
+export function extractExactIdentifiers(text: string, options?: ExactIdentifierOptions): string[] {
+  return extractExactIdentifierMatches(text, options).map((match) => match.value);
+}

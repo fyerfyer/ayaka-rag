@@ -1,0 +1,332 @@
+import { createHash } from "node:crypto";
+
+export const CONTRACT_VERSION = "1" as const;
+export const NORMALIZER_VERSION = "slice1a-1";
+
+export interface Document {
+  id: string;
+  sourcePath: string;
+  sourceHash: string;
+  filename: string;
+  title: string;
+  pageCount: number;
+  parserVersion: string | null;
+  parserFingerprint: string | null;
+  normalizerVersion: string | null;
+  createdAt: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface Page {
+  documentId: string;
+  pageIndex: number;
+  width: number | null;
+  height: number | null;
+}
+
+export interface Block {
+  id: string;
+  documentId: string;
+  pageIndex: number;
+  orderIndex: number;
+  type: string;
+  text: string;
+  sectionPath: string[];
+  bbox: number[] | null;
+  level: number | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface Table {
+  id: string;
+  blockId: string;
+  documentId: string;
+  pageIndex: number;
+  bbox: number[] | null;
+  caption: string;
+  footnotes: string[];
+  nRows: number;
+  nCols: number;
+  headerRows: number;
+  headerCols: number;
+  html: string;
+  markdown: string;
+  unit: string;
+  scale: number;
+}
+
+export interface TableCell {
+  id: string;
+  tableId: string;
+  documentId: string;
+  rowIndex: number;
+  colIndex: number;
+  rowSpan: number;
+  colSpan: number;
+  text: string;
+  isHeader: boolean;
+  rowHeaderPath: string[];
+  colHeaderPath: string[];
+  normalizedText: string;
+  numberValue: number | null;
+  unit: string;
+  scale: number;
+}
+
+export interface ImageAsset {
+  blockId: string;
+  name: string;
+  mimeType: string;
+  data: Uint8Array;
+}
+
+export interface Chunk {
+  id: string;
+  documentId: string;
+  chunkIndex: number;
+  text: string;
+  embeddingText: string;
+  pageStart: number;
+  pageEnd: number;
+  sectionPath: string[];
+  blockIds: string[];
+  chunkType: "text";
+  contentHash: string;
+  tableId: null;
+  cellIds: [];
+  rowIndex: null;
+  headerPath: [];
+  unit: "";
+  metadata: Record<string, unknown>;
+}
+
+export interface RetrievedChunk {
+  rank: number;
+  chunkId: string;
+  score: number;
+  documentId: string;
+  pages: number[];
+  blockIds: string[];
+  text: string;
+  sectionPath: string[];
+  chunkType: string;
+  tableIds: string[];
+  cellIds: string[];
+  headerPath: string[];
+  unit: string;
+  scores: { channels: Record<string, number> };
+  metadata: { chunkIndex: number; truncated?: boolean; [key: string]: unknown };
+}
+
+export interface CitationSource {
+  uri?: string;
+  filename?: string;
+  contentHash?: string;
+  parserVersion?: string;
+}
+
+export interface CitationLocator {
+  pages: number[];
+  sectionPath: string[];
+  blockIds: string[];
+  tableId?: string;
+  rowIndex?: number;
+  cellIds?: string[];
+}
+
+export interface Citation {
+  id: string;
+  documentId: string;
+  chunkId: string;
+  title: string;
+  source: CitationSource;
+  locator: CitationLocator;
+}
+
+export interface EvidenceScores {
+  fused?: number;
+  channels?: Record<string, number>;
+}
+
+export interface EvidenceItem {
+  citation: Citation;
+  content: string;
+  chunkType: string;
+  rank: number;
+  scores?: EvidenceScores;
+}
+
+export interface SearchResult {
+  contractVersion: typeof CONTRACT_VERSION;
+  query: string;
+  indexVersion: string;
+  hits: EvidenceItem[];
+  context: EvidenceItem[];
+}
+
+export interface SearchFilters {
+  documentIds?: string[];
+  pages?: number[];
+  chunkTypes?: string[];
+  excludeChunkTypes?: string[];
+}
+
+export interface SearchOptions {
+  topK?: number;
+  maxContextChars?: number;
+  filters?: SearchFilters;
+}
+
+export interface AddDocumentsOptions {
+  force?: boolean;
+  progress?: (event: IngestEvent) => void;
+}
+
+export type IngestStage =
+  | "discover"
+  | "parse"
+  | "normalize"
+  | "chunk"
+  | "embed"
+  | "upsert"
+  | "commit";
+
+export interface IngestErrorInfo {
+  stage: IngestStage;
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export interface IngestItemReport {
+  path: string;
+  status: "ingested" | "skipped" | "failed";
+  documentId?: string;
+  filename?: string;
+  sourceHash?: string;
+  pageCount?: number;
+  blockCount?: number;
+  chunkCount?: number;
+  parserVersion?: string | null;
+  cacheHit?: boolean;
+  reason?: "already_ingested" | "no_chunks";
+  error?: IngestErrorInfo;
+}
+
+export interface IngestReport {
+  total: number;
+  ingested: number;
+  skipped: number;
+  failed: number;
+  items: IngestItemReport[];
+  indexVersion: string | null;
+}
+
+export type IngestEvent =
+  | { type: "discover"; total: number }
+  | { type: "file"; path: string; status: "started"; stage: IngestStage }
+  | { type: "progress"; path: string; stage: IngestStage; completed: number; total: number }
+  | {
+      type: "file";
+      path: string;
+      status: "done" | "skipped" | "failed";
+      documentId?: string;
+      error?: IngestErrorInfo;
+    };
+
+export interface KBCounts {
+  documents: number;
+  pages: number;
+  blocks: number;
+  tables: number;
+  tableCells: number;
+  chunks: number;
+}
+
+export interface IndexManifest {
+  manifestVersion: 1;
+  indexVersion: string;
+  corpusHash: string;
+  chunkHash: string;
+  denseTextHash: string;
+  chunking: { strategy: "section_max"; maxChars: 1800; maxEmbeddingChars: 12000 };
+  chunkingHash: string;
+  embedding: { model: string; normalize: boolean; dimension: number };
+  vectorStore: { name: string; collection: string | null };
+  lexical: { backend: "fts5_word_bm25"; tokenizer: "porter unicode61"; k1: 1.2; b: 0.75 };
+  counts: { documents: number; chunks: number };
+  builtAt: string;
+}
+
+export interface KBStatus {
+  state: "empty" | "ready" | "not_ready";
+  issues: string[];
+  dataDir: string;
+  indexVersion: string | null;
+  counts: KBCounts;
+  configuration: {
+    language: "en" | "zh";
+    embedding: { model: string };
+    chunkingHash: string;
+    lexical: { backend: "fts5_word_bm25"; tokenizer: "porter unicode61" };
+    vectorStore: { name: string; collection: string | null };
+  };
+  vectorStore: { count: number | null; matchesChunks: boolean | null; error: string | null };
+  manifest: IndexManifest | null;
+}
+
+export function utcNow(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+export function sha256Hex(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function stableHash(...parts: unknown[]): string {
+  return stableHashWithLength(16, ...parts);
+}
+
+export function stableHashWithLength(length: number, ...parts: unknown[]): string {
+  const hash = createHash("sha256");
+  for (const part of parts) {
+    hash.update(String(part), "utf8");
+    hash.update(Buffer.from([0]));
+  }
+  return hash.digest("hex").slice(0, length);
+}
+
+export function makeDocumentId(sourceHash: string): string {
+  return `doc-${sourceHash.slice(0, 16)}`;
+}
+
+function documentSuffix(documentId: string): string {
+  return documentId.replace(/^doc-/, "").slice(0, 8);
+}
+
+export function makeBlockId(documentId: string, pageIndex: number, orderIndex: number): string {
+  const suffix = documentSuffix(documentId);
+  return `b-${suffix}-${String(pageIndex).padStart(4, "0")}-${String(orderIndex).padStart(4, "0")}`;
+}
+
+export function makeTableId(documentId: string, pageIndex: number, orderIndex: number): string {
+  const suffix = documentSuffix(documentId);
+  return `t-${suffix}-${String(pageIndex).padStart(4, "0")}-${String(orderIndex).padStart(4, "0")}`;
+}
+
+export function makeTableCellId(tableId: string, rowIndex: number, colIndex: number): string {
+  return `${tableId}-r${String(rowIndex).padStart(4, "0")}c${String(colIndex).padStart(4, "0")}`;
+}
+
+export function makeChunkId(documentId: string, chunkIndex: number): string {
+  const suffix = documentSuffix(documentId);
+  return `c-${suffix}-${String(chunkIndex).padStart(5, "0")}`;
+}
+
+export function makeChunkContentHash(text: string): string {
+  return sha256Hex(text);
+}
+
+export function normalizeTextKey(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, " ");
+}

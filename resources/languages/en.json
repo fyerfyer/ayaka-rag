@@ -1,0 +1,9 @@
+{
+  "language": "en",
+  "version": 1,
+  "genericTitlePrefixes": [
+    "table of contents",
+    "annual report"
+  ],
+  "stopwordsFile": "stopwords/en.json"
+}

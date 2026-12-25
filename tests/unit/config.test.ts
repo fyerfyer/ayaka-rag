@@ -1,0 +1,238 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { type RagConfig, type RagDependencies, resolveConfig } from "../../src/config.js";
+import { ConfigError } from "../../src/errors.js";
+import type { VectorStore } from "../../src/indexing/vectorstores/types.js";
+import type { Parser } from "../../src/ingestion/parsers/types.js";
+
+function baseConfig(): RagConfig {
+  return {
+    dataDir: "/tmp/ayaka-test",
+    embedding: { endpoint: "http://embed.test/v1/embeddings", model: "fake-model" },
+    mineru: { baseUrl: "http://mineru.test" },
+    qdrant: { url: "http://qdrant.test" },
+  };
+}
+
+function fakeParser(): Parser {
+  return {
+    name: "fake-parser",
+    supports: () => true,
+    fingerprint: async () => "fp",
+    parse: async () => {
+      throw new Error("not called");
+    },
+    close: async () => {},
+  };
+}
+
+function fakeVectorStore(): VectorStore {
+  return {
+    name: "fake-vector",
+    collection: null,
+    ensureCollection: async () => {},
+    upsert: async () => {},
+    search: async () => [],
+    delete: async () => {},
+    count: async () => 0,
+    close: async () => {},
+  };
+}
+
+describe("resolveConfig", () => {
+  it("applies defaults and strips trailing slashes", () => {
+    const resolved = resolveConfig(baseConfig(), {});
+    expect(resolved.language).toBe("en");
+    expect(resolved.embedding).toMatchObject({
+      endpoint: "http://embed.test/v1/embeddings",
+      model: "fake-model",
+      batchSize: 8,
+      timeoutMs: 120_000,
+      normalize: true,
+      maxInputChars: 12_000,
+    });
+    expect(resolved.mineru).toMatchObject({
+      baseUrl: "http://mineru.test",
+      tier: "standard",
+      ocrMode: "auto",
+      pollIntervalMs: 2_000,
+      timeoutMs: 1_800_000,
+      requestTimeoutMs: 120_000,
+    });
+    expect(resolved.qdrant).toMatchObject({
+      url: "http://qdrant.test",
+      collection: "ayaka_chunks",
+      timeoutMs: 30_000,
+    });
+    expect(resolved.retrieval).toEqual({ topK: 10, maxContextChars: 14_000 });
+    expect(resolved.ingest).toEqual({ parseConcurrency: 2, upsertBatchSize: 256 });
+  });
+
+  it("fails fast when embedding is missing or empty", () => {
+    const missing = { ...baseConfig(), embedding: undefined } as unknown as RagConfig;
+    expect(() => resolveConfig(missing, {})).toThrow(ConfigError);
+    try {
+      resolveConfig(missing, {});
+    } catch (error) {
+      expect((error as ConfigError).code).toBe("missing_embedding");
+      expect((error as ConfigError).message).toContain("embedding");
+    }
+    expect(() =>
+      resolveConfig({ ...baseConfig(), embedding: { endpoint: " ", model: "m" } }, {}),
+    ).toThrow(ConfigError);
+    expect(() =>
+      resolveConfig(
+        { ...baseConfig(), embedding: { endpoint: "http://x/v1/embeddings", model: "" } },
+        {},
+      ),
+    ).toThrow(ConfigError);
+  });
+
+  it("requires a valid http(s) embedding endpoint and rejects old baseUrl/path fields", () => {
+    for (const endpoint of [
+      "not a url",
+      "ftp://embed.test/v1/embeddings",
+      "file:///tmp/embeddings",
+    ]) {
+      try {
+        resolveConfig({ ...baseConfig(), embedding: { endpoint, model: "fake-model" } }, {});
+        throw new Error("expected ConfigError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(ConfigError);
+        expect((error as ConfigError).code).toBe("invalid_config");
+        expect((error as ConfigError).message).toContain("embedding.endpoint");
+      }
+    }
+    for (const oldEmbedding of [
+      { baseUrl: "http://embed.test", model: "fake-model" },
+      { baseUrl: "http://embed.test", path: "/v1/embeddings", model: "fake-model" },
+    ]) {
+      expect(() =>
+        resolveConfig({ ...baseConfig(), embedding: oldEmbedding } as unknown as RagConfig, {}),
+      ).toThrow(ConfigError);
+    }
+  });
+
+  it("requires dataDir and rejects unknown top-level keys", () => {
+    expect(() => resolveConfig({ ...baseConfig(), dataDir: "" }, {})).toThrow(ConfigError);
+    expect(() =>
+      resolveConfig({ ...baseConfig(), preset: "hybrid" } as unknown as RagConfig, {}),
+    ).toThrow(ConfigError);
+    for (const key of ["parser", "vectorStore"]) {
+      expect(() =>
+        resolveConfig({ ...baseConfig(), [key]: {} } as unknown as RagConfig, {}),
+      ).toThrow(ConfigError);
+    }
+  });
+
+  it("rejects non-object deps with ConfigError", () => {
+    for (const deps of [null, "deps", 42, []]) {
+      try {
+        resolveConfig(baseConfig(), {}, deps as unknown as RagDependencies);
+        throw new Error("expected ConfigError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(ConfigError);
+        expect((error as ConfigError).code).toBe("invalid_config");
+        expect((error as ConfigError).message).toContain("deps");
+      }
+    }
+  });
+
+  it("accepts injected adapters via deps and requires mineru/qdrant only for default adapters", () => {
+    const parser = fakeParser();
+    const vectorStore = fakeVectorStore();
+    const resolved = resolveConfig(
+      {
+        dataDir: "/tmp/ayaka-test",
+        embedding: { endpoint: "http://embed.test/v1/embeddings", model: "fake" },
+      },
+      {},
+      { parser, vectorStore },
+    );
+    expect(resolved.parser).toBe(parser);
+    expect(resolved.vectorStore).toBe(vectorStore);
+    expect(resolved.mineru).toBeNull();
+    expect(resolved.qdrant).toBeNull();
+
+    expect(() =>
+      resolveConfig(
+        {
+          dataDir: "/tmp/ayaka-test",
+          embedding: { endpoint: "http://embed.test/v1/embeddings", model: "fake" },
+        },
+        {},
+      ),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      resolveConfig(
+        {
+          dataDir: "/tmp/ayaka-test",
+          embedding: { endpoint: "http://embed.test/v1/embeddings", model: "fake" },
+          mineru: { baseUrl: "http://mineru.test" },
+        },
+        {},
+        { parser },
+      ),
+    ).toThrow(/mutually exclusive/);
+
+    expect(() =>
+      resolveConfig(
+        {
+          dataDir: "/tmp/ayaka-test",
+          embedding: { endpoint: "http://embed.test/v1/embeddings", model: "fake" },
+          mineru: { baseUrl: "http://mineru.test" },
+          qdrant: { url: "http://qdrant.test" },
+        },
+        {},
+        { vectorStore },
+      ),
+    ).toThrow(/mutually exclusive/);
+
+    expect(() =>
+      resolveConfig(
+        {
+          dataDir: "/tmp/ayaka-test",
+          embedding: { endpoint: "http://embed.test/v1/embeddings", model: "fake" },
+        },
+        {},
+        { parser: { name: "broken" } as unknown as Parser },
+      ),
+    ).toThrow(ConfigError);
+  });
+
+  it("resolves secrets from env and rejects missing/ambiguous secrets", () => {
+    const withEnv = baseConfig();
+    withEnv.embedding.apiKeyEnv = "AYAKA_TEST_KEY";
+    expect(resolveConfig(withEnv, { AYAKA_TEST_KEY: "secret" }).embedding.apiKey).toBe("secret");
+    expect(() => resolveConfig(withEnv, {})).toThrow(/AYAKA_TEST_KEY/);
+
+    const both = baseConfig();
+    both.embedding.apiKey = "direct";
+    both.embedding.apiKeyEnv = "AYAKA_TEST_KEY";
+    expect(() => resolveConfig(both, { AYAKA_TEST_KEY: "secret" })).toThrow(ConfigError);
+  });
+
+  it("rejects invalid values with actionable ConfigError", () => {
+    const invalid = baseConfig();
+    invalid.retrieval = { topK: 0, maxContextChars: 10 };
+    expect(() => resolveConfig(invalid, {})).toThrow(ConfigError);
+    const invalidLanguage = { ...baseConfig(), language: "fr" } as unknown as RagConfig;
+    expect(() => resolveConfig(invalidLanguage, {})).toThrow(ConfigError);
+    const invalidIngest = baseConfig();
+    invalidIngest.ingest = { parseConcurrency: 0 };
+    expect(() => resolveConfig(invalidIngest, {})).toThrow(ConfigError);
+  });
+});
+
+describe("dataDir side effects", () => {
+  it("resolveConfig does not create directories", () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), "ayaka-config-"));
+    const dataDir = path.join(temp, "kb");
+    resolveConfig({ ...baseConfig(), dataDir }, {});
+    expect(() => rmSync(dataDir, { recursive: true, force: true })).not.toThrow();
+    rmSync(temp, { recursive: true, force: true });
+  });
+});

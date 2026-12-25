@@ -1,0 +1,6 @@
+{
+  "language": "zh",
+  "version": 1,
+  "genericTitlePrefixes": ["目录", "年度报告"],
+  "stopwordsFile": "stopwords/zh.json"
+}
