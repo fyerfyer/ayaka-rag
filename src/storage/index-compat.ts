@@ -1,0 +1,87 @@
+import { IndexNotReadyError } from "../errors.js";
+import type { IndexManifest } from "../models.js";
+import { LEXICAL_BACKEND, LEXICAL_BM25_B, LEXICAL_BM25_K1, LEXICAL_TOKENIZER } from "./sqlite.js";
+
+export interface IndexCompatibilityInput {
+  embeddingModel: string;
+  embeddingNormalize: boolean;
+  embeddingDimension?: number;
+  requirePositiveDimension?: boolean;
+  chunkingHash: string;
+  vectorStore: { name: string; collection: string | null };
+}
+
+export interface IndexCompatibilityIssue {
+  code: "index_stale";
+  message: string;
+}
+
+export function indexCompatibilityIssues(
+  manifest: IndexManifest,
+  input: IndexCompatibilityInput,
+): IndexCompatibilityIssue[] {
+  const issues: IndexCompatibilityIssue[] = [];
+  if (manifest.embedding.model !== input.embeddingModel) {
+    issues.push({
+      code: "index_stale",
+      message: `embedding model ${input.embeddingModel} does not match manifest model ${manifest.embedding.model}`,
+    });
+  }
+  if (manifest.embedding.normalize !== input.embeddingNormalize) {
+    issues.push({
+      code: "index_stale",
+      message: `embedding normalize ${input.embeddingNormalize} does not match manifest normalize ${manifest.embedding.normalize}`,
+    });
+  }
+  if (input.requirePositiveDimension === true && manifest.embedding.dimension <= 0) {
+    issues.push({
+      code: "index_stale",
+      message: "manifest embedding dimension is invalid",
+    });
+  } else if (
+    input.embeddingDimension !== undefined &&
+    manifest.embedding.dimension !== input.embeddingDimension
+  ) {
+    issues.push({
+      code: "index_stale",
+      message: `embedding dimension ${input.embeddingDimension} does not match manifest dimension ${manifest.embedding.dimension}`,
+    });
+  }
+  if (
+    manifest.vectorStore.name !== input.vectorStore.name ||
+    manifest.vectorStore.collection !== input.vectorStore.collection
+  ) {
+    issues.push({
+      code: "index_stale",
+      message: `vector store ${input.vectorStore.name}/${input.vectorStore.collection ?? "<none>"} does not match manifest ${manifest.vectorStore.name}/${manifest.vectorStore.collection ?? "<none>"}`,
+    });
+  }
+  if (manifest.chunkingHash !== input.chunkingHash) {
+    issues.push({
+      code: "index_stale",
+      message: `chunking hash ${input.chunkingHash} does not match manifest chunking hash ${manifest.chunkingHash}`,
+    });
+  }
+  if (
+    manifest.lexical.backend !== LEXICAL_BACKEND ||
+    manifest.lexical.tokenizer !== LEXICAL_TOKENIZER ||
+    Math.abs(manifest.lexical.k1 - LEXICAL_BM25_K1) > 1e-9 ||
+    Math.abs(manifest.lexical.b - LEXICAL_BM25_B) > 1e-9
+  ) {
+    issues.push({
+      code: "index_stale",
+      message: "manifest lexical configuration is incompatible with this runtime",
+    });
+  }
+  return issues;
+}
+
+export function assertIndexCompatible(
+  manifest: IndexManifest,
+  input: IndexCompatibilityInput,
+): void {
+  const first = indexCompatibilityIssues(manifest, input)[0];
+  if (first !== undefined) {
+    throw new IndexNotReadyError(first.message, { code: first.code });
+  }
+}

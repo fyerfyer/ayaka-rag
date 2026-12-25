@@ -1,0 +1,85 @@
+import { describe, expect, it } from "vitest";
+import { IndexNotReadyError } from "../../src/errors.js";
+import type { IndexManifest } from "../../src/models.js";
+import { assertIndexCompatible, indexCompatibilityIssues } from "../../src/storage/index-compat.js";
+
+function manifest(overrides: Partial<IndexManifest> = {}): IndexManifest {
+  return {
+    manifestVersion: 1,
+    indexVersion: "index-v1",
+    corpusHash: "corpus",
+    chunkHash: "chunk",
+    denseTextHash: "dense",
+    chunking: { strategy: "section_max", maxChars: 1800, maxEmbeddingChars: 12000 },
+    chunkingHash: "chunking-hash",
+    embedding: { model: "embed-model", normalize: true, dimension: 4 },
+    vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
+    lexical: {
+      backend: "fts5_word_bm25",
+      tokenizer: "porter unicode61",
+      k1: 1.2,
+      b: 0.75,
+    },
+    counts: { documents: 1, chunks: 2 },
+    builtAt: "2026-12-25T00:00:00Z",
+    ...overrides,
+  };
+}
+
+const matchingInput = {
+  embeddingModel: "embed-model",
+  embeddingNormalize: true,
+  embeddingDimension: 4,
+  chunkingHash: "chunking-hash",
+  vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
+};
+
+describe("index compatibility", () => {
+  it("returns no issues for a matching manifest", () => {
+    expect(indexCompatibilityIssues(manifest(), matchingInput)).toEqual([]);
+    expect(() => assertIndexCompatible(manifest(), matchingInput)).not.toThrow();
+    expect(
+      indexCompatibilityIssues(manifest(), { ...matchingInput, requirePositiveDimension: true }),
+    ).toEqual([]);
+  });
+
+  it("rejects a non-positive manifest dimension when chunks are expected", () => {
+    const invalidDimension = manifest({
+      embedding: { model: "embed-model", normalize: true, dimension: 0 },
+    });
+    const issues = indexCompatibilityIssues(invalidDimension, {
+      ...matchingInput,
+      embeddingDimension: undefined,
+      requirePositiveDimension: true,
+    });
+    expect(issues).toEqual([
+      { code: "index_stale", message: "manifest embedding dimension is invalid" },
+    ]);
+  });
+
+  it("reports model, normalize, dimension, vectorStore, chunking, and lexical mismatches", () => {
+    const mismatches = [
+      { ...matchingInput, embeddingModel: "other-model" },
+      { ...matchingInput, embeddingNormalize: false },
+      { ...matchingInput, embeddingDimension: 8 },
+      { ...matchingInput, vectorStore: { name: "other", collection: "other" } },
+      { ...matchingInput, chunkingHash: "other-chunking" },
+    ];
+    for (const input of mismatches) {
+      const issues = indexCompatibilityIssues(manifest(), input);
+      expect(issues.length).toBeGreaterThan(0);
+      expect(issues.every((issue) => issue.code === "index_stale")).toBe(true);
+      expect(() => assertIndexCompatible(manifest(), input)).toThrow(IndexNotReadyError);
+    }
+    const badLexical = {
+      ...manifest(),
+      lexical: {
+        ...manifest().lexical,
+        k1: 2,
+      },
+    } as unknown as IndexManifest;
+    expect(indexCompatibilityIssues(badLexical, matchingInput)).toEqual([
+      expect.objectContaining({ code: "index_stale" }),
+    ]);
+  });
+});
