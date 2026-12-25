@@ -251,9 +251,11 @@ describe("IngestionEngine", () => {
     expect(terminal).toEqual([a, b, c, explicitUnsupported]);
 
     expect(parser.parseCalls).toHaveLength(3);
-    expect(parser.parseCalls[0]?.source.path).toBe(a);
-    expect(parser.parseCalls[0]?.context?.cacheDir).toBe(artifacts.parseCacheDir);
-    expect(parser.parseCalls[0]?.context?.signal).toBeInstanceOf(AbortSignal);
+    expect(parser.parseCalls.map((call) => call.source.path).sort()).toEqual([a, b, c].sort());
+    for (const call of parser.parseCalls) {
+      expect(call.context?.cacheDir).toBe(artifacts.parseCacheDir);
+      expect(call.context?.signal).toBeInstanceOf(AbortSignal);
+    }
   });
 
   it("embeds chunks and upserts in batches with deterministic payloads and progress events", async () => {
