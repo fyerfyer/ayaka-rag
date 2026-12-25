@@ -1,0 +1,114 @@
+{
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "doc_title",
+          "bbox": [72, 60, 300, 90],
+          "content": "Quarterly Review"
+        },
+        {
+          "type": "paragraph_title",
+          "bbox": [72, 110, 220, 130],
+          "content": "Overview"
+        },
+        {
+          "type": "text",
+          "bbox": [72, 140, 540, 180],
+          "content": "Revenue grew 12% year over year across all regions."
+        },
+        {
+          "type": "paragraph_title",
+          "level": 3,
+          "bbox": [72, 200, 260, 220],
+          "content": "Financial Highlights"
+        },
+        {
+          "type": "text",
+          "content": "Operating margin improved by 150 basis points."
+        },
+        {
+          "type": "text",
+          "bbox": [72, 300, 540, 320],
+          "content": "   "
+        },
+        {
+          "type": "table",
+          "bbox": [72, 340, 540, 520],
+          "content": "| Metric | FY2024 | FY2025 |\n| :--- | ---: | ---: |\n| Revenue | 100 | 120 |\n| Margin | 25 | 30 |",
+          "captions": [{ "content": "Financial summary" }],
+          "footnotes": [{ "content": "All figures in USD millions." }]
+        },
+        {
+          "type": "chart",
+          "bbox": [72, 540, 540, 700],
+          "content": "",
+          "captions": [{ "content": "Revenue chart" }],
+          "footnotes": [{ "content": "Source: internal data." }],
+          "image_source": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        },
+        {
+          "type": "image",
+          "bbox": [72, 700, 100, 720]
+        },
+        {
+          "type": "page_footer",
+          "content": "Confidential - internal use only"
+        }
+      ]
+    },
+    {
+      "page_idx": 1,
+      "blocks": [
+        {
+          "type": "paragraph_title",
+          "bbox": [72, 60, 200, 80],
+          "content": "Outlook"
+        },
+        {
+          "type": "list",
+          "bbox": [72, 100, 540, 140],
+          "content": "Shift to recurring revenue\nExpand enterprise sales"
+        },
+        {
+          "type": "footnote",
+          "content": "Forward-looking statements involve risks."
+        },
+        {
+          "type": "page_number",
+          "content": "2"
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.0.12"
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "standard",
+      "parse_mode": "txt"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 612,
+          "height_pt": 792
+        },
+        {
+          "page_idx": 1,
+          "width_pt": 612,
+          "height_pt": 792
+        }
+      ]
+    }
+  },
+  "is_full_document": true
+}

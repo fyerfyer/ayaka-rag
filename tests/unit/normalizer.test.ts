@@ -1,0 +1,637 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  NORMALIZER_VERSION,
+  type NormalizeParsedInput,
+  normalizeParsed,
+} from "../../src/ingestion/normalizer.js";
+import { parseHtmlTable, parseMarkdownTable } from "../../src/ingestion/tables.js";
+import { makeBlockId, makeTableCellId, makeTableId } from "../../src/models.js";
+
+const fixtureUrl = (name: string) => new URL(`../fixtures/${name}`, import.meta.url);
+
+const structuredContent = JSON.parse(
+  readFileSync(fixtureUrl("mineru-structured-content.json"), "utf8"),
+) as Record<string, unknown>;
+const tableHtml = readFileSync(fixtureUrl("table-html.html"), "utf8");
+const tableMarkdown = readFileSync(fixtureUrl("table-markdown.md"), "utf8");
+
+const documentId = "doc-0123456789abcdef";
+
+function baseInput(
+  payload: Record<string, unknown>,
+  extra: Partial<NormalizeParsedInput> = {},
+): NormalizeParsedInput {
+  return {
+    payload,
+    documentId,
+    sourcePath: "/tmp/sample.pdf",
+    sourceHash: "a".repeat(64),
+    filename: "sample.pdf",
+    ...extra,
+  };
+}
+
+function tableBlockText(payload: Record<string, unknown>): string {
+  const pages = payload.pages as Array<{ blocks: Array<Record<string, unknown>> }>;
+  const tableBlock = pages[0]?.blocks.find((block) => block.type === "table");
+  return typeof tableBlock?.content === "string" ? tableBlock.content : "";
+}
+
+describe("normalizeParsed", () => {
+  it("normalizes the static MinerU structured content fixture with auxiliary HTML table", () => {
+    const aux = {
+      schema: "docvortex.middle",
+      schema_version: "2.0",
+      pages: [
+        {
+          page_idx: 0,
+          blocks: [{ type: "table", html: tableHtml }],
+        },
+      ],
+    };
+    const doc = normalizeParsed(
+      baseInput(structuredContent, { auxiliaryPayload: aux, genericTitlePrefixes: [] }),
+    );
+
+    expect(NORMALIZER_VERSION).toBe("slice1a-1");
+    expect(doc.title).toBe("Quarterly Review");
+    expect(doc.metadata).toEqual({ schema: "docvortex.middle", schemaVersion: "2.0" });
+    expect(doc.pages).toEqual([
+      { documentId, pageIndex: 1, width: 612, height: 792 },
+      { documentId, pageIndex: 2, width: 612, height: 792 },
+    ]);
+
+    expect(doc.blocks.map((block) => block.type)).toEqual([
+      "title",
+      "heading",
+      "text",
+      "heading",
+      "text",
+      "table",
+      "image",
+      "aside",
+      "heading",
+      "list",
+      "footnote",
+      "page_number",
+    ]);
+
+    const sectionOverview = ["Quarterly Review", "Overview"];
+    const sectionHighlights = ["Quarterly Review", "Overview", "Financial Highlights"];
+    const sectionOutlook = ["Quarterly Review", "Outlook"];
+
+    expect(doc.blocks.map((block) => block.sectionPath)).toEqual([
+      ["Quarterly Review"],
+      sectionOverview,
+      sectionOverview,
+      sectionHighlights,
+      sectionHighlights,
+      sectionHighlights,
+      sectionHighlights,
+      sectionHighlights,
+      sectionOutlook,
+      sectionOutlook,
+      sectionOutlook,
+      sectionOutlook,
+    ]);
+    expect(doc.blocks.map((block) => block.level)).toEqual([
+      1,
+      2,
+      null,
+      3,
+      null,
+      null,
+      null,
+      null,
+      2,
+      null,
+      null,
+      null,
+    ]);
+
+    // IDs follow (pageIndex, kept orderIndex) and dropped blocks do not consume order indices.
+    expect(doc.blocks.map((block) => block.id)).toEqual([
+      makeBlockId(documentId, 1, 0),
+      makeBlockId(documentId, 1, 1),
+      makeBlockId(documentId, 1, 2),
+      makeBlockId(documentId, 1, 3),
+      makeBlockId(documentId, 1, 4),
+      makeBlockId(documentId, 1, 5),
+      makeBlockId(documentId, 1, 6),
+      makeBlockId(documentId, 1, 7),
+      makeBlockId(documentId, 2, 0),
+      makeBlockId(documentId, 2, 1),
+      makeBlockId(documentId, 2, 2),
+      makeBlockId(documentId, 2, 3),
+    ]);
+    expect(doc.blocks.map((block) => block.orderIndex)).toEqual([
+      0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3,
+    ]);
+    expect(doc.blocks.slice(0, 8).every((block) => block.pageIndex === 1)).toBe(true);
+    expect(doc.blocks.slice(8).every((block) => block.pageIndex === 2)).toBe(true);
+    expect(doc.blocks.map((block) => block.metadata.original_type)).toEqual([
+      "doc_title",
+      "paragraph_title",
+      "text",
+      "paragraph_title",
+      "text",
+      "table",
+      "chart",
+      "page_footer",
+      "paragraph_title",
+      "list",
+      "footnote",
+      "page_number",
+    ]);
+
+    expect(doc.blocks[0]?.text).toBe("Quarterly Review");
+    expect(doc.blocks[0]?.bbox).toEqual([72, 60, 300, 90]);
+    expect(doc.blocks[4]?.bbox).toBeNull();
+    expect(doc.blocks[4]?.text).toBe("Operating margin improved by 150 basis points.");
+    expect(doc.blocks[9]?.text).toBe("Shift to recurring revenue\nExpand enterprise sales");
+    expect(doc.blocks[7]?.text).toBe("Confidential - internal use only");
+    expect(doc.blocks[11]?.text).toBe("2");
+
+    // Table comes from auxiliary HTML; markdown raw text is preserved from the primary content.
+    const table = doc.tables[0];
+    expect(doc.tables).toHaveLength(1);
+    expect(table).toBeDefined();
+    if (!table) throw new Error("expected table");
+    expect(table.id).toBe(makeTableId(documentId, 1, 0));
+    expect(table.blockId).toBe(makeBlockId(documentId, 1, 5));
+    expect(table.documentId).toBe(documentId);
+    expect(table.pageIndex).toBe(1);
+    expect(table.bbox).toEqual([72, 340, 540, 520]);
+    expect(table.caption).toBe("Financial summary");
+    expect(table.footnotes).toEqual(["All figures in USD millions."]);
+    expect(table.nRows).toBe(4);
+    expect(table.nCols).toBe(3);
+    expect(table.headerRows).toBe(2);
+    expect(table.headerCols).toBe(1);
+    expect(table.html).toBe(tableHtml);
+    expect(table.markdown).toBe(tableBlockText(structuredContent));
+    expect(table.unit).toBe("");
+    expect(table.scale).toBe(1);
+
+    expect(doc.blocks[5]?.text).toBe(
+      "Metric | Values\nFY2024 | FY2025\nRevenue | 100 | 120\nMargin | N/A",
+    );
+
+    expect(doc.cells).toHaveLength(9);
+    for (const cell of doc.cells) {
+      expect(cell.tableId).toBe(table.id);
+      expect(cell.documentId).toBe(documentId);
+      expect(cell.id).toBe(makeTableCellId(table.id, cell.rowIndex, cell.colIndex));
+      expect(cell.rowHeaderPath).toEqual([]);
+      expect(cell.colHeaderPath).toEqual([]);
+      expect(cell.normalizedText).toBe("");
+      expect(cell.numberValue).toBeNull();
+      expect(cell.unit).toBe("");
+      expect(cell.scale).toBe(1);
+    }
+    const cellAt = (rowIndex: number, colIndex: number) =>
+      doc.cells.find((cell) => cell.rowIndex === rowIndex && cell.colIndex === colIndex);
+
+    expect(cellAt(0, 0)).toMatchObject({
+      id: makeTableCellId(table.id, 0, 0),
+      text: "Metric",
+      isHeader: true,
+      rowSpan: 2,
+      colSpan: 1,
+    });
+    expect(cellAt(0, 1)).toMatchObject({
+      text: "Values",
+      isHeader: true,
+      rowSpan: 1,
+      colSpan: 2,
+    });
+    expect(cellAt(1, 0)).toBeUndefined();
+    expect(cellAt(1, 1)).toMatchObject({ text: "FY2024", isHeader: true });
+    expect(cellAt(1, 2)).toMatchObject({ text: "FY2025", isHeader: true });
+    expect(cellAt(2, 0)).toMatchObject({ text: "Revenue", isHeader: true });
+    expect(cellAt(2, 1)).toMatchObject({ text: "100", isHeader: false });
+    expect(cellAt(2, 2)).toMatchObject({ text: "120", isHeader: false });
+    expect(cellAt(3, 0)).toMatchObject({ text: "Margin", isHeader: true });
+    expect(cellAt(3, 1)).toMatchObject({ text: "N/A", isHeader: false, colSpan: 2 });
+    expect(cellAt(3, 2)).toBeUndefined();
+
+    // Data URI image asset.
+    const imageBlock = doc.blocks[6];
+    expect(imageBlock?.text).toBe("Revenue chart");
+    if (!imageBlock) throw new Error("expected image block");
+    expect(imageBlock.metadata.original_type).toBe("chart");
+    expect(doc.imageAssets).toHaveLength(1);
+    const asset = doc.imageAssets[0];
+    expect(asset).toBeDefined();
+    if (!asset) throw new Error("expected image asset");
+    expect(asset.blockId).toBe(imageBlock.id);
+    expect(asset.name).toBe(`${imageBlock.id}.png`);
+    expect(asset.mimeType).toBe("image/png");
+    expect(imageBlock.metadata.image_asset).toBe(asset.name);
+    const expectedPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    expect(Buffer.from(asset.data)).toEqual(expectedPng);
+  });
+
+  it("parses markdown tables with marked.lexer and uses table captions/footnotes fields", () => {
+    const payload = {
+      pages: [
+        {
+          page_idx: 0,
+          blocks: [
+            {
+              type: "table",
+              bbox: [1, 2, 3, 4],
+              content: tableMarkdown,
+              table_caption: ["Markdown caption"],
+              table_footnote: ["Note 1", "Note 2"],
+            },
+            { type: "table", content: "not a table at all" },
+          ],
+        },
+      ],
+    };
+    const doc = normalizeParsed(baseInput(payload, { filename: "report.pdf" }));
+
+    expect(doc.title).toBe("report");
+    expect(doc.metadata).toEqual({});
+    expect(doc.pages).toEqual([{ documentId, pageIndex: 1, width: null, height: null }]);
+    expect(doc.tables).toHaveLength(1);
+
+    const table = doc.tables[0];
+    if (!table) throw new Error("expected table");
+    expect(table.id).toBe(makeTableId(documentId, 1, 0));
+    expect(table.caption).toBe("Markdown caption");
+    expect(table.footnotes).toEqual(["Note 1", "Note 2"]);
+    expect(table.nRows).toBe(3);
+    expect(table.nCols).toBe(3);
+    expect(table.headerRows).toBe(1);
+    expect(table.headerCols).toBe(0);
+    expect(table.html).toBe("");
+    expect(table.markdown).toBe(tableMarkdown);
+
+    expect(doc.cells).toHaveLength(9);
+    expect(
+      doc.cells.filter((cell) => cell.rowIndex === 0).map((cell) => [cell.colIndex, cell.text]),
+    ).toEqual([
+      [0, "Metric"],
+      [1, "FY2024"],
+      [2, "FY2025"],
+    ]);
+    expect(doc.cells.filter((cell) => cell.rowIndex === 0).every((cell) => cell.isHeader)).toBe(
+      true,
+    );
+    expect(
+      doc.cells
+        .filter((cell) => cell.rowIndex > 0)
+        .every((cell) => !cell.isHeader && cell.rowSpan === 1 && cell.colSpan === 1),
+    ).toBe(true);
+
+    const tableBlocks = doc.blocks.filter((block) => block.type === "table");
+    expect(tableBlocks).toHaveLength(2);
+    expect(tableBlocks[0]?.text).toBe(
+      "Metric | FY2024 | FY2025\nRevenue | 100 | 120\nMargin | 25 | 30",
+    );
+    expect(tableBlocks[1]?.text).toBe("not a table at all");
+  });
+
+  it("extracts HTML tables from auxiliary/raw captions and direct HTML content", () => {
+    const aux = {
+      pages: [
+        {
+          page_idx: 0,
+          blocks: [
+            {
+              type: "table",
+              html: "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+              caption: "Aux caption",
+              footnote: ["Aux note"],
+            },
+          ],
+        },
+      ],
+    };
+    const doc = normalizeParsed(
+      baseInput(
+        {
+          pages: [
+            {
+              page_idx: 0,
+              blocks: [
+                { type: "table", content: "" },
+                {
+                  type: "table",
+                  content:
+                    "<table><tr><th>X</th><th>Y</th></tr><tr><td>3</td><td>4</td></tr></table>",
+                },
+              ],
+            },
+          ],
+        },
+        { auxiliaryPayload: aux },
+      ),
+    );
+
+    expect(doc.tables).toHaveLength(2);
+    const auxTable = doc.tables[0];
+    if (!auxTable) throw new Error("expected aux table");
+    expect(auxTable.id).toBe(makeTableId(documentId, 1, 0));
+    expect(auxTable.caption).toBe("Aux caption");
+    expect(auxTable.footnotes).toEqual(["Aux note"]);
+    expect(auxTable.html).toContain("<th>A</th>");
+    expect(auxTable.markdown).toBe("");
+    expect(auxTable.nRows).toBe(2);
+    expect(auxTable.nCols).toBe(2);
+    expect(auxTable.headerRows).toBe(1);
+    expect(doc.blocks[0]?.text).toBe("A | B\n1 | 2");
+
+    const inlineHtmlTable = doc.tables[1];
+    if (!inlineHtmlTable) throw new Error("expected inline html table");
+    expect(inlineHtmlTable.id).toBe(makeTableId(documentId, 1, 1));
+    expect(inlineHtmlTable.caption).toBe("");
+    expect(inlineHtmlTable.footnotes).toEqual([]);
+    expect(inlineHtmlTable.html).toContain("<th>X</th>");
+    expect(inlineHtmlTable.markdown).toBe("");
+    expect(inlineHtmlTable.nRows).toBe(2);
+    expect(inlineHtmlTable.nCols).toBe(2);
+    expect(inlineHtmlTable.headerRows).toBe(1);
+    expect(doc.blocks[1]?.text).toBe("X | Y\n3 | 4");
+  });
+
+  it("maps block types, extracts text shapes, updates the section stack, and keeps unknown types", () => {
+    const payload = {
+      pages: [
+        {
+          page_idx: 0,
+          blocks: [
+            { type: "doc_title", content: "Doc", bbox: [0, 0, 1, 1] },
+            { type: "paragraph_title", level: 3, content: "Deep" },
+            { type: "paragraph_title", level: 2, content: "Mid" },
+            { type: "paragraph_title", content: "Sub" },
+            { type: "text", content: "Body" },
+            { type: "custom_widget", content: "Unknown" },
+            {
+              type: "text",
+              content: [
+                { content: "A" },
+                { hyperlink: { content: "Link" } },
+                { hyperlink: { url: "https://example.com" } },
+              ],
+            },
+            { type: "list_item", content: 42 },
+            { type: "doc_title", content: "Next" },
+            { type: "paragraph_title", content: "" },
+            { type: "text", content: "   " },
+            { type: "formula", content: "E = mc^2" },
+            { type: "equation", content: "a + b" },
+            { type: "interline_equation", content: "x^2" },
+            { type: "image", content: "", captions: [{ content: "Figure caption" }] },
+            { type: "figure", content: "desc", image_caption: ["cap"] },
+            { type: "aside_text", content: "Aside" },
+            { type: "page_header", content: "Header" },
+            { type: "page_footer", content: "Footer" },
+            { type: "page_number", content: "7" },
+            { type: "footnote", content: "Note" },
+            { type: "code", content: "const x = 1;" },
+            { type: "text", content: { content: "0" }, bbox: ["bad", 1, 2, 3] },
+            { type: "text", content: 0, bbox: [1, 2, 3] },
+          ],
+        },
+      ],
+    };
+    const doc = normalizeParsed(baseInput(payload));
+
+    expect(doc.title).toBe("Doc");
+    expect(doc.blocks.map((block) => block.type)).toEqual([
+      "title",
+      "heading",
+      "heading",
+      "heading",
+      "text",
+      "custom_widget",
+      "text",
+      "list",
+      "title",
+      "formula",
+      "formula",
+      "formula",
+      "image",
+      "image",
+      "aside",
+      "aside",
+      "aside",
+      "page_number",
+      "footnote",
+      "code",
+      "text",
+      "text",
+    ]);
+
+    const paths = doc.blocks.map((block) => block.sectionPath);
+    expect(paths[0]).toEqual(["Doc"]);
+    expect(paths[1]).toEqual(["Doc", "Deep"]);
+    expect(paths[2]).toEqual(["Doc", "Mid"]);
+    expect(paths[3]).toEqual(["Doc", "Sub"]);
+    expect(paths[4]).toEqual(["Doc", "Sub"]);
+    expect(paths[5]).toEqual(["Doc", "Sub"]);
+    expect(paths[8]).toEqual(["Next"]);
+    expect(paths[9]).toEqual(["Next"]);
+
+    expect(doc.blocks[5]?.metadata.original_type).toBe("custom_widget");
+    expect(doc.blocks[6]?.text).toBe("A\nLink\nhttps://example.com");
+    expect(doc.blocks[7]?.text).toBe("42");
+    expect(doc.blocks[8]?.level).toBe(1);
+    expect(doc.blocks[12]?.text).toBe("Figure caption");
+    expect(doc.blocks[13]?.text).toBe("desc\ncap");
+    expect(doc.blocks[13]?.metadata.original_type).toBe("figure");
+    expect(doc.blocks[17]?.text).toBe("7");
+    expect(doc.blocks[20]?.text).toBe("0");
+    expect(doc.blocks[20]?.bbox).toBeNull();
+    expect(doc.blocks[21]?.text).toBe("0");
+    expect(doc.blocks[21]?.bbox).toBeNull();
+    expect(doc.blocks[0]?.bbox).toEqual([0, 0, 1, 1]);
+  });
+
+  it("falls back to the filename stem for missing, empty, or generic titles", () => {
+    const withTitle = (content: string) => ({
+      pages: [{ page_idx: 0, blocks: [{ type: "doc_title", content }] }],
+    });
+
+    expect(
+      normalizeParsed(
+        baseInput(withTitle("Table of Contents"), {
+          filename: "report.final.pdf",
+          genericTitlePrefixes: ["table of contents"],
+        }),
+      ).title,
+    ).toBe("report.final");
+
+    expect(
+      normalizeParsed(
+        baseInput(withTitle("TABLE OF CONTENTS 2025"), {
+          filename: "annual.pdf",
+          genericTitlePrefixes: ["table of contents"],
+        }),
+      ).title,
+    ).toBe("annual");
+
+    expect(
+      normalizeParsed(
+        baseInput(withTitle("Specific Title"), {
+          filename: "annual.pdf",
+          genericTitlePrefixes: ["table of contents"],
+        }),
+      ).title,
+    ).toBe("Specific Title");
+
+    expect(
+      normalizeParsed(
+        baseInput(
+          { pages: [{ page_idx: 0, blocks: [{ type: "text", content: "x" }] }] },
+          {
+            filename: "notes",
+          },
+        ),
+      ).title,
+    ).toBe("notes");
+
+    // The first title block determines the candidate even when its text is empty.
+    expect(
+      normalizeParsed(
+        baseInput(
+          {
+            pages: [
+              {
+                page_idx: 0,
+                blocks: [
+                  { type: "doc_title", content: "" },
+                  { type: "doc_title", content: "Later Title" },
+                ],
+              },
+            ],
+          },
+          { filename: "fallback.pdf" },
+        ),
+      ).title,
+    ).toBe("fallback");
+  });
+
+  it("decodes image assets from data URIs and image_base64 while ignoring invalid images", () => {
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+    const webpBytes = Buffer.from("RIFF\x00\x00\x00\x00WEBP", "latin1");
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7]);
+    const rawBytes = Buffer.from([1, 2, 3, 4, 5]);
+
+    const payload = {
+      pages: [
+        {
+          page_idx: 0,
+          blocks: [
+            {
+              type: "image",
+              captions: [{ content: "JPG" }],
+              image_source: `data:image/jpg;base64,${jpegBytes.toString("base64")}`,
+            },
+            {
+              type: "image",
+              captions: [{ content: "WEBP" }],
+              image_base64: `data:image/webp;base64,${webpBytes.toString("base64")}`,
+            },
+            {
+              type: "image",
+              image_source: `data:image/png;base64,${pngBytes.toString("base64")}`,
+            },
+            {
+              type: "image",
+              captions: [{ content: "RAW" }],
+              image_source: "images/chart.png",
+              image_base64: rawBytes.toString("base64"),
+            },
+            {
+              type: "image",
+              captions: [{ content: "Bad mime" }],
+              image_source: "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+            },
+            {
+              type: "image",
+              captions: [{ content: "Bad base64" }],
+              image_source: "data:image/png;base64,!!!not-base64!!!",
+            },
+            {
+              type: "image",
+              captions: [{ content: "Empty base64" }],
+              image_base64: "",
+            },
+            {
+              type: "image",
+              captions: [{ content: "Path only" }],
+              image_source: "images/chart.png",
+            },
+            { type: "image", image_source: "images/chart.png" },
+            { type: "image", image_base64: "%%%%" },
+          ],
+        },
+      ],
+    };
+    const doc = normalizeParsed(baseInput(payload));
+
+    expect(doc.imageAssets).toHaveLength(4);
+    const byCaption = (caption: string) =>
+      doc.blocks.find((block) => block.text === caption && block.type === "image");
+    const assetFor = (blockId: string) =>
+      doc.imageAssets.find((asset) => asset.blockId === blockId);
+
+    const jpgBlock = byCaption("JPG");
+    const webpBlock = byCaption("WEBP");
+    const rawBlock = byCaption("RAW");
+    const noCaptionBlock = doc.blocks.find((block) => block.type === "image" && block.text === "");
+    if (!jpgBlock || !webpBlock || !rawBlock || !noCaptionBlock) {
+      throw new Error("expected image blocks");
+    }
+
+    const jpgAsset = assetFor(jpgBlock.id);
+    expect(jpgAsset).toMatchObject({ name: `${jpgBlock.id}.jpg`, mimeType: "image/jpeg" });
+    expect(Buffer.from(jpgAsset?.data ?? [])).toEqual(jpegBytes);
+    expect(jpgBlock.metadata.image_asset).toBe(`${jpgBlock.id}.jpg`);
+
+    const webpAsset = assetFor(webpBlock.id);
+    expect(webpAsset).toMatchObject({ name: `${webpBlock.id}.webp`, mimeType: "image/webp" });
+    expect(Buffer.from(webpAsset?.data ?? [])).toEqual(webpBytes);
+
+    const pngAsset = assetFor(noCaptionBlock.id);
+    expect(pngAsset).toMatchObject({ name: `${noCaptionBlock.id}.png`, mimeType: "image/png" });
+    expect(Buffer.from(pngAsset?.data ?? [])).toEqual(pngBytes);
+    expect(noCaptionBlock.metadata.image_asset).toBe(`${noCaptionBlock.id}.png`);
+
+    const rawAsset = assetFor(rawBlock.id);
+    expect(rawAsset).toMatchObject({ name: `${rawBlock.id}.png`, mimeType: "image/png" });
+    expect(Buffer.from(rawAsset?.data ?? [])).toEqual(rawBytes);
+
+    const badMimeBlock = byCaption("Bad mime");
+    const badBase64Block = byCaption("Bad base64");
+    const emptyBase64Block = byCaption("Empty base64");
+    const pathOnlyBlock = byCaption("Path only");
+    expect(badMimeBlock?.metadata.image_asset).toBeUndefined();
+    expect(badBase64Block?.metadata.image_asset).toBeUndefined();
+    expect(emptyBase64Block?.metadata.image_asset).toBeUndefined();
+    expect(pathOnlyBlock?.metadata.image_asset).toBeUndefined();
+    expect(doc.blocks).toHaveLength(8);
+  });
+
+  it("requires non-empty pages and exposes direct table parsers", () => {
+    expect(() => normalizeParsed(baseInput({ pages: [] }))).toThrow(/pages/);
+    expect(() => normalizeParsed(baseInput({}))).toThrow(/pages/);
+
+    const grid = parseHtmlTable(tableHtml);
+    expect(grid?.nRows).toBe(4);
+    expect(grid?.nCols).toBe(3);
+    expect(grid?.headerRows).toBe(2);
+    expect(grid?.headerCols).toBe(1);
+    expect(parseHtmlTable("<div>no table</div>")).toBeNull();
+    expect(parseMarkdownTable("| A | B |\n| - | - |\n| 1 | 2 |\n")?.nRows).toBe(2);
+    expect(parseMarkdownTable("plain text")).toBeNull();
+  });
+});
