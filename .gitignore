@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.ayaka-rag/
+*.tgz
+.DS_Store
