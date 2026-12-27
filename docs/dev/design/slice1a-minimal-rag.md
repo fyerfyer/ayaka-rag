@@ -1,6 +1,8 @@
 # Design — Slice 1a 最小检索库（模块契约摘要）
 
-- 状态：已实现（2026-12-24）；2026-12-25 收口强化（配置 endpoint、adapter deps 注入、exact phrase、并发重叠、资源开源化、storage 拆分与迁移）
+> **2026-12-26 Slice 1b/1c 后续变更**：本文档是 Slice 1a 历史模块设计，已被后续切片部分取代：公开 `Rag.addDocuments` 已移除，入库改为 `Rag.submitDocuments()` + 内部自动 SQLite 持久队列 worker + `JobHandle`（不再有公开 worker/队列配置/CLI/自定义任务 ID）；`AddDocumentsOptions` 不公开导出，公开进度为 `JobProgress`；`SCHEMA_VERSION` 升级为 2（migration v2 新增 `ingest_jobs` 表，Slice 1c 不变）；新增单 dataDir 实例锁 `.rag.lock`；canonical/evidence/citation/search 契约与检索行为保持不变。现行总体设计/模块设计见 `docs/dev/design/sdk-design.md`、`docs/dev/design/ingest-queue.md` 与 ADR `docs/dev/decisions/2026-12-26-slice1c-sdk-slimming.md`，以下保留历史记录。
+
+- 状态：已实现（2026-12-24）；2026-12-25 收口强化（配置 endpoint、adapter deps 注入、exact phrase、并发重叠、资源开源化、storage 拆分与迁移）；2026-12-26 由 Slice 1b 扩展（见上方说明）
 - 关联：`docs/dev/architecture.md`、`docs/dev/error-model.md`、`docs/dev/testing.md`
 
 ## 1. 公共契约
