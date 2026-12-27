@@ -1,8 +1,9 @@
 import pRetry from "p-retry";
 import type { ResolvedEmbeddingConfig } from "../config.js";
 import { EmbeddingError } from "../errors.js";
+import { clipText, redactSecrets } from "../logging.js";
 
-export interface EmbeddingClientOptions {
+interface EmbeddingClientOptions {
   fetchImpl?: typeof fetch;
   retry?: { minTimeout?: number; maxTimeout?: number };
 }
@@ -10,7 +11,6 @@ export interface EmbeddingClientOptions {
 const RETRIES = 4;
 const DEFAULT_MIN_TIMEOUT_MS = 1_000;
 const DEFAULT_MAX_TIMEOUT_MS = 8_000;
-const MAX_DETAIL_CHARS = 500;
 
 interface ParsedEmbeddingItem {
   index: number;
@@ -19,16 +19,6 @@ interface ParsedEmbeddingItem {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function truncate(value: string, max = MAX_DETAIL_CHARS): string {
-  if (value.length <= max) return value;
-  return `${value.slice(0, max - 3)}...`;
-}
-
-function redact(value: string, secret: string | undefined): string {
-  if (!secret) return value;
-  return value.split(secret).join("[REDACTED]");
 }
 
 function errorText(error: unknown): string {
@@ -152,7 +142,7 @@ export class EmbeddingClient {
       if (signal?.aborted) {
         if (error instanceof EmbeddingError && error.code === "aborted") throw error;
         throw new EmbeddingError(
-          `embedding request aborted: ${truncate(redact(errorText(error), this.config.apiKey))}`,
+          `embedding request aborted: ${clipText(redactSecrets(errorText(error), [this.config.apiKey]))}`,
           { code: "aborted", retryable: false, cause: error },
         );
       }
@@ -208,7 +198,7 @@ export class EmbeddingClient {
     if (status < 200 || status >= 300) {
       const retryable = status === 429 || status >= 500;
       throw new EmbeddingError(
-        `embedding request POST ${url} failed with status ${status} (attempt ${attemptNumber}): ${truncate(redact(bodyText, this.config.apiKey))}`,
+        `embedding request POST ${url} failed with status ${status} (attempt ${attemptNumber}): ${clipText(redactSecrets(bodyText, [this.config.apiKey]))}`,
         { code: "http_error", retryable, status },
       );
     }
@@ -228,7 +218,7 @@ export class EmbeddingClient {
         { code: "aborted", retryable: false, cause: error },
       );
     }
-    const detail = truncate(redact(errorText(error), this.config.apiKey));
+    const detail = clipText(redactSecrets(errorText(error), [this.config.apiKey]));
     if (timeoutSignal.aborted || isTimeoutLike(error)) {
       return new EmbeddingError(
         `embedding request POST ${url} timed out after ${this.config.timeoutMs}ms (attempt ${attemptNumber}): ${detail}`,
@@ -253,7 +243,7 @@ export class EmbeddingClient {
     url: string,
     attemptNumber: number,
   ): number[][] {
-    const redactedBody = truncate(redact(bodyText, this.config.apiKey));
+    const redactedBody = clipText(redactSecrets(bodyText, [this.config.apiKey]));
     const invalid = (detail: string, cause?: unknown): EmbeddingError =>
       new EmbeddingError(
         `embedding response from POST ${url} ${detail} (attempt ${attemptNumber}): ${redactedBody}`,

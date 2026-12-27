@@ -1,9 +1,10 @@
 import { StorageError } from "../errors.js";
+import { errorMessage } from "../logging.js";
 import type { Db } from "./sqlite.js";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
-export interface Migration {
+interface Migration {
   version: number;
   sql: string;
 }
@@ -136,11 +137,41 @@ CREATE TABLE IF NOT EXISTS index_manifest (
 );
 `;
 
-export const MIGRATIONS: readonly Migration[] = [{ version: 1, sql: INITIAL_SCHEMA_SQL }];
+const INGEST_JOBS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS ingest_jobs (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('waiting','delayed','active','completed','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL,
+  backoff_delay_ms INTEGER NOT NULL,
+  run_at INTEGER NOT NULL,
+  progress_json TEXT,
+  result_json TEXT,
+  failed_reason TEXT,
+  cancelled INTEGER NOT NULL DEFAULT 0,
+  cancel_reason TEXT,
+  stalled_count INTEGER NOT NULL DEFAULT 0,
+  lease_owner TEXT,
+  lease_expires_at INTEGER,
+  created_at INTEGER NOT NULL,
+  started_at INTEGER,
+  finished_at INTEGER
+);
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_ready
+  ON ingest_jobs(state, run_at, seq);
+
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_retention
+  ON ingest_jobs(state, seq);
+`;
+
+export const MIGRATIONS: readonly Migration[] = [
+  { version: 1, sql: INITIAL_SCHEMA_SQL },
+  { version: 2, sql: INGEST_JOBS_SCHEMA_SQL },
+];
 
 function validateMigrations(migrations: readonly Migration[]): void {
   if (migrations.length === 0) {

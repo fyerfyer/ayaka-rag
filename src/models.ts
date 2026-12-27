@@ -180,6 +180,44 @@ export interface SearchOptions {
 export interface AddDocumentsOptions {
   force?: boolean;
   progress?: (event: IngestEvent) => void;
+  signal?: AbortSignal;
+}
+
+type JobProgressStage = "queued" | IngestStage | "completed" | "failed" | "cancelled";
+
+export interface JobProgress {
+  stage: JobProgressStage;
+  completed: number;
+  total: number;
+  percent: number;
+  currentPath?: string;
+  stageCompleted?: number;
+  stageTotal?: number;
+}
+
+export type JobState = "waiting" | "delayed" | "active" | "completed" | "failed" | "unknown";
+
+export interface JobSnapshot {
+  id: string;
+  state: JobState;
+  attemptsMade: number;
+  maxAttempts: number;
+  progress: JobProgress | null;
+  result: IngestReport | null;
+  failedReason: string | null;
+  cancelled: boolean;
+}
+
+export type JobCancelOutcome = "removed" | "requested" | "already_finished";
+export type JobRetryOutcome = "requeued" | "not_failed";
+
+export interface SubmitDocumentsOptions {
+  force?: boolean;
+}
+
+export interface WaitForJobOptions {
+  timeoutMs?: number;
+  onProgress?: (progress: JobProgress) => void;
 }
 
 export type IngestStage =

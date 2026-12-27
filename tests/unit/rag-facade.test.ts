@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -9,8 +9,9 @@ import {
   ConfigError,
   IndexNotReadyError,
   InvalidArgumentError,
+  RagLockedError,
 } from "../../src/errors.js";
-import { getChunkingHash } from "../../src/ingestion/engine.js";
+import { getChunkingHash } from "../../src/indexing/chunking.js";
 import type { ParseResult, ParserSource } from "../../src/ingestion/parsers/types.js";
 import { makeBlockId, NORMALIZER_VERSION } from "../../src/models.js";
 import { FakeEmbeddingServer } from "../fakes/fake-embedding-server.js";
@@ -84,6 +85,15 @@ describe("Rag facade", () => {
       embedding: { endpoint: `${serverUrl}/v1/embeddings`, model: "fake-model" },
       ...overrides,
     };
+  }
+
+  async function submitAndWait(
+    instance: Rag,
+    paths: string | string[],
+    opts?: { force?: boolean },
+  ) {
+    const handle = await instance.submitDocuments(paths, opts);
+    return await handle.wait();
   }
 
   function writeDoc(name: string, content = `document bytes for ${name}`): string {
@@ -239,6 +249,46 @@ describe("Rag facade", () => {
     expect(vectorStore.calls.close).toBe(0);
     expect(server.requests).toHaveLength(0);
     expect(existsSync(path.join(kbDir, "ayaka.sqlite3"))).toBe(true);
+    expect(existsSync(path.join(kbDir, ".rag.lock"))).toBe(false);
+
+    const reopened = await Rag.open(baseConfig({ dataDir: kbDir }), {
+      parser: new FakeParser(),
+      vectorStore: new FakeVectorStore(),
+    });
+    expect((await reopened.status()).state).toBe("empty");
+    await reopened.close();
+  });
+
+  it("holds one exclusive .rag.lock per dataDir and allows reopen after close", async () => {
+    const lockPath = path.join(tempDir, "kb", ".rag.lock");
+    const first = await openRag(baseConfig());
+    expect(existsSync(lockPath)).toBe(true);
+
+    const dbFile = path.join(tempDir, "kb", "ayaka.sqlite3");
+    const dbBefore = readFileSync(dbFile);
+    const locked = await expectError(
+      Rag.open(baseConfig(), { parser, vectorStore }),
+      RagLockedError,
+      "rag_locked",
+    );
+    expect(readFileSync(dbFile).equals(dbBefore)).toBe(true);
+    expect(locked.name).toBe("RagLockedError");
+    expect((locked as RagLockedError).owner).toMatchObject({
+      pid: process.pid,
+      hostname: os.hostname(),
+      owner: expect.stringContaining("rag:"),
+    });
+    expect(existsSync(lockPath)).toBe(true);
+
+    await first.close();
+    currentRag = null;
+    expect(existsSync(lockPath)).toBe(false);
+
+    const reopened = await openRag(baseConfig());
+    expect((await reopened.status()).state).toBe("empty");
+    await reopened.close();
+    currentRag = null;
+    expect(existsSync(lockPath)).toBe(false);
   });
 
   it("reports not_ready when the vector store is unavailable even for an empty KB", async () => {
@@ -298,7 +348,7 @@ describe("Rag facade", () => {
   it("reports ready after ingestion and not_ready for vector mismatches or errors", async () => {
     const docPath = writeDoc("doc.pdf", "facade-doc-bytes");
     const instance = await openRag(baseConfig());
-    const report = await instance.addDocuments(docPath);
+    const report = await submitAndWait(instance, docPath);
     expect(report).toMatchObject({ total: 1, ingested: 1, skipped: 0, failed: 0 });
 
     const ready = await instance.status();
@@ -398,7 +448,7 @@ describe("Rag facade", () => {
   it("fails fast on status/search/addDocuments after reopening the same dataDir with a different embedding model or vector store", async () => {
     const docPath = writeDoc("model-switch.pdf");
     const first = await openRag(baseConfig());
-    const report = await first.addDocuments(docPath);
+    const report = await submitAndWait(first, docPath);
     expect(report.ingested).toBe(1);
     await first.close();
     currentRag = null;
@@ -412,7 +462,7 @@ describe("Rag facade", () => {
     expect(modelStatus.state).toBe("not_ready");
     expect(modelStatus.issues.some((issue) => issue.includes("embedding model"))).toBe(true);
     await expectError(changedModel.search("apples"), IndexNotReadyError, "index_stale");
-    await expectError(changedModel.addDocuments(docPath), IndexNotReadyError, "index_stale");
+    await expectError(changedModel.submitDocuments(docPath), IndexNotReadyError, "index_stale");
     expect(parser.parseCalls).toHaveLength(1);
     await changedModel.close();
     currentRag = null;
@@ -423,12 +473,13 @@ describe("Rag facade", () => {
     expect(storeStatus.state).toBe("not_ready");
     expect(storeStatus.issues.some((issue) => issue.includes("vector store"))).toBe(true);
     await expectError(changedStore.search("apples"), IndexNotReadyError, "index_stale");
-    await expectError(changedStore.addDocuments(docPath), IndexNotReadyError, "index_stale");
+    await expectError(changedStore.submitDocuments(docPath), IndexNotReadyError, "index_stale");
     expect(otherVectorStore.calls.upsert).toHaveLength(0);
   });
 
   it("closes idempotently and rejects operations after close", async () => {
     const instance = await openRag(baseConfig());
+    expect((instance as unknown as Record<string, unknown>).startWorker).toBeUndefined();
     await instance.close();
     await instance.close();
     expect(parser.closeCalls).toBe(1);
@@ -437,7 +488,7 @@ describe("Rag facade", () => {
 
     const docPath = writeDoc("after-close.pdf");
     for (const call of [
-      () => instance.addDocuments(docPath),
+      () => instance.submitDocuments(docPath),
       () => instance.search("apples"),
       () => instance.status(),
     ]) {
@@ -446,5 +497,40 @@ describe("Rag facade", () => {
     }
     expect(parser.parseCalls).toHaveLength(0);
     expect(server.requests).toHaveLength(0);
+  });
+
+  it("validates JobHandle options and cancel reason through the public handle", async () => {
+    const instance = await openRag(baseConfig());
+    const handle = await instance.submitDocuments([]);
+    await expect(handle.cancel("")).rejects.toBeInstanceOf(InvalidArgumentError);
+    await expect(handle.cancel("   ")).rejects.toBeInstanceOf(InvalidArgumentError);
+    await expect(handle.wait({ timeoutMs: 0 })).rejects.toBeInstanceOf(InvalidArgumentError);
+    await expect(handle.wait({ unknown: true } as never)).rejects.toBeInstanceOf(
+      InvalidArgumentError,
+    );
+    await expect(handle.wait({ timeoutMs: 5000 })).resolves.toMatchObject({
+      total: 0,
+      ingested: 0,
+      skipped: 0,
+      failed: 0,
+      items: [],
+    });
+  });
+
+  it("rejects JobHandle operations after close with closed error", async () => {
+    const instance = await openRag(baseConfig());
+    const docPath = writeDoc("handle-before-close.pdf");
+    const handle = await instance.submitDocuments(docPath);
+    await instance.close();
+    currentRag = null;
+    for (const call of [
+      () => handle.snapshot(),
+      () => handle.wait(),
+      () => handle.cancel("late"),
+      () => handle.retry(),
+    ]) {
+      const error = await expectError(call(), AyakaRagError, "closed");
+      expect(error.message).toContain("closed");
+    }
   });
 });

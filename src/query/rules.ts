@@ -1,14 +1,14 @@
 import { InvalidArgumentError } from "../errors.js";
 import { type ExactIdentifierMatch, extractExactIdentifierMatches } from "../text/identifiers.js";
 
-export interface QueryPlan {
+interface QueryPlan {
   queryType: "semantic" | "exact_identifier";
   useExactChannel: boolean;
   exactTerms: string[];
   reason: string;
 }
 
-export interface QueryAnalysisOptions {
+interface QueryAnalysisOptions {
   maxExactTerms?: number;
 }
 

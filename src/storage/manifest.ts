@@ -7,7 +7,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function parseManifestJson(raw: string): IndexManifest {
+function parseManifestJson(raw: string): IndexManifest {
   const parsed = parseJsonColumn<unknown>(raw, "index_manifest.manifest_json");
   if (
     !isRecord(parsed) ||

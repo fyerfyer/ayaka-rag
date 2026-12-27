@@ -115,7 +115,7 @@ describe("resolveConfig", () => {
     }
   });
 
-  it("requires dataDir and rejects unknown top-level keys", () => {
+  it("rejects unknown top-level keys including queue, redis and ingest.worker", () => {
     expect(() => resolveConfig({ ...baseConfig(), dataDir: "" }, {})).toThrow(ConfigError);
     expect(() =>
       resolveConfig({ ...baseConfig(), preset: "hybrid" } as unknown as RagConfig, {}),
@@ -125,6 +125,26 @@ describe("resolveConfig", () => {
         resolveConfig({ ...baseConfig(), [key]: {} } as unknown as RagConfig, {}),
       ).toThrow(ConfigError);
     }
+    const invalidConfigs = [
+      { ...baseConfig(), queue: {} },
+      { ...baseConfig(), queue: { attempts: 1 } },
+      { ...baseConfig(), redis: { url: "redis://127.0.0.1:6379" } },
+      { ...baseConfig(), ingest: { parseConcurrency: 2, worker: "auto" } },
+    ];
+    for (const invalid of invalidConfigs) {
+      try {
+        resolveConfig(invalid as unknown as RagConfig, {});
+        throw new Error("expected ConfigError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(ConfigError);
+        expect((error as ConfigError).code).toBe("invalid_config");
+      }
+    }
+    const validIngest = resolveConfig(
+      { ...baseConfig(), ingest: { parseConcurrency: 3, upsertBatchSize: 64 } },
+      {},
+    );
+    expect(validIngest.ingest).toEqual({ parseConcurrency: 3, upsertBatchSize: 64 });
   });
 
   it("rejects non-object deps with ConfigError", () => {

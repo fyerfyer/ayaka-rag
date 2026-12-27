@@ -2,6 +2,7 @@ import { QdrantClient } from "@qdrant/js-client-rest";
 import { v5 as uuidv5 } from "uuid";
 import type { ResolvedQdrantConfig } from "../../config.js";
 import { VectorStoreError } from "../../errors.js";
+import { clipText, redactSecrets } from "../../logging.js";
 import type {
   CollectionSpec,
   VectorFilters,
@@ -13,7 +14,6 @@ import type {
 } from "./types.js";
 
 const POINT_NAMESPACE = "f8d0f6a4-2f6a-4f4f-9f6a-0f6a4f4f9f6a";
-const MAX_DETAIL_CHARS = 500;
 
 const TIMEOUT_CODES = new Set([
   "ETIMEDOUT",
@@ -38,7 +38,7 @@ const NETWORK_CODES = new Set([
   "ERR_SOCKET_CLOSED",
 ]);
 
-export interface QdrantConditionLike {
+interface QdrantConditionLike {
   key: string;
   match?: { any?: Array<string | number> };
 }
@@ -63,7 +63,7 @@ export interface QdrantCollectionInfoLike {
   };
 }
 
-export interface QdrantScoredPointLike {
+interface QdrantScoredPointLike {
   score?: number;
   payload?: unknown;
 }
@@ -117,17 +117,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function truncate(value: string, max = MAX_DETAIL_CHARS): string {
-  if (value.length <= max) return value;
-  return `${value.slice(0, max - 3)}...`;
-}
-
-function redact(value: string, secret: string | undefined): string {
-  if (!secret) return value;
-  return value.split(secret).join("[REDACTED]");
-}
-
-function errorMessage(error: unknown): string {
+function formatErrorMessage(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) return error.message;
   if (typeof error === "string") return error;
   if (isRecord(error) && typeof error.message === "string" && error.message.length > 0) {
@@ -171,7 +161,7 @@ function readStatus(error: unknown): number | undefined {
     }
     const name = typeof record.name === "string" ? record.name.toLowerCase() : "";
     if (name.includes("resourceexhausted") || record.retry_after !== undefined) return 429;
-    const message = errorMessage(item);
+    const message = formatErrorMessage(item);
     const unexpected = /unexpected response:\s*(\d{3})/i.exec(message);
     if (unexpected?.[1]) return Number(unexpected[1]);
   }
@@ -194,7 +184,7 @@ function detectTransportFailure(error: unknown): { timedOut: boolean; network: b
       }
       if (record.syscall !== undefined || record.errno !== undefined) network = true;
     }
-    const message = errorMessage(item).toLowerCase();
+    const message = formatErrorMessage(item).toLowerCase();
     if (
       message.includes("fetch failed") ||
       message.includes("network") ||
@@ -426,7 +416,7 @@ export class QdrantVectorStore implements VectorStore {
         ? status === 408 || status === 429 || status >= 500
         : transport.timedOut || transport.network;
     const code = retryable ? "unavailable" : "operation_failed";
-    const detail = truncate(redact(errorMessage(error), this.apiKey));
+    const detail = clipText(redactSecrets(formatErrorMessage(error), [this.apiKey]));
     const statusPart = status !== undefined ? ` with status ${status}` : "";
     return new VectorStoreError(
       `Qdrant ${operation} on collection "${this.collection}" failed${statusPart}: ${detail}`,

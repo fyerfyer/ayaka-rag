@@ -5,7 +5,10 @@ import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ResolvedMineruConfig } from "../../src/config.js";
 import { ParserError } from "../../src/errors.js";
-import { MinerUAdapter, type MinerUAdapterOptions } from "../../src/ingestion/parsers/mineru.js";
+import {
+  MinerUAdapter,
+  type MinerUAdapterOptions,
+} from "../../src/ingestion/parsers/mineru/index.js";
 import type { ParserSource } from "../../src/ingestion/parsers/types.js";
 import { NORMALIZER_VERSION, sha256Hex, stableHash } from "../../src/models.js";
 import { createFakeMineru, type FakeMineruOptions } from "../fakes/fake-mineru.js";

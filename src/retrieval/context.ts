@@ -1,12 +1,12 @@
 import { InvalidArgumentError } from "../errors.js";
 import { normalizeTextKey, type RetrievedChunk } from "../models.js";
 
-export interface ContextOptions {
+interface ContextOptions {
   maxChunks?: number;
   maxChars?: number;
 }
 
-export interface ContextResult {
+interface ContextResult {
   context: RetrievedChunk[];
   trace: {
     maxChunks: number;

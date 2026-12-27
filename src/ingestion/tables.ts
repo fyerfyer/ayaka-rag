@@ -1,7 +1,7 @@
 import * as cheerio from "cheerio";
 import { marked } from "marked";
 
-export interface ParsedTableGridCell {
+interface ParsedTableGridCell {
   rowIndex: number;
   colIndex: number;
   rowSpan: number;

@@ -1,117 +1,53 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { gunzipSync } from "node:zlib";
 import pRetry from "p-retry";
-import type { ResolvedMineruConfig } from "../../config.js";
-import { InvalidArgumentError, ParserError } from "../../errors.js";
-import { NORMALIZER_VERSION, sha256Hex, stableHash } from "../../models.js";
-import { type NormalizedDocument, normalizeParsed } from "../normalizer.js";
-import type { ParseContext, ParseResult, Parser, ParserSource, SourceRef } from "./types.js";
+import type { ResolvedMineruConfig } from "../../../config.js";
+import { InvalidArgumentError, ParserError } from "../../../errors.js";
+import { clipText } from "../../../logging.js";
+import { NORMALIZER_VERSION, stableHash } from "../../../models.js";
+import { type NormalizedDocument, normalizeParsed } from "../../normalizer/index.js";
+import type { ParseContext, ParseResult, Parser, ParserSource, SourceRef } from "../types.js";
+import { type CacheMetadata, readCache, writeCache } from "./cache.js";
+import {
+  DEFAULT_MAX_TIMEOUT_MS,
+  DEFAULT_MIN_TIMEOUT_MS,
+  REQUIRED_OUTPUTS,
+  RETRIES,
+  SUPPORTED_EXTENSIONS,
+  SUPPORTED_MIME_TYPES,
+  TERMINAL_STATUSES,
+} from "./constants.js";
+import {
+  decodeOutputBytes,
+  decodeUtf8,
+  type OutputData,
+  type ParsedOutputs,
+  parseOutputs,
+} from "./outputs.js";
+import {
+  abortableSleep,
+  abortedParserError,
+  describeTaskFailure,
+  errorText,
+  extensionOf,
+  isAbortLike,
+  isRecord,
+  isSuccessStatus,
+  isTimeoutLike,
+  normalizeMimeType,
+  parseCompleteFileId,
+  parseTaskCreated,
+  parseTaskPoll,
+  parseUploadInfo,
+  raceWithAbort,
+  responseStatus,
+  type UploadInfo,
+} from "./protocol.js";
 
 export interface MinerUAdapterOptions {
   fetchImpl?: typeof fetch;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   genericTitlePrefixes?: readonly string[];
   retry?: { minTimeout?: number; maxTimeout?: number };
-}
-
-const RETRIES = 4;
-const DEFAULT_MIN_TIMEOUT_MS = 1_000;
-const DEFAULT_MAX_TIMEOUT_MS = 8_000;
-const MAX_DETAIL_CHARS = 500;
-
-const SUPPORTED_EXTENSIONS = new Set([
-  "pdf",
-  "doc",
-  "docx",
-  "ppt",
-  "pptx",
-  "xls",
-  "xlsx",
-  "rtf",
-  "odt",
-  "ods",
-  "odp",
-  "epub",
-  "ofd",
-  "html",
-  "htm",
-  "mhtml",
-  "csv",
-  "tsv",
-  "png",
-  "jpg",
-  "jpeg",
-  "webp",
-  "bmp",
-]);
-
-const SUPPORTED_MIME_TYPES = new Set([
-  "application/pdf",
-  "application/msword",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.ms-powerpoint",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  "application/vnd.ms-excel",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/rtf",
-  "text/rtf",
-  "application/vnd.oasis.opendocument.text",
-  "application/vnd.oasis.opendocument.spreadsheet",
-  "application/vnd.oasis.opendocument.presentation",
-  "application/epub+zip",
-  "application/ofd",
-  "text/html",
-  "multipart/related",
-  "message/rfc822",
-  "application/x-mimearchive",
-  "text/csv",
-  "application/csv",
-  "text/tab-separated-values",
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/bmp",
-  "image/x-ms-bmp",
-]);
-
-const REQUIRED_OUTPUTS = ["structured_content", "middle_json"] as const;
-const TERMINAL_STATUSES = new Set(["completed", "partial", "failed", "canceled", "cancelled"]);
-
-interface UploadInfo {
-  id: string;
-  uploadUrl: string;
-  uploadHeaders: Record<string, string>;
-}
-
-interface OutputData {
-  bytes: Uint8Array;
-  text: string;
-}
-
-interface ParsedOutputs {
-  primary: Record<string, unknown>;
-  auxiliary: Record<string, unknown> | null;
-}
-
-type ParseOutputsResult = ({ ok: true } & ParsedOutputs) | { ok: false; detail: string };
-
-interface CacheMetadata {
-  taskId: string;
-  rawStatus: string;
-  parserVersion: string;
-}
-
-interface CacheFileEntry {
-  name: string;
-  sha256: string;
-  bytes: number;
-}
-
-interface CachedPayload {
-  outputs: Map<string, OutputData>;
-  metadata: CacheMetadata;
 }
 
 interface RemoteResult {
@@ -135,237 +71,6 @@ interface RequestContext {
   signal?: AbortSignal;
   timeoutSignal: AbortSignal;
   combined: AbortSignal;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function truncate(value: string, max = MAX_DETAIL_CHARS): string {
-  if (value.length <= max) return value;
-  return `${value.slice(0, max - 3)}...`;
-}
-
-function errorText(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  return "unknown error";
-}
-
-function decodeUtf8(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("utf8");
-}
-
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-}
-
-function abortedParserError(context: string, signal: AbortSignal, cause?: unknown): ParserError {
-  const reason = signal.reason ?? cause;
-  return new ParserError(`${context}: aborted`, {
-    code: "aborted",
-    retryable: false,
-    cause: reason,
-  });
-}
-
-function isTimeoutLike(error: unknown): boolean {
-  if (error instanceof Error) {
-    return error.name === "TimeoutError" || /timed?\s*out|timeout/i.test(error.message);
-  }
-  return false;
-}
-
-function isAbortLike(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
-}
-
-async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) throw abortReason(signal);
-  return await new Promise<T>((resolve, reject) => {
-    function cleanup() {
-      signal.removeEventListener("abort", onAbort);
-    }
-    function onAbort() {
-      cleanup();
-      reject(abortReason(signal));
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        cleanup();
-        resolve(value);
-      },
-      (error: unknown) => {
-        cleanup();
-        reject(error);
-      },
-    );
-  });
-}
-
-function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(abortReason(signal));
-  if (ms <= 0) return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    function onAbort() {
-      if (timer !== undefined) clearTimeout(timer);
-      reject(abortReason(signal as AbortSignal));
-    }
-    timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function normalizeMimeType(mimeType: string | undefined): string | undefined {
-  if (!mimeType) return undefined;
-  const normalized = mimeType.split(";")[0]?.trim().toLowerCase();
-  return normalized && normalized.length > 0 ? normalized : undefined;
-}
-
-function extensionOf(filename: string): string | undefined {
-  const base = filename.replace(/\\/g, "/").split("/").pop() ?? "";
-  const dot = base.lastIndexOf(".");
-  if (dot <= 0 || dot === base.length - 1) return undefined;
-  return base.slice(dot + 1).toLowerCase();
-}
-
-function invalidOutput(
-  method: string,
-  displayPath: string,
-  attemptNumber: number,
-  detail: string,
-): ParserError {
-  return new ParserError(
-    `MinerU ${method} ${displayPath} returned invalid output (attempt ${attemptNumber}): ${truncate(detail)}`,
-    { code: "invalid_output", retryable: false },
-  );
-}
-
-function parseUploadInfo(raw: unknown, attemptNumber: number): UploadInfo {
-  const fail = (detail: string) => invalidOutput("POST", "/v1/uploads", attemptNumber, detail);
-  if (!isRecord(raw)) throw fail("expected an object");
-  const id = raw.id;
-  if (typeof id !== "string" || id.length === 0) throw fail("missing id");
-  const uploadUrl = raw.upload_url;
-  if (typeof uploadUrl !== "string" || uploadUrl.length === 0) throw fail("missing upload_url");
-  const uploadHeaders: Record<string, string> = {};
-  if (raw.upload_headers !== undefined && raw.upload_headers !== null) {
-    if (!isRecord(raw.upload_headers)) throw fail("upload_headers must be an object");
-    for (const [key, value] of Object.entries(raw.upload_headers)) {
-      if (typeof value !== "string") throw fail(`upload_headers.${key} must be a string`);
-      uploadHeaders[key] = value;
-    }
-  }
-  return { id, uploadUrl, uploadHeaders };
-}
-
-function parseCompleteFileId(raw: unknown, displayPath: string, attemptNumber: number): string {
-  const fail = (detail: string) => invalidOutput("POST", displayPath, attemptNumber, detail);
-  if (!isRecord(raw)) throw fail("expected an object");
-  if (!isRecord(raw.file)) throw fail("missing file object");
-  const fileId = raw.file.id;
-  if (typeof fileId !== "string" || fileId.length === 0) throw fail("missing file.id");
-  return fileId;
-}
-
-function parseTaskCreated(raw: unknown, attemptNumber: number): { taskId: string; status: string } {
-  const fail = (detail: string) => invalidOutput("POST", "/v1/tasks", attemptNumber, detail);
-  if (!isRecord(raw)) throw fail("expected an object");
-  const taskId = raw.task_id;
-  if (typeof taskId !== "string" || taskId.length === 0) throw fail("missing task_id");
-  const status = raw.status;
-  if (typeof status !== "string" || status.length === 0) throw fail("missing status");
-  return { taskId, status };
-}
-
-function parseTaskPoll(
-  raw: unknown,
-  displayPath: string,
-  attemptNumber: number,
-): { status: string; raw: Record<string, unknown> } {
-  const fail = (detail: string) => invalidOutput("GET", displayPath, attemptNumber, detail);
-  if (!isRecord(raw)) throw fail("expected an object");
-  const status = raw.status;
-  if (typeof status !== "string" || status.length === 0) throw fail("missing status");
-  return { status, raw };
-}
-
-function describeTaskFailure(raw: Record<string, unknown>): string {
-  if (typeof raw.error === "string" && raw.error.length > 0) return raw.error;
-  if (isRecord(raw.error) && typeof raw.error.message === "string") return raw.error.message;
-  if (typeof raw.message === "string" && raw.message.length > 0) return raw.message;
-  return "task did not complete";
-}
-
-function looksLikeJsonBytes(bytes: Uint8Array): boolean {
-  for (const byte of bytes) {
-    if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) continue;
-    return byte === 0x7b || byte === 0x5b;
-  }
-  return false;
-}
-
-function decodeOutputBytes(
-  rawBytes: Uint8Array,
-  outputName: string,
-  displayPath: string,
-): Uint8Array {
-  const isGzip = rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b;
-  if (isGzip && !looksLikeJsonBytes(rawBytes)) {
-    try {
-      return new Uint8Array(gunzipSync(Buffer.from(rawBytes)));
-    } catch (error) {
-      throw new ParserError(
-        `MinerU GET ${displayPath} returned invalid gzip content for ${outputName}: ${truncate(errorText(error))}`,
-        { code: "invalid_output", retryable: false, cause: error },
-      );
-    }
-  }
-  return rawBytes;
-}
-
-function readOutputPayload(
-  output: OutputData | undefined,
-  name: string,
-): { payload: Record<string, unknown> | null; reason: string } {
-  if (!output) return { payload: null, reason: `${name} missing` };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(output.text);
-  } catch (error) {
-    return { payload: null, reason: `${name} is not valid JSON (${truncate(errorText(error))})` };
-  }
-  if (!isRecord(parsed)) return { payload: null, reason: `${name} is not an object` };
-  if (!Array.isArray(parsed.pages) || parsed.pages.length === 0) {
-    return { payload: null, reason: `${name} has no pages` };
-  }
-  return { payload: parsed, reason: "" };
-}
-
-function parseOutputs(outputs: Map<string, OutputData>): ParseOutputsResult {
-  const structured = readOutputPayload(outputs.get("structured_content"), "structured_content");
-  const middle = readOutputPayload(outputs.get("middle_json"), "middle_json");
-  if (structured.payload) {
-    return { ok: true, primary: structured.payload, auxiliary: middle.payload ?? null };
-  }
-  if (middle.payload) {
-    return { ok: true, primary: middle.payload, auxiliary: null };
-  }
-  return {
-    ok: false,
-    detail: `no valid MinerU payload (${structured.reason}; ${middle.reason})`,
-  };
-}
-
-function cacheFileName(outputName: string): string {
-  const cleaned = outputName.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
-  const base = cleaned.length > 0 ? cleaned : "output";
-  return base.endsWith(".json") ? base : `${base}.json`;
 }
 
 export class MinerUAdapter implements Parser {
@@ -416,7 +121,7 @@ export class MinerUAdapter implements Parser {
 
     let selected: SelectedPayload | null = null;
     if (cacheRoot) {
-      const cached = this.readCache(cacheRoot, source, fingerprint);
+      const cached = readCache(cacheRoot, source, fingerprint);
       if (cached) {
         const parsed = parseOutputs(cached.outputs);
         if (parsed.ok) {
@@ -435,7 +140,7 @@ export class MinerUAdapter implements Parser {
       const remote = await this.runRemote(source, ctx);
       const parsed = parseOutputs(remote.outputs);
       if (!parsed.ok) {
-        throw new ParserError(`MinerU output is invalid: ${truncate(parsed.detail)}`, {
+        throw new ParserError(`MinerU output is invalid: ${clipText(parsed.detail)}`, {
           code: "invalid_output",
           retryable: false,
         });
@@ -451,7 +156,7 @@ export class MinerUAdapter implements Parser {
         cacheHit: false,
       };
       if (cacheRoot) {
-        this.writeCache(cacheRoot, source, fingerprint, selected.outputs, selected.metadata);
+        writeCache(cacheRoot, source, fingerprint, selected.outputs, selected.metadata);
       }
     }
 
@@ -469,7 +174,7 @@ export class MinerUAdapter implements Parser {
       });
     } catch (error) {
       if (error instanceof InvalidArgumentError) {
-        throw new ParserError(`MinerU output could not be normalized: ${truncate(error.message)}`, {
+        throw new ParserError(`MinerU output could not be normalized: ${clipText(error.message)}`, {
           code: "invalid_output",
           retryable: false,
           cause: error,
@@ -521,7 +226,7 @@ export class MinerUAdapter implements Parser {
     try {
       uploadTarget = new URL(upload.uploadUrl, `${baseUrl}/`);
     } catch (error) {
-      throw new ParserError(`MinerU upload_url is invalid: ${truncate(upload.uploadUrl)}`, {
+      throw new ParserError(`MinerU upload_url is invalid: ${clipText(upload.uploadUrl)}`, {
         code: "invalid_output",
         retryable: false,
         cause: error,
@@ -570,7 +275,7 @@ export class MinerUAdapter implements Parser {
     const rawStatus = terminal.status;
     if (rawStatus === "failed" || rawStatus === "canceled" || rawStatus === "cancelled") {
       throw new ParserError(
-        `MinerU task ${taskInfo.taskId} ${rawStatus} (GET ${pollPath}): ${truncate(describeTaskFailure(terminal.raw))}`,
+        `MinerU task ${taskInfo.taskId} ${rawStatus} (GET ${pollPath}): ${clipText(describeTaskFailure(terminal.raw))}`,
         { code: "task_failed", retryable: false },
       );
     }
@@ -693,13 +398,13 @@ export class MinerUAdapter implements Parser {
           throw abortedParserError("MinerU task polling aborted", signal, error);
         }
         if (isAbortLike(error)) {
-          throw new ParserError(`MinerU task polling aborted: ${truncate(errorText(error))}`, {
+          throw new ParserError(`MinerU task polling aborted: ${clipText(errorText(error))}`, {
             code: "aborted",
             retryable: false,
             cause: error,
           });
         }
-        throw new ParserError(`MinerU task polling sleep failed: ${truncate(errorText(error))}`, {
+        throw new ParserError(`MinerU task polling sleep failed: ${clipText(errorText(error))}`, {
           code: "parse_failed",
           retryable: false,
           cause: error,
@@ -735,7 +440,7 @@ export class MinerUAdapter implements Parser {
       if (!isSuccessStatus(status)) {
         const bodyText = await this.readErrorBody(response, ctx);
         throw new ParserError(
-          `MinerU ${method} ${displayPath} failed with status ${status} (attempt ${attemptNumber}): ${truncate(bodyText)}`,
+          `MinerU ${method} ${displayPath} failed with status ${status} (attempt ${attemptNumber}): ${clipText(bodyText)}`,
           { code: "http_error", retryable: status === 429 || status >= 500, status },
         );
       }
@@ -745,7 +450,7 @@ export class MinerUAdapter implements Parser {
         parsed = JSON.parse(text);
       } catch (error) {
         throw new ParserError(
-          `MinerU ${method} ${displayPath} returned invalid JSON (attempt ${attemptNumber}): ${truncate(text)}`,
+          `MinerU ${method} ${displayPath} returned invalid JSON (attempt ${attemptNumber}): ${clipText(text)}`,
           { code: "invalid_output", retryable: false, cause: error },
         );
       }
@@ -771,7 +476,7 @@ export class MinerUAdapter implements Parser {
       if (!isSuccessStatus(status)) {
         const bodyText = await this.readErrorBody(response, ctx);
         throw new ParserError(
-          `MinerU GET ${displayPath} failed with status ${status} (attempt ${attemptNumber}): ${truncate(bodyText)}`,
+          `MinerU GET ${displayPath} failed with status ${status} (attempt ${attemptNumber}): ${clipText(bodyText)}`,
           { code: "http_error", retryable: status === 429 || status >= 500, status },
         );
       }
@@ -800,7 +505,7 @@ export class MinerUAdapter implements Parser {
       if (!isSuccessStatus(status)) {
         const bodyText = await this.readErrorBody(response, ctx);
         throw new ParserError(
-          `MinerU ${method} ${displayPath} failed with status ${status} (attempt ${attemptNumber}): ${truncate(bodyText)}`,
+          `MinerU ${method} ${displayPath} failed with status ${status} (attempt ${attemptNumber}): ${clipText(bodyText)}`,
           { code: "http_error", retryable: status === 429 || status >= 500, status },
         );
       }
@@ -905,14 +610,14 @@ export class MinerUAdapter implements Parser {
     } catch (error) {
       if (signal?.aborted) {
         if (error instanceof ParserError && error.code === "aborted") throw error;
-        throw new ParserError(`MinerU request aborted: ${truncate(errorText(error))}`, {
+        throw new ParserError(`MinerU request aborted: ${clipText(errorText(error))}`, {
           code: "aborted",
           retryable: false,
           cause: error,
         });
       }
       if (error instanceof ParserError) throw error;
-      throw new ParserError(`MinerU request failed: ${truncate(errorText(error))}`, {
+      throw new ParserError(`MinerU request failed: ${clipText(errorText(error))}`, {
         code: "parse_failed",
         retryable: false,
         cause: error,
@@ -929,7 +634,7 @@ export class MinerUAdapter implements Parser {
         cause: error,
       });
     }
-    const detail = truncate(errorText(error));
+    const detail = clipText(errorText(error));
     if (ctx.timeoutSignal.aborted || isTimeoutLike(error)) {
       return new ParserError(
         `${base} timed out after ${this.config.requestTimeoutMs}ms (attempt ${ctx.attemptNumber}): ${detail}`,
@@ -948,124 +653,4 @@ export class MinerUAdapter implements Parser {
       { code: "parse_failed", retryable: true, cause: error },
     );
   }
-
-  private readCache(root: string, source: ParserSource, fingerprint: string): CachedPayload | null {
-    try {
-      const manifestPath = path.join(root, "manifest.json");
-      if (!existsSync(manifestPath)) return null;
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
-      if (!isRecord(manifest) || !isRecord(manifest.files) || !isRecord(manifest.metadata)) {
-        return null;
-      }
-      const meta = manifest.metadata;
-      if (
-        typeof meta.taskId !== "string" ||
-        typeof meta.rawStatus !== "string" ||
-        typeof meta.parserVersion !== "string"
-      ) {
-        return null;
-      }
-      if (meta.sourceHash !== undefined && meta.sourceHash !== source.sourceHash) return null;
-      if (meta.parserFingerprint !== undefined && meta.parserFingerprint !== fingerprint) {
-        return null;
-      }
-
-      const outputs = new Map<string, OutputData>();
-      for (const [outputName, entry] of Object.entries(manifest.files)) {
-        if (!isRecord(entry)) return null;
-        const name = entry.name;
-        const sha = entry.sha256;
-        const bytes = entry.bytes;
-        if (
-          typeof name !== "string" ||
-          name.length === 0 ||
-          path.basename(name) !== name ||
-          name === "." ||
-          name === ".."
-        ) {
-          return null;
-        }
-        if (typeof sha !== "string" || !/^[0-9a-f]{64}$/i.test(sha)) return null;
-        if (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 0) return null;
-        const data = readFileSync(path.join(root, name));
-        if (data.byteLength !== bytes) return null;
-        if (sha256Hex(data) !== sha.toLowerCase()) return null;
-        outputs.set(outputName, { bytes: new Uint8Array(data), text: data.toString("utf8") });
-      }
-      if (outputs.size === 0) return null;
-      return {
-        outputs,
-        metadata: {
-          taskId: meta.taskId,
-          rawStatus: meta.rawStatus,
-          parserVersion: meta.parserVersion,
-        },
-      };
-    } catch (error) {
-      // Corrupted or unreadable cache entries are treated as misses and overwritten.
-      void error;
-      return null;
-    }
-  }
-
-  private writeCache(
-    root: string,
-    source: ParserSource,
-    fingerprint: string,
-    outputs: Map<string, OutputData>,
-    metadata: CacheMetadata,
-  ): void {
-    const parent = path.dirname(root);
-    const tempDir = path.join(parent, `.${path.basename(root)}.${process.pid}.${randomUUID()}.tmp`);
-    try {
-      mkdirSync(tempDir, { recursive: true });
-      const files: Record<string, CacheFileEntry> = {};
-      for (const [outputName, output] of outputs) {
-        const name = cacheFileName(outputName);
-        const bytes = Buffer.from(output.bytes);
-        writeFileSync(path.join(tempDir, name), bytes);
-        files[outputName] = {
-          name,
-          sha256: sha256Hex(output.bytes),
-          bytes: bytes.byteLength,
-        };
-      }
-      const manifest = {
-        files,
-        metadata: {
-          taskId: metadata.taskId,
-          rawStatus: metadata.rawStatus,
-          parserVersion: metadata.parserVersion,
-          sourceHash: source.sourceHash,
-          parserFingerprint: fingerprint,
-        },
-      };
-      writeFileSync(path.join(tempDir, "manifest.json"), JSON.stringify(manifest, null, 2));
-      if (existsSync(root)) rmSync(root, { recursive: true, force: true });
-      renameSync(tempDir, root);
-    } catch (error) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true });
-      } catch {
-        // Preserve the original cache write failure.
-      }
-      throw new ParserError(
-        `Failed to write MinerU cache at ${root}: ${truncate(errorText(error))}`,
-        {
-          code: "parse_failed",
-          retryable: false,
-          cause: error,
-        },
-      );
-    }
-  }
-}
-
-function responseStatus(response: Response): number {
-  if (typeof response.status === "number") return response.status;
-  return response.ok === true ? 200 : 0;
-}
-
-function isSuccessStatus(status: number): boolean {
-  return status >= 200 && status < 300;
 }

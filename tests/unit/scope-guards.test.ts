@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import * as api from "../../src/index.js";
@@ -19,16 +19,13 @@ function walk(dir: string): string[] {
 }
 
 describe("scope guards", () => {
-  it("public exports do not include removed or out-of-scope APIs", () => {
+  it("public exports expose the slim SDK API and do not include removed or out-of-scope APIs", () => {
     const indexFile = path.join(root, "src/index.ts");
     const content = readFileSync(indexFile, "utf8");
     for (const forbidden of [
       "asTool",
       "RetrievalTool",
       "ToolSearchResult",
-      "submitDocuments",
-      "startWorker",
-      "JobHandle",
       "buildIndex",
       "ask(",
       "preset",
@@ -37,23 +34,45 @@ describe("scope guards", () => {
       "ResolvedEmbeddingConfig",
       "ResolvedMineruConfig",
       "ResolvedQdrantConfig",
+      "AddDocumentsOptions",
+      "QueueDriver",
+      "QueueConfigInput",
+      "RedisConfigInput",
+      "StartWorkerOptions",
+      "WorkerHandle",
+      "startWorker",
+      "jobId",
+      "queueName",
     ]) {
-      expect(content).not.toContain(forbidden);
+      expect(content, `src/index.ts must not contain ${forbidden}`).not.toContain(forbidden);
     }
     const lexicalSource = readFileSync(path.join(root, "src/indexing/lexical.ts"), "utf8");
     expect(lexicalSource).not.toContain("evidence-store");
     expect(lexicalSource).not.toContain("EvidenceStore");
 
     const exported = Object.keys(api);
-    expect(exported).toEqual(
-      expect.arrayContaining(["Rag", "ConfigError", "IndexNotReadyError", "CONTRACT_VERSION"]),
-    );
+    const expectedExports = [
+      "AyakaRagError",
+      "CONTRACT_VERSION",
+      "ConfigError",
+      "EmbeddingError",
+      "IndexNotReadyError",
+      "IngestCancelledError",
+      "IngestLockedError",
+      "InvalidArgumentError",
+      "JobError",
+      "JobHandle",
+      "ParserError",
+      "Rag",
+      "RagLockedError",
+      "StorageError",
+      "VectorStoreError",
+    ].sort();
+    expect([...exported].sort()).toEqual(expectedExports);
     for (const forbiddenKey of [
       "asTool",
       "ask",
-      "submitDocuments",
-      "startWorker",
-      "JobHandle",
+      "addDocuments",
       "RetrievalTool",
       "ToolSearchResult",
       "buildIndex",
@@ -64,17 +83,100 @@ describe("scope guards", () => {
     }
     const prototype = api.Rag.prototype as unknown as Record<string, unknown>;
     expect(typeof api.Rag.open).toBe("function");
-    for (const method of ["addDocuments", "search", "status", "close"]) {
+    for (const method of ["submitDocuments", "search", "status", "close"]) {
       expect(typeof prototype[method]).toBe("function");
     }
-    for (const forbiddenMethod of [
-      "asTool",
-      "ask",
-      "submitDocuments",
-      "startWorker",
-      "buildIndex",
-    ]) {
+    for (const forbiddenMethod of ["startWorker", "addDocuments", "asTool", "ask", "buildIndex"]) {
       expect(prototype[forbiddenMethod]).toBeUndefined();
+    }
+    const jobHandlePrototype = api.JobHandle.prototype as unknown as Record<string, unknown>;
+    for (const method of ["snapshot", "wait", "cancel", "retry"]) {
+      expect(typeof jobHandlePrototype[method]).toBe("function");
+    }
+    expect(jobHandlePrototype.queueName).toBeUndefined();
+  });
+
+  it("removes external queue backends, worker APIs, CLI and custom queue interfaces", () => {
+    for (const removed of [
+      "src/cli.ts",
+      "src/queue/bullmq-backend.ts",
+      "src/queue/redis.ts",
+      "src/queue/queue-backend.ts",
+      "src/queue/queue-service.ts",
+      "src/queue/logging.ts",
+      "src/ingestion/parsers/mineru.ts",
+      "src/ingestion/normalizer.ts",
+    ]) {
+      expect(existsSync(path.join(root, removed)), `${removed} must not exist`).toBe(false);
+    }
+    for (const present of [
+      "src/logging.ts",
+      "src/ingestion/discovery.ts",
+      "src/ingestion/document.ts",
+      "src/ingestion/embedding-vectors.ts",
+      "src/ingestion/parsers/mineru/index.ts",
+      "src/ingestion/normalizer/index.ts",
+    ]) {
+      expect(existsSync(path.join(root, present)), `${present} must exist`).toBe(true);
+    }
+    const srcFiles = walk(path.join(root, "src"));
+    const importRe = /from\s+["'](bullmq|ioredis)["']/g;
+    for (const file of srcFiles) {
+      const relative = path.relative(root, file).replaceAll("\\", "/");
+      const content = readFileSync(file, "utf8");
+      for (const match of content.matchAll(importRe)) {
+        expect.fail(`${relative} must not import ${match[1]}`);
+      }
+      for (const forbidden of [
+        "IngestQueueBackend",
+        "QueueService",
+        "QueueDriver",
+        "StartWorkerOptions",
+        "WorkerHandle",
+        "validateJobId",
+        "buildBullJobOptions",
+      ]) {
+        expect(content, `${relative} must not contain ${forbidden}`).not.toContain(forbidden);
+      }
+    }
+    const queueFiles = readdirSync(path.join(root, "src/queue")).sort();
+    expect(queueFiles).toEqual([
+      "constants.ts",
+      "job-data.ts",
+      "job-handle.ts",
+      "progress.ts",
+      "sqlite-backend.ts",
+      "sqlite-store.ts",
+      "worker-core.ts",
+    ]);
+    const clientSource = readFileSync(path.join(root, "src/client.ts"), "utf8");
+    for (const forbidden of ["startWorker", "WorkerHandle", "QueueService", "jobId"]) {
+      expect(clientSource).not.toContain(forbidden);
+    }
+    const modelsSource = readFileSync(path.join(root, "src/models.ts"), "utf8");
+    for (const forbidden of [
+      "WorkerHandle",
+      "StartWorkerOptions",
+      "QueueDriver",
+      "jobId",
+      "queueName",
+      "paused",
+      "prioritized",
+      "waiting-children",
+    ]) {
+      expect(modelsSource).not.toContain(forbidden);
+    }
+    const configSource = readFileSync(path.join(root, "src/config.ts"), "utf8");
+    for (const forbidden of [
+      "QueueConfigInput",
+      "RedisConfigInput",
+      "ResolvedRedisConfig",
+      "driver",
+      "queueName",
+      "redis",
+      "ingest.worker",
+    ]) {
+      expect(configSource).not.toContain(forbidden);
     }
   });
 

@@ -5,7 +5,7 @@ import { ConfigError } from "./errors.js";
 
 export type LanguageCode = "en" | "zh";
 
-export interface LanguageResource {
+interface LanguageResource {
   language: LanguageCode;
   version: number;
   genericTitlePrefixes: string[];

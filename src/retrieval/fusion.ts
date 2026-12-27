@@ -12,7 +12,7 @@ export interface FusedHit {
   metadata: Record<string, unknown>;
 }
 
-export interface ReciprocalRankFusionOptions {
+interface ReciprocalRankFusionOptions {
   k?: number;
   weights?: Record<string, number>;
 }

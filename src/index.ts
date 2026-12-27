@@ -11,8 +11,12 @@ export {
   ConfigError,
   EmbeddingError,
   IndexNotReadyError,
+  IngestCancelledError,
+  IngestLockedError,
   InvalidArgumentError,
+  JobError,
   ParserError,
+  RagLockedError,
   StorageError,
   VectorStoreError,
 } from "./errors.js";
@@ -33,7 +37,6 @@ export type {
   SourceRef,
 } from "./ingestion/parsers/types.js";
 export type {
-  AddDocumentsOptions,
   Block,
   Chunk,
   Citation,
@@ -49,6 +52,11 @@ export type {
   IngestItemReport,
   IngestReport,
   IngestStage,
+  JobCancelOutcome,
+  JobProgress,
+  JobRetryOutcome,
+  JobSnapshot,
+  JobState,
   KBCounts,
   KBStatus,
   Page,
@@ -56,8 +64,11 @@ export type {
   SearchFilters,
   SearchOptions,
   SearchResult,
+  SubmitDocumentsOptions,
   Table,
   TableCell,
+  WaitForJobOptions,
 } from "./models.js";
 export { CONTRACT_VERSION } from "./models.js";
+export { JobHandle } from "./queue/job-handle.js";
 export type { LanguageCode } from "./resources.js";

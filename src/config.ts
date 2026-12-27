@@ -79,6 +79,18 @@ export interface ResolvedQdrantConfig {
   timeoutMs: number;
 }
 
+export interface ResolvedQueueConfig {
+  attempts: number;
+  backoffDelayMs: number;
+  lockDurationMs: number;
+  stalledIntervalMs: number;
+  maxStalledCount: number;
+  keepCompleted: number;
+  keepFailed: number;
+  pollIntervalMs: number;
+  cancelPollIntervalMs: number;
+}
+
 export interface ResolvedConfig {
   dataDir: string;
   language: LanguageCode;
@@ -89,6 +101,23 @@ export interface ResolvedConfig {
   qdrant: ResolvedQdrantConfig | null;
   retrieval: { topK: number; maxContextChars: number };
   ingest: { parseConcurrency: number; upsertBatchSize: number };
+  queue: ResolvedQueueConfig;
+}
+
+const DEFAULT_QUEUE_CONFIG: Readonly<ResolvedQueueConfig> = {
+  attempts: 3,
+  backoffDelayMs: 1000,
+  lockDurationMs: 30_000,
+  stalledIntervalMs: 30_000,
+  maxStalledCount: 1,
+  keepCompleted: 1000,
+  keepFailed: 1000,
+  pollIntervalMs: 500,
+  cancelPollIntervalMs: 500,
+};
+
+function resolveQueueConfig(overrides: Partial<ResolvedQueueConfig> = {}): ResolvedQueueConfig {
+  return { ...DEFAULT_QUEUE_CONFIG, ...overrides };
 }
 
 const SecretFields = {
@@ -248,6 +277,7 @@ export function resolveConfig(
   input: RagConfig,
   env: NodeJS.ProcessEnv = process.env,
   depsInput: RagDependencies = {},
+  queueOverrides?: Partial<ResolvedQueueConfig>,
 ): ResolvedConfig {
   if (typeof depsInput !== "object" || depsInput === null || Array.isArray(depsInput)) {
     throw new ConfigError("deps must be an object", { code: "invalid_config" });
@@ -356,5 +386,6 @@ export function resolveConfig(
     qdrant,
     retrieval: raw.retrieval ?? { topK: 10, maxContextChars: 14_000 },
     ingest: raw.ingest ?? { parseConcurrency: 2, upsertBatchSize: 256 },
+    queue: resolveQueueConfig(queueOverrides),
   };
 }

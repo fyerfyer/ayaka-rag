@@ -1,4 +1,5 @@
 import { StorageError } from "../errors.js";
+import { errorMessage } from "../logging.js";
 import type {
   Block,
   Chunk,
@@ -30,7 +31,6 @@ import {
 import {
   canonicalJson,
   type Db,
-  errorMessage,
   LEXICAL_BACKEND,
   LEXICAL_BM25_B,
   LEXICAL_BM25_K1,
@@ -54,12 +54,12 @@ export interface CommitDocumentInput {
   vectorStore: IndexManifest["vectorStore"];
 }
 
-export interface OldChunkRef {
+interface OldChunkRef {
   chunkId: string;
   vectorHash: string;
 }
 
-export interface CommitDocumentResult {
+interface CommitDocumentResult {
   manifest: IndexManifest;
   oldChunks: OldChunkRef[];
   replaced: boolean;

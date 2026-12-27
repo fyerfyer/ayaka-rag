@@ -1,4 +1,11 @@
-import { type Block, type Chunk, makeChunkContentHash, makeChunkId } from "../models.js";
+import {
+  type Block,
+  type Chunk,
+  makeChunkContentHash,
+  makeChunkId,
+  stableHashWithLength,
+} from "../models.js";
+import { canonicalJson } from "../storage/sqlite.js";
 
 export const CHUNKING_CONFIG = {
   strategy: "section_max",
@@ -6,7 +13,11 @@ export const CHUNKING_CONFIG = {
   maxEmbeddingChars: 12000,
 } as const;
 
-export interface ChunkBlocksInput {
+export function getChunkingHash(): string {
+  return stableHashWithLength(32, canonicalJson(CHUNKING_CONFIG));
+}
+
+interface ChunkBlocksInput {
   documentId: string;
   blocks: Block[];
   documentTitle?: string;

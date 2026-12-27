@@ -1,7 +1,7 @@
 import { StorageError } from "../errors.js";
+import { errorMessage } from "../logging.js";
 import {
   type Db,
-  errorMessage,
   LEXICAL_BACKEND,
   LEXICAL_BM25_B,
   LEXICAL_BM25_K1,
@@ -13,7 +13,7 @@ import {
 } from "../storage/sqlite.js";
 import { prepareLexicalQuery, prepareLexicalText } from "../text/lexical-tokens.js";
 
-export interface LexicalHit {
+interface LexicalHit {
   chunkId: string;
   score: number;
 }

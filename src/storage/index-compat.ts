@@ -2,7 +2,7 @@ import { IndexNotReadyError } from "../errors.js";
 import type { IndexManifest } from "../models.js";
 import { LEXICAL_BACKEND, LEXICAL_BM25_B, LEXICAL_BM25_K1, LEXICAL_TOKENIZER } from "./sqlite.js";
 
-export interface IndexCompatibilityInput {
+interface IndexCompatibilityInput {
   embeddingModel: string;
   embeddingNormalize: boolean;
   embeddingDimension?: number;
@@ -11,7 +11,7 @@ export interface IndexCompatibilityInput {
   vectorStore: { name: string; collection: string | null };
 }
 
-export interface IndexCompatibilityIssue {
+interface IndexCompatibilityIssue {
   code: "index_stale";
   message: string;
 }

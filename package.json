@@ -21,7 +21,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && node scripts/build-resources.mjs",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/build-resources.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome check src tests scripts",
     "format": "biome check --write src tests scripts",

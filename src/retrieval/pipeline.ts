@@ -21,7 +21,7 @@ import { assertIndexCompatible } from "../storage/index-compat.js";
 import { buildContext } from "./context.js";
 import { type FusedHit, type RankedItem, reciprocalRankFusion } from "./fusion.js";
 
-export interface RetrievalEmbedder {
+interface RetrievalEmbedder {
   embed(texts: string[], options?: { signal?: AbortSignal }): Promise<number[][]>;
 }
 

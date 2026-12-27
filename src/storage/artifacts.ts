@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { StorageError } from "../errors.js";
+import { errorMessage } from "../logging.js";
 import type { ImageAsset } from "../models.js";
-import { errorMessage } from "./sqlite.js";
 
 const FALLBACK_FILENAME = "source.bin";
 
@@ -34,7 +34,7 @@ function sanitizeFilename(value: string): string {
 
 export class ArtifactStore {
   readonly parseCacheDir: string;
-  private readonly dataDir: string;
+  readonly dataDir: string;
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir);

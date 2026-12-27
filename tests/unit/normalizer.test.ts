@@ -4,7 +4,7 @@ import {
   NORMALIZER_VERSION,
   type NormalizeParsedInput,
   normalizeParsed,
-} from "../../src/ingestion/normalizer.js";
+} from "../../src/ingestion/normalizer/index.js";
 import { parseHtmlTable, parseMarkdownTable } from "../../src/ingestion/tables.js";
 import { makeBlockId, makeTableCellId, makeTableId } from "../../src/models.js";
 

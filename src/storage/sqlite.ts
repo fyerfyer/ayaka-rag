@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { AyakaRagError, StorageError } from "../errors.js";
+import { errorMessage } from "../logging.js";
 import { stableHashWithLength, utcNow } from "../models.js";
 import { prepareLexicalText } from "../text/lexical-tokens.js";
 import { migrateDatabase } from "./migrations.js";
@@ -13,10 +14,6 @@ export const LEXICAL_BACKEND = "fts5_word_bm25" as const;
 export const LEXICAL_TOKENIZER = "porter unicode61" as const;
 export const LEXICAL_BM25_K1 = 1.2;
 export const LEXICAL_BM25_B = 0.75;
-
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function sortJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {

@@ -882,6 +882,7 @@ describe("database migrations", () => {
       ).map((row) => row.name);
       expect(tables).toContain("documents");
       expect(tables).toContain("chunks_fts_word");
+      expect(tables).toContain("ingest_jobs");
       migrateDatabase(raw);
       expect(raw.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
     } finally {
@@ -917,6 +918,40 @@ describe("database migrations", () => {
       expect(opened.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
       const store = new EvidenceStore(opened);
       expect(store.getDocument("doc-legacy")?.title).toBe("Legacy");
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("upgrades a v1 database to v2 while preserving canonical data", () => {
+    const dbPath = path.join(workDir, "v1.sqlite");
+    const raw = new Database(dbPath);
+    try {
+      raw.exec(MIGRATIONS[0]?.sql ?? "");
+      raw.pragma("user_version = 1");
+      raw
+        .prepare(
+          "INSERT INTO documents (id, source_path, source_hash, filename, title, page_count, created_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("doc-v1", "/tmp/v1.pdf", "hash-v1", "v1.pdf", "V1", 1, "2026-12-24T00:00:00Z", "{}");
+      expect(
+        raw
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ingest_jobs'")
+          .get(),
+      ).toBeUndefined();
+    } finally {
+      raw.close();
+    }
+    const opened = openDatabase(dbPath);
+    try {
+      expect(opened.pragma("user_version", { simple: true })).toBe(2);
+      expect(
+        opened
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ingest_jobs'")
+          .get(),
+      ).toBeDefined();
+      const store = new EvidenceStore(opened);
+      expect(store.getDocument("doc-v1")?.title).toBe("V1");
     } finally {
       opened.close();
     }

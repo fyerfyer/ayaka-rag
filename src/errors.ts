@@ -1,4 +1,4 @@
-export interface AyakaRagErrorOptions {
+interface AyakaRagErrorOptions {
   code?: string;
   cause?: unknown;
 }
@@ -72,5 +72,70 @@ export class VectorStoreError extends AyakaRagError {
     super(message, { code: options.code ?? "vector_store_error", cause: options.cause });
     this.retryable = options.retryable ?? false;
     this.status = options.status;
+  }
+}
+
+export class JobError extends AyakaRagError {
+  readonly retryable: boolean;
+  readonly jobId?: string;
+  readonly attemptsMade?: number;
+
+  constructor(
+    message: string,
+    options: AyakaRagErrorOptions & {
+      retryable?: boolean;
+      jobId?: string;
+      attemptsMade?: number;
+    } = {},
+  ) {
+    super(message, { code: options.code ?? "queue_error", cause: options.cause });
+    this.retryable = options.retryable ?? false;
+    this.jobId = options.jobId;
+    this.attemptsMade = options.attemptsMade;
+  }
+}
+
+interface IngestLockOwnerInfo {
+  pid?: number;
+  hostname?: string;
+  owner?: string;
+  acquiredAt?: string;
+}
+
+export class RagLockedError extends AyakaRagError {
+  readonly owner?: IngestLockOwnerInfo;
+
+  constructor(
+    message: string,
+    options: AyakaRagErrorOptions & { owner?: IngestLockOwnerInfo } = {},
+  ) {
+    super(message, { code: options.code ?? "rag_locked", cause: options.cause });
+    this.owner = options.owner;
+  }
+}
+
+export class IngestLockedError extends AyakaRagError {
+  readonly retryable: boolean;
+  readonly owner?: IngestLockOwnerInfo;
+
+  constructor(
+    message: string,
+    options: AyakaRagErrorOptions & {
+      retryable?: boolean;
+      owner?: IngestLockOwnerInfo;
+    } = {},
+  ) {
+    super(message, { code: options.code ?? "ingest_locked", cause: options.cause });
+    this.retryable = options.retryable ?? true;
+    this.owner = options.owner;
+  }
+}
+
+export class IngestCancelledError extends AyakaRagError {
+  readonly retryable: boolean;
+
+  constructor(message: string, options: AyakaRagErrorOptions & { retryable?: boolean } = {}) {
+    super(message, { code: options.code ?? "cancelled", cause: options.cause });
+    this.retryable = options.retryable ?? false;
   }
 }

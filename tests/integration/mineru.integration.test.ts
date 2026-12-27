@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { MinerUAdapter } from "../../src/ingestion/parsers/mineru.js";
+import { MinerUAdapter } from "../../src/ingestion/parsers/mineru/index.js";
 import { makeDocumentId, sha256Hex } from "../../src/models.js";
 
 const enabled = process.env.AYAKA_INTEGRATION === "1";

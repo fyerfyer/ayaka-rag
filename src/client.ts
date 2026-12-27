@@ -1,31 +1,31 @@
-import { mkdirSync } from "node:fs";
 import path from "node:path";
 import {
   type RagConfig,
   type RagDependencies,
   type ResolvedConfig,
+  type ResolvedQueueConfig,
   resolveConfig,
 } from "./config.js";
 import { AyakaRagError, ConfigError } from "./errors.js";
+import { getChunkingHash } from "./indexing/chunking.js";
 import { EmbeddingClient } from "./indexing/embeddings.js";
 import { LexicalIndex } from "./indexing/lexical.js";
 import { QdrantVectorStore } from "./indexing/vectorstores/qdrant.js";
 import type { VectorStore } from "./indexing/vectorstores/types.js";
-import { getChunkingHash, IngestionEngine } from "./ingestion/engine.js";
-import { MinerUAdapter } from "./ingestion/parsers/mineru.js";
+import { IngestionEngine } from "./ingestion/engine.js";
+import { MinerUAdapter } from "./ingestion/parsers/mineru/index.js";
 import type { Parser } from "./ingestion/parsers/types.js";
-import type {
-  AddDocumentsOptions,
-  IngestReport,
-  KBStatus,
-  SearchOptions,
-  SearchResult,
-} from "./models.js";
+import { clipText, errorMessage } from "./logging.js";
+import type { KBStatus, SearchOptions, SearchResult, SubmitDocumentsOptions } from "./models.js";
+import { validateSubmitOptions, validateSubmitPaths } from "./queue/job-data.js";
+import { JobHandle } from "./queue/job-handle.js";
+import { SqliteQueueBackend } from "./queue/sqlite-backend.js";
 import { loadLanguageResource } from "./resources.js";
 import { RetrievalPipeline } from "./retrieval/pipeline.js";
 import { ArtifactStore } from "./storage/artifacts.js";
 import { EvidenceStore } from "./storage/evidence-store.js";
-import { indexCompatibilityIssues } from "./storage/index-compat.js";
+import { assertIndexCompatible, indexCompatibilityIssues } from "./storage/index-compat.js";
+import { RagInstanceLock } from "./storage/instance-lock.js";
 import { type Db, openDatabase } from "./storage/sqlite.js";
 
 interface RagRuntime {
@@ -39,14 +39,8 @@ interface RagRuntime {
   lexical: LexicalIndex;
   engine: IngestionEngine;
   pipeline: RetrievalPipeline;
-}
-
-function clipText(value: string, maxLength = 500): string {
-  return value.length > maxLength ? `${value.slice(0, maxLength - 3)}...` : value;
-}
-
-function errorMessage(error: unknown): string {
-  return clipText(error instanceof Error ? error.message : String(error));
+  queue: SqliteQueueBackend;
+  instanceLock: RagInstanceLock;
 }
 
 export class Rag {
@@ -58,15 +52,22 @@ export class Rag {
     this.deps = deps;
   }
 
-  static async open(config: RagConfig, deps?: RagDependencies): Promise<Rag> {
-    const resolved = resolveConfig(config, process.env, deps);
+  static async open(config: RagConfig, deps?: RagDependencies): Promise<Rag>;
+  static async open(
+    config: RagConfig,
+    deps?: RagDependencies,
+    queueOverrides?: Partial<ResolvedQueueConfig>,
+  ): Promise<Rag> {
+    const resolved = resolveConfig(config, process.env, deps, queueOverrides);
     const language = loadLanguageResource(resolved.language);
-    mkdirSync(resolved.dataDir, { recursive: true });
-    const db = openDatabase(path.join(resolved.dataDir, "ayaka.sqlite3"));
+    const instanceLock = new RagInstanceLock(resolved.dataDir);
+    await instanceLock.acquire(`rag:${process.pid}`);
+    let db: Db | null = null;
     let createdParser: Parser | null = null;
     let createdVectorStore: VectorStore | null = null;
     let embedder: EmbeddingClient | null = null;
     try {
+      db = openDatabase(path.join(resolved.dataDir, "ayaka.sqlite3"));
       const store = new EvidenceStore(db);
       const artifacts = new ArtifactStore(resolved.dataDir);
 
@@ -110,6 +111,7 @@ export class Rag {
         embeddingModel: resolved.embedding.model,
         embeddingNormalize: resolved.embedding.normalize,
         parseConcurrency: resolved.ingest.parseConcurrency,
+        embedBatchSize: resolved.embedding.batchSize,
         upsertBatchSize: resolved.ingest.upsertBatchSize,
       });
       const pipeline = new RetrievalPipeline({
@@ -123,6 +125,7 @@ export class Rag {
         defaultTopK: resolved.retrieval.topK,
         defaultMaxContextChars: resolved.retrieval.maxContextChars,
       });
+      const queue = new SqliteQueueBackend({ db, queueConfig: resolved.queue, engine });
 
       return new Rag({
         resolved,
@@ -135,6 +138,8 @@ export class Rag {
         lexical,
         engine,
         pipeline,
+        queue,
+        instanceLock,
       });
     } catch (error) {
       const attempt = async (action: () => Promise<void> | void): Promise<void> => {
@@ -151,15 +156,41 @@ export class Rag {
       if (ownedVectorStore !== null) await attempt(() => ownedVectorStore.close());
       if (createdEmbedder !== null) await attempt(() => createdEmbedder.close());
       await attempt(() => {
-        if (db.open) db.close();
+        if (db?.open) db.close();
       });
+      await attempt(() => instanceLock.release());
       throw error;
     }
   }
 
-  async addDocuments(paths: string | string[], opts?: AddDocumentsOptions): Promise<IngestReport> {
+  async submitDocuments(
+    paths: string | string[],
+    opts?: SubmitDocumentsOptions,
+  ): Promise<JobHandle> {
     this.assertOpen();
-    return await this.deps.engine.addDocuments(paths, opts);
+    const absolutePaths = validateSubmitPaths(paths);
+    const options = validateSubmitOptions(opts);
+    this.assertIndexCompatibleForWrite();
+    await this.deps.queue.ensureWorkerStarted();
+    const { id } = await this.deps.queue.submit({
+      paths: absolutePaths,
+      force: options.force,
+    });
+    return new JobHandle({ assertOpen: () => this.assertOpen() }, this.deps.queue, id);
+  }
+
+  private assertIndexCompatibleForWrite(): void {
+    const manifest = this.deps.store.getManifest();
+    if (manifest === null) return;
+    assertIndexCompatible(manifest, {
+      embeddingModel: this.deps.resolved.embedding.model,
+      embeddingNormalize: this.deps.resolved.embedding.normalize,
+      chunkingHash: getChunkingHash(),
+      vectorStore: {
+        name: this.deps.vectorStore.name,
+        collection: this.deps.vectorStore.collection,
+      },
+    });
   }
 
   async search(query: string, opts?: SearchOptions): Promise<SearchResult> {
@@ -236,7 +267,7 @@ export class Rag {
         );
       }
     } catch (error) {
-      const message = errorMessage(error);
+      const message = clipText(errorMessage(error));
       vectorStatus = { count: null, matchesChunks: null, error: message };
       issues.push(`vector store unavailable: ${message}`);
     }
@@ -281,7 +312,7 @@ export class Rag {
   }
 
   private async performClose(): Promise<void> {
-    const { parser, vectorStore, embedder, db } = this.deps;
+    const { queue, parser, vectorStore, embedder, db, instanceLock } = this.deps;
     let firstError: unknown;
     const attempt = async (action: () => Promise<void> | void): Promise<void> => {
       try {
@@ -290,12 +321,14 @@ export class Rag {
         if (firstError === undefined) firstError = error;
       }
     };
+    await attempt(() => queue.close());
     await attempt(() => parser.close());
     await attempt(() => vectorStore.close());
     await attempt(() => embedder.close());
     await attempt(() => {
       if (db.open) db.close();
     });
+    await attempt(() => instanceLock.release());
     if (firstError !== undefined) throw firstError;
   }
 
@@ -304,4 +337,17 @@ export class Rag {
       throw new AyakaRagError("Rag instance is closed", { code: "closed" });
     }
   }
+}
+
+export async function openRagInternal(
+  config: RagConfig,
+  deps?: RagDependencies,
+  queueOverrides?: Partial<ResolvedQueueConfig>,
+): Promise<Rag> {
+  const openInternal = Rag.open as (
+    config: RagConfig,
+    deps?: RagDependencies,
+    queueOverrides?: Partial<ResolvedQueueConfig>,
+  ) => Promise<Rag>;
+  return await openInternal(config, deps, queueOverrides);
 }

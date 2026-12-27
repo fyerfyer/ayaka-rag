@@ -1,11 +1,11 @@
 import { isIP } from "node:net";
 import { InvalidArgumentError } from "../errors.js";
 
-export interface ExactIdentifierOptions {
+interface ExactIdentifierOptions {
   maxTerms?: number;
 }
 
-export type ExactIdentifierKind =
+type ExactIdentifierKind =
   | "url"
   | "doi"
   | "uuid"

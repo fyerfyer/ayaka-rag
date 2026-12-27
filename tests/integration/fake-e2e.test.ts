@@ -105,6 +105,11 @@ function betaResult(source: ParserSource): ParseResult {
   };
 }
 
+async function submitAndWait(rag: Rag, paths: string | string[], opts?: { force?: boolean }) {
+  const handle = await rag.submitDocuments(paths, opts);
+  return await handle.wait();
+}
+
 describe("fake end-to-end ingestion and retrieval", () => {
   let tempDir: string;
   let docsDir: string;
@@ -180,7 +185,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
     expect("asTool" in instance).toBe(false);
     expect((instance as unknown as Record<string, unknown>).asTool).toBeUndefined();
 
-    const report = await instance.addDocuments(docsDir);
+    const report = await submitAndWait(instance, docsDir);
     expect(report.total).toBe(2);
     expect(report.ingested).toBe(2);
     expect(report.skipped).toBe(0);
@@ -390,7 +395,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
     // Repeat add of the same directory skips without parsing or embedding.
     const parseCallsBefore = parser.parseCalls.length;
     const requestsBefore = server.requests.length;
-    const repeat = await instance.addDocuments(docsDir);
+    const repeat = await submitAndWait(instance, docsDir);
     expect(repeat).toMatchObject({ total: 2, ingested: 0, skipped: 2, failed: 0 });
     expect(repeat.indexVersion).toBe(report.indexVersion);
     expect(repeat.items.map((item) => item.status)).toEqual(["skipped", "skipped"]);
@@ -409,7 +414,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
     // Force replacement with fewer chunks deletes the stale vector point.
     alphaRevised = true;
     const oldAlphaChunkOne = makeChunkId(alphaDocId, 1);
-    const replaced = await instance.addDocuments(alphaPath, { force: true });
+    const replaced = await submitAndWait(instance, alphaPath, { force: true });
     expect(replaced).toMatchObject({ total: 1, ingested: 1, skipped: 0, failed: 0 });
     expect(replaced.items[0]).toMatchObject({
       status: "ingested",
