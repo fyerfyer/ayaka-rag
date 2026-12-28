@@ -271,7 +271,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
       "indexVersion",
       "query",
     ]);
-    expect(primary.contractVersion).toBe("2");
+    expect(primary.contractVersion).toBe("3");
     expect(primary.query).toBe("harvested");
     expect(primary.indexVersion).toBe(report.indexVersion);
     expect(primary.hits.length).toBeGreaterThan(0);
@@ -291,6 +291,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
       "filename",
       "parserVersion",
       "uri",
+      "version",
     ]);
     expect(Object.keys(top.citation.locator).sort()).toEqual(["blockIds", "pages", "sectionPath"]);
     expect(Object.keys(top.scores ?? {}).sort()).toEqual(["channels", "fused"]);
@@ -308,6 +309,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
           filename: "alpha.pdf",
           contentHash: sha256Hex(alphaBytes),
           parserVersion: "fake-1",
+          version: 1,
         },
         locator: {
           pages: [1],

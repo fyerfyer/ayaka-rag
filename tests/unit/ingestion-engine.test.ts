@@ -22,12 +22,14 @@ import {
   type IngestItemReport,
   makeBlockId,
   makeChunkId,
+  makeDocumentId,
   makeTableCellId,
   makeTableId,
   NORMALIZER_VERSION,
   type Page,
   sha256Hex,
 } from "../../src/models.js";
+import { loadLanguageResource } from "../../src/resources.js";
 import { RetrievalPipeline } from "../../src/retrieval/pipeline.js";
 import { ArtifactStore } from "../../src/storage/artifacts.js";
 import { EvidenceStore } from "../../src/storage/evidence-store.js";
@@ -336,7 +338,11 @@ describe("IngestionEngine", () => {
       model: "fake-embed",
       normalize: true,
       dimension: 4,
+      maxInputChars: 12_000,
+      queryPrefix: "",
+      documentPrefix: "",
     });
+    expect(embedder.calls.map((call) => call.kind)).toEqual(["document"]);
   });
 
   it("skips already-ingested documents, replaces on force, and reports cleanup failures", async () => {
@@ -563,6 +569,175 @@ describe("IngestionEngine", () => {
     });
     expect(events).toEqual([{ type: "discover", total: 0 }]);
     expect(parser.parseCalls).toHaveLength(0);
+  });
+
+  it("records resolved embedding limit/prefixes in the manifest and rejects later config changes", async () => {
+    const file = writeInput("prefix.pdf", "prefix-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "prefix content")],
+      });
+    const customEngine = makeEngine({
+      embeddingMaxInputChars: 500,
+      embeddingQueryPrefix: "query: ",
+      embeddingDocumentPrefix: "passage: ",
+    });
+    const first = await customEngine.addDocuments(file);
+    expect(first.items[0]?.status).toBe("ingested");
+    expect(store.getManifest()?.embedding).toEqual({
+      model: "fake-embed",
+      normalize: true,
+      dimension: 4,
+      maxInputChars: 500,
+      queryPrefix: "query: ",
+      documentPrefix: "passage: ",
+    });
+    const lastCall = embedder.calls.at(-1);
+    expect(lastCall?.kind).toBe("document");
+    expect(lastCall?.texts).toHaveLength(1);
+    expect(lastCall?.texts[0]).toContain("prefix content");
+    const parseCalls = parser.parseCalls.length;
+    const secondFile = writeInput("prefix-other.pdf", "prefix-other-bytes");
+    await expect(
+      makeEngine({
+        embeddingMaxInputChars: 500,
+        embeddingQueryPrefix: "other: ",
+        embeddingDocumentPrefix: "passage: ",
+      }).addDocuments(secondFile),
+    ).rejects.toMatchObject({ name: "IndexNotReadyError", code: "index_stale" });
+    await expect(
+      makeEngine({
+        embeddingMaxInputChars: 600,
+        embeddingQueryPrefix: "query: ",
+        embeddingDocumentPrefix: "passage: ",
+      }).addDocuments(secondFile),
+    ).rejects.toMatchObject({ name: "IndexNotReadyError", code: "index_stale" });
+    expect(parser.parseCalls).toHaveLength(parseCalls);
+    await expect(
+      makeEngine({
+        embeddingMaxInputChars: 500,
+        embeddingQueryPrefix: "query: ",
+        embeddingDocumentPrefix: "other: ",
+      }).addDocuments(secondFile),
+    ).rejects.toMatchObject({ name: "IndexNotReadyError", code: "index_stale" });
+  });
+
+  it("uses language-aware table labels and chunking hash when configured on the engine", async () => {
+    const zh = loadLanguageResource("zh");
+    const zhEngine = makeEngine({
+      languageResource: zh,
+      chunkingHash: getChunkingHash(zh),
+    });
+    const file = writeInput("zh-table.pdf", "zh-table-bytes");
+    parser.result = (source) => {
+      const blockId = makeBlockId(source.documentId, 1, 0);
+      const tableId = makeTableId(source.documentId, 1, 0);
+      return {
+        title: "财务摘要",
+        pages: [makePage(source.documentId, 1)],
+        blocks: [
+          {
+            id: blockId,
+            documentId: source.documentId,
+            pageIndex: 1,
+            orderIndex: 0,
+            type: "table",
+            text: "项目 | 金额",
+            sectionPath: ["附录"],
+            bbox: null,
+            level: null,
+            metadata: {},
+          },
+        ],
+        tables: [
+          {
+            id: tableId,
+            blockId,
+            documentId: source.documentId,
+            pageIndex: 1,
+            bbox: null,
+            caption: "年度数据",
+            footnotes: ["单位：元"],
+            nRows: 1,
+            nCols: 2,
+            headerRows: 1,
+            headerCols: 1,
+            html: "<table></table>",
+            markdown: "| 项目 | 金额 |",
+            unit: "",
+            scale: 1,
+          },
+        ],
+        cells: [],
+        imageAssets: [],
+        parserVersion: "fake-parser-1",
+        parserFingerprint: "fake-parser-fingerprint",
+        normalizerVersion: NORMALIZER_VERSION,
+      };
+    };
+
+    const report = await zhEngine.addDocuments(file);
+    expect(report.items[0]).toMatchObject({ status: "ingested", chunkCount: 1 });
+    const documentId = requireString(report.items[0]?.documentId, "documentId");
+    const chunks = store.getChunks(documentId);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]?.chunkType).toBe("table_schema");
+    expect(chunks[0]?.text).toContain("注释: 单位：元");
+    expect(chunks[0]?.metadata).toMatchObject({
+      projection: "table_schema",
+      tableId: makeTableId(documentId, 1, 0),
+    });
+    expect(store.getManifest()?.chunkingHash).toBe(getChunkingHash(zh));
+    expect(store.getManifest()?.chunkingHash).not.toBe(getChunkingHash());
+  });
+
+  it("indexes table blocks without canonical table projections as searchable text fallback", async () => {
+    const file = writeInput("fallback-table.pdf", "fallback-table-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [
+          {
+            id: makeBlockId(documentId, 1, 0),
+            documentId,
+            pageIndex: 1,
+            orderIndex: 0,
+            type: "table",
+            text: "Fallback table alpha\nSecond row beta",
+            sectionPath: ["Appendix"],
+            bbox: null,
+            level: null,
+            metadata: { original_type: "table" },
+          },
+        ],
+      });
+
+    const report = await engine.addDocuments(file);
+    expect(report).toMatchObject({ total: 1, ingested: 1, skipped: 0, failed: 0 });
+    const documentId = requireString(report.items[0]?.documentId, "documentId");
+    expect(report.items[0]).toMatchObject({ status: "ingested", chunkCount: 1 });
+    const chunks = store.getChunks(documentId);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]).toMatchObject({
+      chunkType: "text",
+      text: "Fallback table alpha\nSecond row beta",
+      metadata: { tableFallback: true },
+    });
+    expect(store.getTables(documentId)).toEqual([]);
+
+    const pipeline = new RetrievalPipeline({
+      store,
+      lexical: new LexicalIndex(db, { stopwords: new Set() }),
+      vectorStore,
+      embedder,
+      embeddingModel: "fake-embed",
+      embeddingNormalize: true,
+      chunkingHash: getChunkingHash(),
+      defaultTopK: 5,
+      defaultMaxContextChars: 14_000,
+    });
+    const result = await pipeline.search("fallback alpha");
+    expect(result.hits.length).toBeGreaterThan(0);
+    expect(result.hits[0]?.citation.chunkId).toBe(chunks[0]?.id);
   });
 
   it("stores canonical data for table-only documents without chunks and cleans old vectors", async () => {
@@ -858,6 +1033,9 @@ describe("IngestionEngine", () => {
     const mismatchedEngines: IngestionEngine[] = [
       makeEngine({ embeddingModel: "other-model" }),
       makeEngine({ embeddingNormalize: false }),
+      makeEngine({ embeddingMaxInputChars: 500 }),
+      makeEngine({ embeddingQueryPrefix: "query: " }),
+      makeEngine({ embeddingDocumentPrefix: "passage: " }),
       makeEngine({ vectorStore: new FakeVectorStore({ collection: "other_collection" }) }),
       makeEngine({ vectorStore: new FakeVectorStore({ name: "other-vector" }) }),
     ];
@@ -1042,10 +1220,10 @@ describe("IngestionEngine", () => {
     }
     const storeWithTimeline = new TimelineStore();
     const embedderWithTimeline = {
-      embed: async (texts: string[], options?: { signal?: AbortSignal }) => {
+      embedDocuments: async (texts: string[], options?: { signal?: AbortSignal }) => {
         timeline.push(`embed:${texts.length}`);
         expect(options?.signal).toBeInstanceOf(AbortSignal);
-        return await embedder.embed(texts, options);
+        return await embedder.embedDocuments(texts, options);
       },
     };
     const batchEngine = makeEngine({
@@ -1103,7 +1281,7 @@ describe("IngestionEngine", () => {
       });
     let call = 0;
     const mismatchedEmbedder = {
-      embed: async () => {
+      embedDocuments: async () => {
         call += 1;
         return call === 1 ? [[1, 0, 0, 0]] : [[1, 0, 0, 0, 0]];
       },
@@ -1128,9 +1306,9 @@ describe("IngestionEngine", () => {
       });
     };
     const trackingEmbedder = {
-      embed: async (texts: string[], options?: { signal?: AbortSignal }) => {
+      embedDocuments: async (texts: string[], options?: { signal?: AbortSignal }) => {
         timeline.push(`embed:${texts.join(",")}`);
-        return await embedder.embed(texts, options);
+        return await embedder.embedDocuments(texts, options);
       },
     };
     const originalCommit = store.commitDocument.bind(store);
@@ -1303,5 +1481,162 @@ describe("IngestionEngine", () => {
     await expect(
       makeEngine().addDocuments(file, { force: "yes" as unknown as boolean }),
     ).rejects.toBeInstanceOf(InvalidArgumentError);
+  });
+
+  it("keeps the old version intact and cleans new vector points when a replacement commit fails", async () => {
+    const file = writeInput("version-fail.pdf", "version-v1-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "old apples content", ["Old"])],
+      });
+    const first = await engine.addDocuments(file);
+    const oldId = first.items[0]?.documentId;
+    if (oldId === undefined) throw new Error("expected old document id");
+    const oldDoc = store.getDocument(oldId);
+    const oldChunks = store.getChunks(oldId);
+    const oldManifest = store.getManifest();
+    const oldPoints = [...vectorStore.points.values()].map((point) => ({ ...point }));
+
+    writeFileSync(file, "version-v2-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "new bananas content", ["New"])],
+      });
+    db.exec(`
+      CREATE TRIGGER fail_manifest_update
+      BEFORE UPDATE ON index_manifest
+      BEGIN
+        SELECT RAISE(ABORT, 'replacement commit boom');
+      END;
+    `);
+    await expect(engine.addDocuments(file)).rejects.toBeInstanceOf(StorageError);
+
+    expect(store.getDocument(oldId)).toEqual(oldDoc);
+    expect(store.getChunks(oldId)).toEqual(oldChunks);
+    expect(store.getManifest()).toEqual(oldManifest);
+    expect(vectorStore.points.size).toBe(oldChunks.length);
+    expect([...vectorStore.points.values()].map((point) => point.vectorHash).sort()).toEqual(
+      oldPoints.map((point) => point.vectorHash).sort(),
+    );
+    expect(store.getDocumentBySourcePath(file)?.id).toBe(oldId);
+    const failedNewId = makeDocumentId(sha256Hex(readFileSync(file)));
+    expect(failedNewId).not.toBe(oldId);
+    expect(existsSync(path.join(artifacts.dataDir, "artifacts", "sources", failedNewId))).toBe(
+      false,
+    );
+    expect(existsSync(path.join(artifacts.dataDir, "artifacts", "assets", failedNewId))).toBe(
+      false,
+    );
+    expect(existsSync(path.join(artifacts.dataDir, "artifacts", "sources", oldId))).toBe(true);
+    db.exec("DROP TRIGGER fail_manifest_update");
+
+    const retried = await engine.addDocuments(file);
+    const newId = retried.items[0]?.documentId;
+    if (newId === undefined) throw new Error("expected new document id");
+    expect(newId).not.toBe(oldId);
+    expect(store.getDocument(oldId)).toBeNull();
+    expect(store.getDocument(newId)).toMatchObject({ version: 2, sourcePath: file });
+    expect(store.getDocumentBySourcePath(file)?.id).toBe(newId);
+  });
+
+  it("surfaces old-version vector cleanup failures after a replacement commit", async () => {
+    const file = writeInput("version-vector-fail.pdf", "vector-v1-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "old vector content")],
+      });
+    const first = await engine.addDocuments(file);
+    const oldId = first.items[0]?.documentId;
+    if (oldId === undefined) throw new Error("expected old document id");
+    const oldChunkCount = store.getChunks(oldId).length;
+
+    writeFileSync(file, "vector-v2-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "new vector content")],
+      });
+    const cause = new VectorStoreError("delete old failed", {
+      code: "operation_failed",
+      retryable: false,
+    });
+    vectorStore.deleteError = cause;
+    const error = await engine.addDocuments(file).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(VectorStoreError);
+    expect((error as VectorStoreError).code).toBe("cleanup_failed");
+    expect((error as VectorStoreError).retryable).toBe(false);
+    expect((error as VectorStoreError).cause).toBe(cause);
+
+    expect(store.getDocument(oldId)).toBeNull();
+    const newDoc = store.getDocumentBySourcePath(file);
+    expect(newDoc?.id).not.toBe(oldId);
+    expect(newDoc?.version).toBe(2);
+    expect(store.getChunks(newDoc?.id ?? "")).toHaveLength(1);
+    expect(vectorStore.points.size).toBe(oldChunkCount + 1);
+  });
+
+  it("surfaces artifact cleanup failures explicitly after a replacement commit", async () => {
+    const file = writeInput("artifact-fail.pdf", "artifact-v1-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "old artifact content")],
+      });
+    const first = await engine.addDocuments(file);
+    const oldId = first.items[0]?.documentId;
+    if (oldId === undefined) throw new Error("expected old document id");
+
+    writeFileSync(file, "artifact-v2-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "new artifact content")],
+      });
+    const originalRemove = artifacts.removeDocumentArtifacts.bind(artifacts);
+    let failedId: string | null = null;
+    artifacts.removeDocumentArtifacts = (documentId: string): void => {
+      failedId = documentId;
+      throw new StorageError("artifact cleanup failed", { code: "artifact_error" });
+    };
+    const error = await engine.addDocuments(file).catch((caught: unknown) => caught);
+    artifacts.removeDocumentArtifacts = originalRemove;
+
+    expect(error).toBeInstanceOf(StorageError);
+    expect((error as StorageError).code).toBe("artifact_error");
+    expect(failedId).toBe(oldId);
+    const newDoc = store.getDocumentBySourcePath(file);
+    expect(newDoc?.id).not.toBe(oldId);
+    expect(newDoc?.version).toBe(2);
+    expect(store.getDocument(oldId)).toBeNull();
+    expect(existsSync(path.join(artifacts.dataDir, "artifacts", "sources", newDoc?.id ?? ""))).toBe(
+      true,
+    );
+  });
+
+  it("preserves existing artifacts when a same-document force commit fails", async () => {
+    const file = writeInput("force-fail.pdf", "force-v1-bytes");
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "force old content")],
+      });
+    const first = await engine.addDocuments(file);
+    const documentId = first.items[0]?.documentId;
+    if (documentId === undefined) throw new Error("expected document id");
+    const sourceArtifact = path.join(artifacts.dataDir, "artifacts", "sources", documentId);
+    expect(existsSync(sourceArtifact)).toBe(true);
+
+    parser.result = (source) =>
+      textResult(source, {
+        blocks: (documentId) => [makeTextBlock(documentId, 1, 0, "force new content")],
+      });
+    db.exec(`
+      CREATE TRIGGER fail_force_manifest_update
+      BEFORE UPDATE ON index_manifest
+      BEGIN
+        SELECT RAISE(ABORT, 'force commit boom');
+      END;
+    `);
+    await expect(engine.addDocuments(file, { force: true })).rejects.toBeInstanceOf(StorageError);
+    expect(existsSync(sourceArtifact)).toBe(true);
+    expect(store.getDocument(documentId)?.version).toBe(1);
+    expect(store.getChunks(documentId).map((chunk) => chunk.text)).toEqual(["force old content"]);
+    db.exec("DROP TRIGGER fail_force_manifest_update");
   });
 });

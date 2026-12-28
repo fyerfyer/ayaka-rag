@@ -22,6 +22,7 @@ const documentId = "doc-0123456789abcdef";
 function doc(): Document {
   return {
     id: documentId,
+    version: 1,
     sourcePath: "/tmp/source.pdf",
     sourceHash: sha256Hex("source"),
     filename: "source.pdf",
@@ -32,6 +33,7 @@ function doc(): Document {
     normalizerVersion: "2",
     createdAt: "2026-12-27T00:00:00Z",
     metadata: {},
+    userMetadata: {},
   };
 }
 
@@ -150,6 +152,14 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
         commitInput([chunk(0, "alpha")], { tables: [table], cells }),
       );
       expect(result.manifest.projections).toEqual(PROJECTION_CONFIG);
+      expect(result.manifest.embedding).toEqual({
+        model: "embed-model",
+        normalize: true,
+        dimension: 4,
+        maxInputChars: 12_000,
+        queryPrefix: "",
+        documentPrefix: "",
+      });
       expect(store.getManifest()?.projections).toEqual(PROJECTION_CONFIG);
       const raw = db.prepare("SELECT manifest_json FROM index_manifest WHERE id = 1").get() as {
         manifest_json: string;
@@ -181,6 +191,9 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
         assertIndexCompatible(legacy, {
           embeddingModel: "embed-model",
           embeddingNormalize: true,
+          embeddingMaxInputChars: 12_000,
+          embeddingQueryPrefix: "",
+          embeddingDocumentPrefix: "",
           embeddingDimension: 4,
           chunkingHash: "chunking-hash",
           projectionVersion: PROJECTION_VERSION,
@@ -206,6 +219,9 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
         assertIndexCompatible(stale, {
           embeddingModel: "embed-model",
           embeddingNormalize: true,
+          embeddingMaxInputChars: 12_000,
+          embeddingQueryPrefix: "",
+          embeddingDocumentPrefix: "",
           embeddingDimension: 4,
           chunkingHash: "chunking-hash",
           projectionVersion: PROJECTION_VERSION,
@@ -230,6 +246,9 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
         assertIndexCompatible(staleConfig, {
           embeddingModel: "embed-model",
           embeddingNormalize: true,
+          embeddingMaxInputChars: 12_000,
+          embeddingQueryPrefix: "",
+          embeddingDocumentPrefix: "",
           embeddingDimension: 4,
           chunkingHash: "chunking-hash",
           projectionVersion: PROJECTION_VERSION,
@@ -317,6 +336,72 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
         store.getChunks(documentId);
       } catch (error) {
         expect((error as StorageError).code).toBe("schema_mismatch");
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("persists explicit embedding limit/prefixes and validates optional manifest embedding fields", () => {
+    const { db, store } = makeStore();
+    try {
+      const explicit = store.commitDocument(
+        commitInput([chunk(0, "alpha")], {
+          embedding: {
+            model: "embed-model",
+            normalize: true,
+            dimension: 4,
+            maxInputChars: 500,
+            queryPrefix: "query: ",
+            documentPrefix: "passage: ",
+          },
+        }),
+      );
+      expect(explicit.manifest.embedding).toEqual({
+        model: "embed-model",
+        normalize: true,
+        dimension: 4,
+        maxInputChars: 500,
+        queryPrefix: "query: ",
+        documentPrefix: "passage: ",
+      });
+      expect(store.getManifest()?.embedding).toEqual(explicit.manifest.embedding);
+
+      const row = db.prepare("SELECT manifest_json FROM index_manifest WHERE id = 1").get() as {
+        manifest_json: string;
+      };
+      const manifest = JSON.parse(row.manifest_json) as {
+        embedding: Record<string, unknown>;
+      };
+      delete manifest.embedding.maxInputChars;
+      delete manifest.embedding.queryPrefix;
+      delete manifest.embedding.documentPrefix;
+      const update = (next: unknown): void => {
+        db.prepare("UPDATE index_manifest SET manifest_json = ? WHERE id = 1").run(
+          JSON.stringify(next),
+        );
+      };
+      update(manifest);
+      const legacy = store.getManifest();
+      expect(legacy?.embedding).toEqual({
+        model: "embed-model",
+        normalize: true,
+        dimension: 4,
+      });
+
+      for (const invalidEmbedding of [
+        { ...manifest.embedding, maxInputChars: 0 },
+        { ...manifest.embedding, maxInputChars: "500" },
+        { ...manifest.embedding, queryPrefix: 1 },
+        { ...manifest.embedding, documentPrefix: null },
+      ]) {
+        update({ ...manifest, embedding: invalidEmbedding });
+        expect(() => store.getManifest()).toThrow(StorageError);
+        try {
+          store.getManifest();
+        } catch (error) {
+          expect((error as StorageError).code).toBe("schema_mismatch");
+        }
       }
     } finally {
       db.close();

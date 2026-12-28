@@ -38,6 +38,7 @@ function keywordVector(text: string): number[] {
 function makeDocument(documentId: string, title = "Document Title"): Document {
   return {
     id: documentId,
+    version: 1,
     sourcePath: `/private/${documentId}.pdf`,
     sourceHash: sha256Hex(`source-${documentId}`),
     filename: `${documentId}.pdf`,
@@ -48,6 +49,7 @@ function makeDocument(documentId: string, title = "Document Title"): Document {
     normalizerVersion: "2",
     createdAt: "2026-12-27T00:00:00Z",
     metadata: {},
+    userMetadata: {},
   };
 }
 
@@ -214,6 +216,15 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       chunkTypes: ["table_row"],
       excludeChunkTypes: ["table_cell"],
     });
+
+    for (const filters of [
+      { chunkTypes: ["bogus" as ChunkType] },
+      { excludeChunkTypes: ["bogus" as ChunkType] },
+    ]) {
+      await expect(pipeline.search("alpha", { filters })).rejects.toBeInstanceOf(
+        InvalidArgumentError,
+      );
+    }
   });
 
   it("maps validated media metadata to citations only when present", async () => {
@@ -758,7 +769,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     await commitDoc(document, [makeChunk(document.id, 0, "alpha body")]);
     const pipeline = makePipeline();
     const ok = await pipeline.search("alpha");
-    expect(ok.contractVersion).toBe("2");
+    expect(ok.contractVersion).toBe("3");
     expect(ok).not.toHaveProperty("trace");
     expect(ok).not.toHaveProperty("rerankFallback");
 
@@ -772,7 +783,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     );
     const events: Array<Record<string, unknown>> = [];
     await expect(
-      pipeline.search("alpha", { onTrace: (event) => events.push({ ...event }) }),
+      makePipeline().search("alpha", { onTrace: (event) => events.push({ ...event }) }),
     ).rejects.toBeInstanceOf(IndexNotReadyError);
     const indexError = events.find((event) => event.stage === "index_check");
     expect(indexError).toMatchObject({ status: "error", code: "index_stale" });
@@ -787,7 +798,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       filters: { documentIds: ["missing"] },
     });
     expect(result).toEqual({
-      contractVersion: "2",
+      contractVersion: "3",
       query: "alpha",
       indexVersion: store.getManifest()?.indexVersion,
       hits: [],
@@ -834,5 +845,127 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       anchorRank: 1,
     };
     expect(relation.kind).toBe("neighbor_chunk");
+  });
+
+  it("marks truncated chunk and binding evidence items without setting the flag otherwise", async () => {
+    const document = makeDocument("doc-truncated000001");
+    const truncatedText = makeChunk(document.id, 0, "alpha truncated text projection", {
+      metadata: { truncated: true },
+    });
+    const truncatedTable = makeChunk(document.id, 1, "alpha truncated table projection", {
+      chunkType: "table_row",
+      tableId: "t-truncated",
+      rowIndex: 1,
+      cellIds: ["c1"],
+      headerPath: ["H"],
+      metadata: { truncated: true },
+    });
+    const truncatedImage = makeChunk(document.id, 2, "alpha truncated binding projection", {
+      chunkType: "image",
+      metadata: {
+        binding: "fallback_image",
+        truncatedBinding: true,
+        media: [{ figureId: "fig-1", blockId: "b-img", page: 1, kind: "image" }],
+      },
+    });
+    const plain = makeChunk(document.id, 3, "alpha plain projection");
+    await commitDoc(document, [truncatedText, truncatedTable, truncatedImage, plain]);
+
+    const result = await makePipeline().search("alpha", { topK: 5 });
+    const byId = new Map(result.hits.map((hit) => [hit.citation.chunkId, hit]));
+    expect(byId.get(truncatedText.id)?.truncated).toBe(true);
+    expect(byId.get(truncatedTable.id)?.truncated).toBe(true);
+    expect(byId.get(truncatedImage.id)?.truncated).toBe(true);
+    expect(byId.get(plain.id)).not.toHaveProperty("truncated");
+    expect(Object.keys(plain)).not.toContain("truncated");
+  });
+
+  it("does not expand text neighbors across section boundaries", async () => {
+    const document = makeDocument("doc-sectionnb0001");
+    const chunks = [
+      makeChunk(document.id, 0, "outside section before", {
+        sectionPath: ["Other"],
+      }),
+      makeChunk(document.id, 1, "alpha anchor in main", {
+        sectionPath: ["Main"],
+      }),
+      makeChunk(document.id, 2, "inside section after", {
+        sectionPath: ["Main"],
+      }),
+    ];
+    await commitDoc(document, chunks);
+
+    const result = await makePipeline().search("alpha", { topK: 1 });
+    expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([chunks[1]?.id]);
+    expect(result.context.map((item) => item.citation.chunkId)).toEqual([
+      chunks[1]?.id,
+      chunks[2]?.id,
+    ]);
+    const neighbor = result.context.find((item) => item.relation !== undefined);
+    expect(neighbor?.citation.chunkId).toBe(chunks[2]?.id);
+    expect(neighbor?.relation?.kind).toBe("neighbor_chunk");
+    expect(result.context.map((item) => item.citation.chunkId)).not.toContain(chunks[0]?.id);
+  });
+
+  it("does not expand neighbors across text, table, and image projection boundaries", async () => {
+    const textDocument = makeDocument("doc-textboundary1");
+    const textChunks = [
+      makeChunk(textDocument.id, 0, "alpha anchor text", { sectionPath: ["Main"] }),
+      makeChunk(textDocument.id, 1, "beta table schema", {
+        chunkType: "table_schema",
+        tableId: "t-boundary",
+        rowIndex: null,
+        sectionPath: ["Main"],
+      }),
+      makeChunk(textDocument.id, 2, "gamma table cell", {
+        chunkType: "table_cell",
+        tableId: "t-boundary",
+        rowIndex: 1,
+        cellIds: ["c1"],
+        sectionPath: ["Main"],
+      }),
+      makeChunk(textDocument.id, 3, "delta image fallback", {
+        chunkType: "image",
+        sectionPath: ["Main"],
+      }),
+    ];
+    await commitDoc(textDocument, textChunks);
+    const textResult = await makePipeline().search("alpha", { topK: 1 });
+    expect(textResult.hits.map((hit) => hit.citation.chunkId)).toEqual([textChunks[0]?.id]);
+    expect(textResult.context.map((item) => item.citation.chunkId)).toEqual([textChunks[0]?.id]);
+
+    const tableDocument = makeDocument("doc-tableboundary");
+    const tableChunks = [
+      makeChunk(tableDocument.id, 0, "alpha table schema anchor", {
+        chunkType: "table_schema",
+        tableId: "t-one",
+        rowIndex: null,
+        sectionPath: ["Main"],
+      }),
+      makeChunk(tableDocument.id, 1, "neighbor text chunk", { sectionPath: ["Main"] }),
+    ];
+    await commitDoc(tableDocument, tableChunks);
+    const tableResult = await makePipeline().search("alpha", {
+      filters: { documentIds: [tableDocument.id] },
+      topK: 1,
+    });
+    expect(tableResult.hits.map((hit) => hit.citation.chunkId)).toEqual([tableChunks[0]?.id]);
+    expect(tableResult.context.map((item) => item.citation.chunkId)).toEqual([tableChunks[0]?.id]);
+
+    const imageDocument = makeDocument("doc-imageboundary");
+    const imageChunks = [
+      makeChunk(imageDocument.id, 0, "alpha fallback image anchor", {
+        chunkType: "image",
+        sectionPath: ["Main"],
+      }),
+      makeChunk(imageDocument.id, 1, "neighbor text chunk", { sectionPath: ["Main"] }),
+    ];
+    await commitDoc(imageDocument, imageChunks);
+    const imageResult = await makePipeline().search("alpha", {
+      filters: { documentIds: [imageDocument.id] },
+      topK: 1,
+    });
+    expect(imageResult.hits.map((hit) => hit.citation.chunkId)).toEqual([imageChunks[0]?.id]);
+    expect(imageResult.context.map((item) => item.citation.chunkId)).toEqual([imageChunks[0]?.id]);
   });
 });

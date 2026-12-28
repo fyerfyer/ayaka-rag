@@ -94,6 +94,7 @@ describe("RerankClient", () => {
       method: "POST",
       body: { query: "query text", texts: ["abcd", "xy", "last"], truncate: true },
     });
+    expect(calls[0]?.body).not.toHaveProperty("model");
     expect(calls[0]?.headers.get("content-type")).toBe("application/json");
     expect(calls[0]?.headers.get("authorization")).toBe("Bearer rk-secret");
     expect(result).toEqual({
@@ -103,6 +104,29 @@ describe("RerankClient", () => {
         { index: 0, score: 0.5 },
         { index: 2, score: 0.5 },
       ],
+    });
+  });
+
+  it("includes model in the request body only when configured", async () => {
+    const { fetchImpl, calls } = createFetch(async () =>
+      jsonResponse([
+        { index: 0, score: 0.5 },
+        { index: 1, score: 0.8 },
+      ]),
+    );
+    const client = new RerankClient(rerankConfig({ model: "bge-reranker-v2" }), { fetchImpl });
+    await expect(client.rerank("q", ["a", "b"])).resolves.toEqual({
+      attempts: 1,
+      hits: [
+        { index: 1, score: 0.8 },
+        { index: 0, score: 0.5 },
+      ],
+    });
+    expect(calls[0]?.body).toEqual({
+      model: "bge-reranker-v2",
+      query: "q",
+      texts: ["a", "b"],
+      truncate: true,
     });
   });
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { loadLanguageResource } from "../../src/resources.js";
 import { extractExactIdentifiers, hasIdentifierCue } from "../../src/text/identifiers.js";
 
 describe("exact identifier extraction", () => {
@@ -92,6 +93,24 @@ describe("exact identifier extraction", () => {
     expect(extractExactIdentifiers("https://example.com/a/ABC1234 code")).toEqual([
       "https://example.com/a/ABC1234",
     ]);
+  });
+
+  it("supports language-specific Chinese cues and requires a cue for compact codes", () => {
+    const en = loadLanguageResource("en").identifierCues;
+    const zh = loadLanguageResource("zh").identifierCues;
+    expect(extractExactIdentifiers("编号 ABC1234", { cues: zh })).toEqual(["ABC1234"]);
+    expect(extractExactIdentifiers("订单号 A1B2C3", { cues: zh })).toEqual(["A1B2C3"]);
+    expect(extractExactIdentifiers("请介绍 ABC1234", { cues: zh })).toEqual([]);
+    expect(hasIdentifierCue("工单号 ABC1234", zh)).toBe(true);
+    expect(hasIdentifierCue("请介绍 ABC1234", zh)).toBe(false);
+    expect(hasIdentifierCue("error code X1", zh)).toBe(false);
+    expect(extractExactIdentifiers("编号 FY2024", { cues: zh })).toEqual([]);
+    expect(extractExactIdentifiers("error code X9Y8Z7", { cues: en })).toEqual(["X9Y8Z7"]);
+    expect(
+      extractExactIdentifiers("code ABC1234", {
+        cues: { simpleCueWords: [], phraseCuePatterns: [], periodPrefixes: [] },
+      }),
+    ).toEqual([]);
   });
 
   it("reports identifier cues without matching substrings", () => {

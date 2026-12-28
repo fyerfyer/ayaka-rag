@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigError } from "../../src/errors.js";
+import { DEFAULT_TABLE_PROJECTION_LABELS } from "../../src/indexing/table-projections.js";
 import { loadLanguageResource } from "../../src/resources.js";
+import { DEFAULT_ENGLISH_IDENTIFIER_CUES } from "../../src/text/identifiers.js";
 
 const root = path.resolve(import.meta.dirname, "../..");
 
@@ -13,6 +15,7 @@ function writeResourceDir(input: {
   stopwordLanguage?: string;
   stopwords?: unknown;
   omitMetadataField?: "source" | "sourceUrl" | "license" | "upstreamVersion";
+  languageOverrides?: Record<string, unknown>;
 }): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), "ayaka-resources-"));
   tempResourcesDir = dir;
@@ -24,7 +27,19 @@ function writeResourceDir(input: {
       language: "en",
       version: 1,
       genericTitlePrefixes: ["table of contents"],
+      tableProjection: {
+        columnsLabel: "columns",
+        rowsLabel: "rows",
+        notesLabel: "notes",
+        columnFallbackPrefix: "col",
+      },
+      identifier: {
+        simpleCueWords: ["code"],
+        phraseCuePatterns: ["reference number"],
+        periodPrefixes: ["FY"],
+      },
       stopwordsFile: "stopwords/en.json",
+      ...input.languageOverrides,
     }),
   );
   const stopwordResource: Record<string, unknown> = {
@@ -64,12 +79,44 @@ describe("loadLanguageResource", () => {
     );
     expect(en.stopwords.has("the")).toBe(true);
     expect(en.stopwords.has("and")).toBe(true);
+    expect(en.tableProjection).toEqual({
+      columnsLabel: "columns",
+      rowsLabel: "rows",
+      notesLabel: "notes",
+      columnFallbackPrefix: "col",
+    });
+    expect(en.identifierCues.simpleCueWords).toContain("code");
+    expect(en.identifierCues.phraseCuePatterns).toContain("reference number");
+    expect(en.identifierCues.periodPrefixes).toContain("FY");
 
     const zh = loadLanguageResource("zh");
     expect(zh.language).toBe("zh");
     expect(zh.genericTitlePrefixes).toContain("目录");
     expect(zh.stopwords.has("的")).toBe(true);
     expect(zh.stopwords.has("什么")).toBe(true);
+    expect(zh.tableProjection).toEqual({
+      columnsLabel: "列",
+      rowsLabel: "行",
+      notesLabel: "注释",
+      columnFallbackPrefix: "列",
+    });
+    for (const cue of [
+      "编号",
+      "编码",
+      "单号",
+      "文号",
+      "序号",
+      "证件号",
+      "订单号",
+      "工单号",
+      "参考号",
+      "文档号",
+      "表单号",
+      "链接",
+      "网址",
+    ]) {
+      expect(zh.identifierCues.simpleCueWords).toContain(cue);
+    }
   });
 
   it("vendors open-source stopwords with provenance metadata and no numeric-only entries", () => {
@@ -133,6 +180,78 @@ describe("loadLanguageResource", () => {
       expect((error as ConfigError).code).toBe("missing_resource");
       expect((error as ConfigError).message).toContain("contains no stopwords");
     }
+  });
+
+  it("rejects missing or invalid tableProjection and identifier resources", () => {
+    const cases: Array<{ overrides: Record<string, unknown>; message: string }> = [
+      { overrides: { tableProjection: undefined }, message: "tableProjection" },
+      {
+        overrides: { tableProjection: { columnsLabel: "columns" } },
+        message: "tableProjection.rowsLabel",
+      },
+      {
+        overrides: {
+          tableProjection: {
+            columnsLabel: "columns",
+            rowsLabel: "",
+            notesLabel: "notes",
+            columnFallbackPrefix: "col",
+          },
+        },
+        message: "tableProjection.rowsLabel",
+      },
+      { overrides: { identifier: undefined }, message: "identifier" },
+      {
+        overrides: {
+          identifier: {
+            simpleCueWords: "code",
+            phraseCuePatterns: [],
+            periodPrefixes: [],
+          },
+        },
+        message: "identifier.simpleCueWords",
+      },
+      {
+        overrides: {
+          identifier: {
+            simpleCueWords: ["code", ""],
+            phraseCuePatterns: [],
+            periodPrefixes: [],
+          },
+        },
+        message: "identifier.simpleCueWords",
+      },
+      {
+        overrides: {
+          identifier: {
+            simpleCueWords: ["code"],
+            phraseCuePatterns: ["reference number"],
+            periodPrefixes: [42],
+          },
+        },
+        message: "identifier.periodPrefixes",
+      },
+    ];
+    for (const testCase of cases) {
+      const dir = writeResourceDir({ languageOverrides: testCase.overrides });
+      try {
+        loadLanguageResource("en", { resourcesDir: dir });
+        throw new Error("expected ConfigError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(ConfigError);
+        expect((error as ConfigError).code).toBe("missing_resource");
+        expect((error as ConfigError).message).toContain(testCase.message);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        tempResourcesDir = null;
+      }
+    }
+  });
+
+  it("keeps internal English fallback cues/labels in sync with the en resource", () => {
+    const en = loadLanguageResource("en");
+    expect(DEFAULT_ENGLISH_IDENTIFIER_CUES).toEqual(en.identifierCues);
+    expect(DEFAULT_TABLE_PROJECTION_LABELS).toEqual(en.tableProjection);
   });
 
   it("rejects unknown languages with ConfigError", () => {

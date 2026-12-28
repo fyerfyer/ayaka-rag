@@ -19,6 +19,7 @@ export interface FakeVectorStoreCalls {
   search: VectorQuery[];
   delete: Array<Array<{ documentId: string; chunkId: string; vectorHash: string }>>;
   count: number;
+  listPointRefs: number;
   close: number;
 }
 
@@ -85,6 +86,7 @@ export class FakeVectorStore implements VectorStore {
 
   searchError: Error | null = null;
   countError: Error | null = null;
+  listPointRefsError: Error | null = null;
   upsertError: Error | null = null;
   upsertFailOnCall: number | null = null;
   deleteError: Error | null = null;
@@ -97,6 +99,7 @@ export class FakeVectorStore implements VectorStore {
     search: [],
     delete: [],
     count: 0,
+    listPointRefs: 0,
     close: 0,
   };
 
@@ -188,6 +191,18 @@ export class FakeVectorStore implements VectorStore {
     return this.points.size;
   }
 
+  async listPointRefs(): Promise<
+    Array<{ documentId: string; chunkId: string; vectorHash: string }>
+  > {
+    this.calls.listPointRefs += 1;
+    if (this.listPointRefsError !== null) throw this.listPointRefsError;
+    return [...this.points.values()].map((point) => ({
+      documentId: point.documentId,
+      chunkId: point.chunkId,
+      vectorHash: point.vectorHash,
+    }));
+  }
+
   async close(): Promise<void> {
     this.calls.close += 1;
   }
@@ -198,6 +213,7 @@ export class FakeVectorStore implements VectorStore {
     this.calls.search.length = 0;
     this.calls.delete.length = 0;
     this.calls.count = 0;
+    this.calls.listPointRefs = 0;
     this.calls.close = 0;
     this.upsertAttempts = 0;
   }

@@ -572,7 +572,18 @@ describe("internal SQLite durable queue end-to-end (automatic worker)", () => {
     const jobId = autoJobId();
     const setup = openDatabase(dbPath);
     try {
-      const data = buildIngestJobData([file], false);
+      const data = buildIngestJobData(
+        [
+          {
+            sourceKey: file,
+            readPath: file,
+            filename: path.basename(file),
+            metadata: {},
+            staged: false,
+          },
+        ],
+        false,
+      );
       enqueueJob(
         setup,
         {
@@ -768,6 +779,45 @@ describe("internal SQLite durable queue end-to-end (automatic worker)", () => {
     await expectError(handleA.snapshot(), AyakaRagError, "closed");
     expect(readJob(handleA.id)?.state).toBe("completed");
     expect(readJob(handleB.id)?.state).toBe("waiting");
+  });
+
+  it("consumes legacy v1 job data with paths and persists the resulting document", async () => {
+    const file = writeFile("legacy-v1.pdf", "legacy v1 bytes");
+    const init = await openRag();
+    await init.close();
+    rags = rags.filter((item) => item !== init);
+
+    const jobId = autoJobId();
+    const setup = openDatabase(dbPath);
+    try {
+      enqueueJob(
+        setup,
+        {
+          id: jobId,
+          name: INGEST_JOB_NAME,
+          dataJson: JSON.stringify({ version: 1, paths: [file], force: false }),
+          maxAttempts: 3,
+          backoffDelayMs: 30,
+          now: Date.now(),
+        },
+        { keepCompleted: 10, keepFailed: 10 },
+      );
+    } finally {
+      setup.close();
+    }
+
+    const rag = await openRag();
+    const trigger = await rag.submitDocuments([]);
+    await trigger.wait({ timeoutMs: 5000 });
+    await waitUntil(() => readJob(jobId)?.state === "completed", 5000, "legacy v1 job completion");
+    expect(JSON.parse(readJob(jobId)?.resultJson ?? "null")).toMatchObject({
+      total: 1,
+      ingested: 1,
+      skipped: 0,
+      failed: 0,
+      items: [{ path: file, status: "ingested" }],
+    });
+    expect((await rag.status()).counts.documents).toBe(1);
   });
 
   it("rejects wait when onProgress throws without aborting the job", async () => {

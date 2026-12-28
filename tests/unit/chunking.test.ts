@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { CHUNKING_CONFIG } from "../../src/config/index.js";
-import { chunkBlocks } from "../../src/indexing/chunking.js";
+import { chunkBlocks, getChunkingHash } from "../../src/indexing/chunking.js";
 import { type Block, makeChunkContentHash, makeChunkId } from "../../src/models.js";
+import { loadLanguageResource } from "../../src/resources.js";
 
 const documentId = "doc-0123456789abcdef";
 
@@ -404,6 +405,21 @@ describe("chunkBlocks", () => {
       documentTitle: "Only Title",
     });
     expect(titleOnly[0]?.embeddingText).toBe("Only Title\nBody text");
+  });
+
+  it("computes language- and table-label-aware chunking hashes", () => {
+    const en = loadLanguageResource("en");
+    const zh = loadLanguageResource("zh");
+    expect(getChunkingHash()).toBe(getChunkingHash(en));
+    expect(getChunkingHash("en")).toBe(getChunkingHash(en));
+    expect(getChunkingHash("zh")).toBe(getChunkingHash(zh));
+    expect(getChunkingHash(en)).not.toBe(getChunkingHash(zh));
+    expect(
+      getChunkingHash({
+        language: "en",
+        tableProjection: { ...en.tableProjection, columnsLabel: "cols" },
+      }),
+    ).not.toBe(getChunkingHash(en));
   });
 
   it("is deterministic and does not mutate its inputs", () => {

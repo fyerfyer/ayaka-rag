@@ -239,6 +239,7 @@ describe("fake structured multimodal and rerank end-to-end", () => {
         rerank: {
           endpoint: `${rerankUrl}/rerank`,
           apiKey: "rk-e2e-secret",
+          model: "bge-reranker-v2",
           timeoutMs: 2_000,
         },
       }),
@@ -262,7 +263,7 @@ describe("fake structured multimodal and rerank end-to-end", () => {
       expect(status.manifest).not.toHaveProperty("projectionStats");
 
       const alpha = await rag.search("alpha", { topK: 5 });
-      expect(alpha.contractVersion).toBe("2");
+      expect(alpha.contractVersion).toBe("3");
       expect(alpha.hits).toHaveLength(5);
       expect(alpha.hits[0]?.scores?.rerank).toBe(0.9);
       expect(alpha.hits[0]?.scores?.fused).toBeGreaterThan(0);
@@ -294,7 +295,11 @@ describe("fake structured multimodal and rerank end-to-end", () => {
       const rerankRequest = rerankServer.requests.at(-1);
       expect(rerankRequest?.path).toBe("/rerank");
       expect(rerankRequest?.headers.authorization).toBe("Bearer rk-e2e-secret");
-      expect(rerankRequest?.body).toMatchObject({ query: "alpha", truncate: true });
+      expect(rerankRequest?.body).toMatchObject({
+        model: "bge-reranker-v2",
+        query: "alpha",
+        truncate: true,
+      });
 
       const tableResult = await rag.search("Revenue", { topK: 5 });
       const tableTypes = tableResult.hits.map((hit) => hit.chunkType);

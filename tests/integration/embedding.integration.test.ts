@@ -15,6 +15,8 @@ describe.skipIf(!enabled)("embedding integration", () => {
       timeoutMs: 20_000,
       normalize: true,
       maxInputChars: 12_000,
+      queryPrefix: "",
+      documentPrefix: "",
     });
     try {
       const vectors = await client.embed(["ayaka integration probe"]);

@@ -25,9 +25,10 @@ export interface FakeParserOptions {
   parseError?: Error | null;
   fingerprintError?: Error | null;
   delayMs?: number;
+  normalizerVersion?: string;
 }
 
-function defaultResult(source: ParserSource, name: string): ParseResult {
+function defaultResult(source: ParserSource, name: string, normalizerVersion: string): ParseResult {
   return {
     title: source.filename,
     pages: [{ documentId: source.documentId, pageIndex: 1, width: null, height: null }],
@@ -37,12 +38,13 @@ function defaultResult(source: ParserSource, name: string): ParseResult {
     imageAssets: [],
     parserVersion: `${name}-1`,
     parserFingerprint: "fake-parser-fingerprint",
-    normalizerVersion: NORMALIZER_VERSION,
+    normalizerVersion,
   };
 }
 
 export class FakeParser implements Parser {
   readonly name: string;
+  readonly normalizerVersion: string | undefined;
   result:
     | ParseResult
     | ((source: ParserSource, context?: ParseContext) => ParseResult | Promise<ParseResult>)
@@ -63,6 +65,7 @@ export class FakeParser implements Parser {
 
   constructor(options: FakeParserOptions = {}) {
     this.name = options.name ?? "fake-parser";
+    this.normalizerVersion = options.normalizerVersion;
     this.result = options.result;
     this.defaultFingerprint = options.fingerprint === undefined;
     this.fingerprintValue = options.fingerprint ?? "fake-parser-fingerprint";
@@ -110,7 +113,7 @@ export class FakeParser implements Parser {
         return await this.result(source, context);
       }
       if (this.result !== undefined) return this.result;
-      return defaultResult(source, this.name);
+      return defaultResult(source, this.name, this.normalizerVersion ?? NORMALIZER_VERSION);
     } finally {
       this.activeParses -= 1;
     }

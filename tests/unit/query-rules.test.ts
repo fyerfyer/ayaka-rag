@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { InvalidArgumentError } from "../../src/errors.js";
 import { analyzeQuery } from "../../src/query/rules.js";
+import { loadLanguageResource } from "../../src/resources.js";
 
 describe("analyzeQuery", () => {
   it("rejects empty, blank, and non-string queries", () => {
@@ -100,6 +101,29 @@ describe("analyzeQuery", () => {
       exactTerms: ["ABC1234", "https://example.com/a"],
       reason: "exact_identifier_pattern",
     });
+  });
+
+  it("routes Chinese compact-code queries with zh cues and keeps uncued queries semantic", () => {
+    const cues = loadLanguageResource("zh").identifierCues;
+    expect(analyzeQuery("订单号 ABC1234 是什么", { cues })).toEqual({
+      queryType: "exact_identifier",
+      useExactChannel: true,
+      exactTerms: ["ABC1234"],
+      reason: "identifier_cue",
+    });
+    expect(analyzeQuery("请介绍 ABC1234", { cues })).toEqual({
+      queryType: "semantic",
+      useExactChannel: false,
+      exactTerms: [],
+      reason: "default_semantic",
+    });
+    expect(analyzeQuery("error code X9Y8Z7", { cues })).toEqual({
+      queryType: "semantic",
+      useExactChannel: false,
+      exactTerms: [],
+      reason: "default_semantic",
+    });
+    expect(analyzeQuery("error code X9Y8Z7").reason).toBe("identifier_cue");
   });
 
   it("validates maxExactTerms", () => {

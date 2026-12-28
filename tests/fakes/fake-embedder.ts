@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
+import { EmbeddingError } from "../../src/errors.js";
+
+export type FakeEmbedderCallKind = "embed" | "query" | "document";
 
 export interface FakeEmbedderCall {
+  kind: FakeEmbedderCallKind;
   texts: string[];
   options?: { signal?: AbortSignal };
 }
@@ -41,8 +45,43 @@ export class FakeEmbedder {
     this.response = options.response ?? null;
   }
 
+  async embedQuery(text: string, options?: { signal?: AbortSignal }): Promise<number[]> {
+    const vectors = await this.record("query", [text], options);
+    if (vectors.length !== 1) {
+      throw new EmbeddingError(
+        `FakeEmbedder.embedQuery expected exactly one vector, received ${vectors.length}`,
+        { code: "invalid_response", retryable: false },
+      );
+    }
+    const vector = vectors[0];
+    if (vector === undefined) {
+      throw new EmbeddingError("FakeEmbedder.embedQuery returned no vector", {
+        code: "invalid_response",
+        retryable: false,
+      });
+    }
+    return vector;
+  }
+
+  async embedDocuments(texts: string[], options?: { signal?: AbortSignal }): Promise<number[][]> {
+    return await this.record("document", texts, options);
+  }
+
   async embed(texts: string[], options?: { signal?: AbortSignal }): Promise<number[][]> {
+    return await this.record("embed", texts, options);
+  }
+
+  resetCalls(): void {
+    this.calls.length = 0;
+  }
+
+  private async record(
+    kind: FakeEmbedderCallKind,
+    texts: string[],
+    options?: { signal?: AbortSignal },
+  ): Promise<number[][]> {
     this.calls.push({
+      kind,
       texts: [...texts],
       ...(options === undefined ? {} : { options }),
     });
@@ -56,9 +95,5 @@ export class FakeEmbedder {
       return await this.response(texts, options);
     }
     return texts.map((text) => deterministicVector(text, this.dimension));
-  }
-
-  resetCalls(): void {
-    this.calls.length = 0;
   }
 }

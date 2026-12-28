@@ -51,6 +51,7 @@ function commitDoc(
 ): void {
   const document: Document = {
     id: documentId,
+    version: 1,
     sourcePath: `/tmp/${documentId}.pdf`,
     sourceHash: sha256Hex(`source-${documentId}`),
     filename: `${documentId}.pdf`,
@@ -61,6 +62,7 @@ function commitDoc(
     normalizerVersion: "2",
     createdAt: "2026-12-24T00:00:00Z",
     metadata: {},
+    userMetadata: {},
   };
   const input: CommitDocumentInput = {
     document,
@@ -283,6 +285,74 @@ describe("LexicalIndex", () => {
     expect(index.search("needle", 0)).toEqual([]);
     expect(index.search("needle", -5)).toEqual([]);
     expect(index.search("needle", 10, { offset: -1 })).toEqual([]);
+  });
+
+  it("pushes documentIds, pages, chunkTypes, and excludeChunkTypes filters into lexical SQL", () => {
+    const docA = "doc-filter-a00";
+    const docB = "doc-filter-b00";
+    const a0 = makeChunk(docA, 0, "needle alpha", { pageStart: 1, pageEnd: 1 });
+    const a1 = makeChunk(docA, 1, "needle table row", {
+      pageStart: 2,
+      pageEnd: 3,
+      chunkType: "table_row" as unknown as Chunk["chunkType"],
+    });
+    const b0 = makeChunk(docB, 0, "needle image caption", {
+      pageStart: 1,
+      pageEnd: 2,
+      chunkType: "image" as unknown as Chunk["chunkType"],
+    });
+    const b1 = makeChunk(docB, 1, "needle see https://example.com/spec details", {
+      pageStart: 3,
+      pageEnd: 3,
+    });
+    commitDoc(store, docA, [a0, a1]);
+    commitDoc(store, docB, [b0, b1]);
+    const index = new LexicalIndex(db);
+    const allIds = [a0.id, a1.id, b0.id, b1.id].sort();
+
+    expect(hitIds(index.search("needle", 10, { filters: {} })).sort()).toEqual(allIds);
+    expect(hitIds(index.search("needle", 10, { filters: { documentIds: [docA] } })).sort()).toEqual(
+      [a0.id, a1.id].sort(),
+    );
+    expect(hitIds(index.search("needle", 10, { filters: { pages: [2] } })).sort()).toEqual(
+      [a1.id, b0.id].sort(),
+    );
+    expect(
+      hitIds(index.search("needle", 10, { filters: { chunkTypes: ["table_row"] } })).sort(),
+    ).toEqual([a1.id]);
+    expect(
+      hitIds(
+        index.search("needle", 10, {
+          filters: { excludeChunkTypes: ["text", "table_row"] },
+        }),
+      ).sort(),
+    ).toEqual([b0.id]);
+    expect(
+      hitIds(
+        index.search("needle", 10, {
+          filters: { documentIds: [docA], pages: [2], chunkTypes: ["table_row"] },
+        }),
+      ),
+    ).toEqual([a1.id]);
+    expect(index.search("needle", 10, { filters: { documentIds: [] } })).toEqual([]);
+    expect(index.search("needle", 10, { filters: { pages: [] } })).toEqual([]);
+    expect(index.search("needle", 10, { filters: { chunkTypes: [] } })).toEqual([]);
+    expect(
+      hitIds(index.search("needle", 10, { filters: { excludeChunkTypes: [] } })).sort(),
+    ).toEqual(allIds);
+
+    expect(
+      hitIds(
+        index.searchPhrase("https://example.com/spec", 10, {
+          filters: { documentIds: [docB] },
+        }),
+      ),
+    ).toEqual([b1.id]);
+    expect(
+      index.searchPhrase("https://example.com/spec", 10, {
+        filters: { documentIds: [docA] },
+      }),
+    ).toEqual([]);
   });
 
   it("returns empty results for empty or punctuation-only queries and safely handles FTS syntax", () => {

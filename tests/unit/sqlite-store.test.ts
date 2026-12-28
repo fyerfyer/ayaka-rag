@@ -1,10 +1,19 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PROJECTION_CONFIG } from "../../src/config/index.js";
-import { IndexNotReadyError, StorageError } from "../../src/errors.js";
+import { IndexNotReadyError, InvalidArgumentError, StorageError } from "../../src/errors.js";
 import {
   type Block,
   type Chunk,
@@ -27,6 +36,7 @@ import { type Db, openDatabase } from "../../src/storage/sqlite.js";
 function makeDoc(id: string, overrides: Partial<Document> = {}): Document {
   return {
     id,
+    version: 1,
     sourcePath: `/tmp/sources/${id}.pdf`,
     sourceHash: sha256Hex(`source-${id}`),
     filename: `${id}.pdf`,
@@ -37,6 +47,7 @@ function makeDoc(id: string, overrides: Partial<Document> = {}): Document {
     normalizerVersion: "2",
     createdAt: "2026-12-24T00:00:00Z",
     metadata: { tags: ["a", "b"], nested: { z: 1, a: 2 } },
+    userMetadata: {},
     ...overrides,
   };
 }
@@ -327,6 +338,18 @@ describe("openDatabase", () => {
     });
   });
 
+  it("persists and round-trips validated document user metadata canonically", () => {
+    const doc = makeDoc("doc-usermeta", {
+      userMetadata: { tenant: "acme", level: 2, active: true },
+    });
+    store.upsertDocument(doc);
+    expect(store.getDocument(doc.id)).toEqual(doc);
+    const row = db.prepare("SELECT user_metadata_json FROM documents WHERE id = ?").get(doc.id) as {
+      user_metadata_json: string;
+    };
+    expect(row.user_metadata_json).toBe('{"active":true,"level":2,"tenant":"acme"}');
+  });
+
   it("serializes JSON columns deterministically", () => {
     const docA = makeDoc("doc-json-a", {
       metadata: { z: 1, a: { y: 2, x: 1 }, list: [{ b: 1, a: 2 }] },
@@ -372,21 +395,32 @@ describe("openDatabase", () => {
     expect(store.counts().chunks).toBe(1);
   });
 
-  it("deletes documents with FK cascade and removes their FTS rows without touching manifest", () => {
+  it("deletes documents with FK cascade, rebuilds FTS and manifest, and clears manifest when empty", () => {
     const doc1 = makeDoc("doc-del-1");
     const table = makeTable("t-del", doc1.id, makeBlockId(doc1.id, 0, 0), 0);
     const cell = makeCell(table.id, doc1.id, 0, 0);
+    const doc1Chunk = makeChunk(doc1.id, 0, "remove me");
     store.commitDocument(
-      makeInput(doc1, [makeChunk(doc1.id, 0, "remove me")], {
+      makeInput(doc1, [doc1Chunk], {
         tables: [table],
         cells: [cell],
       }),
     );
     const doc2 = makeDoc("doc-del-2");
-    store.commitDocument(makeInput(doc2, [makeChunk(doc2.id, 0, "keep me")]));
+    const doc2Chunk = makeChunk(doc2.id, 0, "keep me");
+    store.commitDocument(makeInput(doc2, [doc2Chunk]));
     const manifestBefore = store.getManifest();
+    if (manifestBefore === null) throw new Error("expected manifest");
 
-    store.deleteDocument(doc1.id);
+    const result = store.deleteDocuments([doc1.id, "doc-missing"]);
+    expect(result.deleted).toEqual([doc1]);
+    expect(result.vectorRefs).toEqual([
+      {
+        documentId: doc1.id,
+        chunkId: doc1Chunk.id,
+        vectorHash: sha256Hex(doc1Chunk.embeddingText),
+      },
+    ]);
 
     expect(store.getDocument(doc1.id)).toBeNull();
     expect(store.getPages(doc1.id)).toEqual([]);
@@ -396,6 +430,7 @@ describe("openDatabase", () => {
     expect(store.getChunks(doc1.id)).toEqual([]);
     expect(store.getDocument(doc2.id)).toEqual(doc2);
     expect(store.getChunks(doc2.id)).toHaveLength(1);
+    expect(store.getDocumentBySourcePath(doc2.sourcePath)).toEqual(doc2);
     expect(store.counts()).toEqual({
       documents: 1,
       pages: 2,
@@ -405,14 +440,40 @@ describe("openDatabase", () => {
       chunks: 1,
     });
     expect(ftsRows(db).map((row) => row.document_id)).toEqual([doc2.id]);
-    expect(store.getManifest()).toEqual(manifestBefore);
-    expect(() => store.deleteDocument("doc-missing")).not.toThrow();
+    const manifestAfter = store.getManifest();
+    expect(manifestAfter).not.toBeNull();
+    expect(manifestAfter?.counts).toEqual({ documents: 1, chunks: 1 });
+    expect(manifestAfter?.indexVersion).not.toBe(manifestBefore.indexVersion);
+    expect(manifestAfter?.corpusHash).toBe(store.corpusHash());
+    expect(manifestAfter?.chunkHash).toBe(store.chunkHash());
+    expect(manifestAfter?.denseTextHash).toBe(store.denseTextHash());
+
+    const last = store.deleteDocuments([doc2.id]);
+    expect(last.deleted).toEqual([doc2]);
+    expect(last.vectorRefs).toEqual([
+      {
+        documentId: doc2.id,
+        chunkId: doc2Chunk.id,
+        vectorHash: sha256Hex(doc2Chunk.embeddingText),
+      },
+    ]);
+    expect(store.getManifest()).toBeNull();
+    expect(store.counts().documents).toBe(0);
+    expect(store.counts().chunks).toBe(0);
+    expect(ftsRows(db)).toEqual([]);
+    expect(store.deleteDocuments(["doc-missing"])).toEqual({ deleted: [], vectorRefs: [] });
   });
 
-  it("filters chunk ids by documentIds, pages, chunkTypes, and excludeChunkTypes", () => {
-    const doc1 = makeDoc("doc-filter-1");
-    const doc2 = makeDoc("doc-filter-2");
-    const doc3 = makeDoc("doc-filter-3");
+  it("checks whether chunks match filters without materializing matching chunk ids", () => {
+    const doc1 = makeDoc("doc-filter-1", {
+      userMetadata: { tenant: "t1", public: true, level: 1 },
+    });
+    const doc2 = makeDoc("doc-filter-2", {
+      userMetadata: { tenant: "t2", public: false, level: 2 },
+    });
+    const doc3 = makeDoc("doc-filter-3", {
+      userMetadata: { tenant: "t1", public: false, level: 3 },
+    });
     const c1 = makeChunk(doc1.id, 0, "c1", { pageStart: 0, pageEnd: 1 });
     const c2 = makeChunk(doc1.id, 1, "c2", {
       pageStart: 2,
@@ -430,28 +491,72 @@ describe("openDatabase", () => {
       pageEnd: 2,
       chunkType: "table_row" as unknown as Chunk["chunkType"],
     });
+    const boolDoc = makeDoc("doc-filter-bool", {
+      userMetadata: { tenant: "t4", flag: true, zero: false, one: 1 },
+    });
+    const numberDoc = makeDoc("doc-filter-number", {
+      userMetadata: { tenant: "t5", flag: 1, zero: 0, one: true },
+    });
     commitDoc(store, doc1, [c1, c2]);
     commitDoc(store, doc2, [c3, c4]);
     commitDoc(store, doc3, [c5]);
+    commitDoc(store, boolDoc, [makeChunk(boolDoc.id, 0, "bool doc")]);
+    commitDoc(store, numberDoc, [makeChunk(numberDoc.id, 0, "number doc")]);
 
-    const ids = (filters: Parameters<EvidenceStore["filterChunkIds"]>[0]): string[] =>
-      [...store.filterChunkIds(filters)].sort();
+    const has = (filters: Parameters<EvidenceStore["hasChunksMatchingFilters"]>[0]): boolean =>
+      store.hasChunksMatchingFilters(filters);
 
-    expect(ids({})).toEqual([c1.id, c2.id, c3.id, c4.id, c5.id].sort());
-    expect(ids({ documentIds: [doc1.id] })).toEqual([c1.id, c2.id].sort());
-    expect(ids({ documentIds: [doc1.id, doc3.id] })).toEqual([c1.id, c2.id, c5.id].sort());
-    expect(ids({ documentIds: [] })).toEqual([]);
-    expect(ids({ pages: [0] })).toEqual([c1.id, c3.id].sort());
-    expect(ids({ pages: [4] })).toEqual([c2.id, c4.id].sort());
-    expect(ids({ pages: [6] })).toEqual([]);
-    expect(ids({ pages: [0, 4] })).toEqual([c1.id, c2.id, c3.id, c4.id].sort());
-    expect(ids({ chunkTypes: ["table_row"] })).toEqual([c2.id, c5.id].sort());
-    expect(ids({ chunkTypes: [] })).toEqual([]);
-    expect(ids({ excludeChunkTypes: ["table_row"] })).toEqual([c1.id, c3.id, c4.id].sort());
-    expect(ids({ excludeChunkTypes: ["image", "table_row"] })).toEqual([c1.id, c3.id].sort());
-    expect(ids({ excludeChunkTypes: [] })).toEqual([c1.id, c2.id, c3.id, c4.id, c5.id].sort());
-    expect(ids({ documentIds: [doc1.id], pages: [4], chunkTypes: ["table_row"] })).toEqual([c2.id]);
-    expect(ids({ documentIds: [doc1.id], excludeChunkTypes: ["table_row"] })).toEqual([c1.id]);
+    expect(has({})).toBe(true);
+    expect(has({ documentIds: [doc1.id] })).toBe(true);
+    expect(has({ documentIds: [doc1.id, doc3.id] })).toBe(true);
+    expect(has({ documentIds: [doc1.id, doc2.id], pages: [4] })).toBe(true);
+    expect(has({ documentIds: [] })).toBe(false);
+    expect(has({ documentIds: ["doc-missing"] })).toBe(false);
+    expect(has({ pages: [0] })).toBe(true);
+    expect(has({ pages: [4] })).toBe(true);
+    expect(has({ pages: [6] })).toBe(false);
+    expect(has({ pages: [] })).toBe(false);
+    expect(has({ chunkTypes: ["table_row"] })).toBe(true);
+    expect(has({ chunkTypes: ["image"] })).toBe(true);
+    expect(has({ chunkTypes: ["table_row"], documentIds: [doc2.id] })).toBe(false);
+    expect(has({ chunkTypes: [] })).toBe(false);
+    expect(has({ excludeChunkTypes: ["table_row"] })).toBe(true);
+    expect(has({ excludeChunkTypes: ["image", "table_row", "text"] })).toBe(false);
+    expect(has({ excludeChunkTypes: [] })).toBe(true);
+    expect(has({ documentIds: [doc1.id], pages: [4], chunkTypes: ["table_row"] })).toBe(true);
+    expect(has({ documentIds: [doc1.id], excludeChunkTypes: ["table_row"] })).toBe(true);
+    expect(has({ documentIds: [doc1.id], pages: [4], chunkTypes: ["image"] })).toBe(false);
+
+    expect(has({ metadata: { tenant: "t1" } })).toBe(true);
+    expect(has({ metadata: { tenant: "t1", public: true } })).toBe(true);
+    expect(has({ metadata: { tenant: "t1", public: false, level: 3 } })).toBe(true);
+    expect(has({ metadata: { tenant: "t3" } })).toBe(false);
+    expect(has({ metadata: { tenant: "t1", level: 2 } })).toBe(false);
+    expect(has({ metadata: { public: "true" } })).toBe(false);
+    expect(has({ documentIds: [doc2.id], metadata: { tenant: "t1" } })).toBe(false);
+    expect(has({ pages: [4], metadata: { tenant: "t2" } })).toBe(true);
+    expect(() => has({ metadata: {} })).toThrow(InvalidArgumentError);
+
+    expect(has({ metadata: { flag: true } })).toBe(true);
+    expect(has({ metadata: { flag: 1 } })).toBe(true);
+    expect(store.getDocumentIdsByMetadata({ flag: true })).toEqual([boolDoc.id]);
+    expect(store.getDocumentIdsByMetadata({ flag: 1 })).toEqual([numberDoc.id]);
+    expect(store.getDocumentIdsByMetadata({ zero: false })).toEqual([boolDoc.id]);
+    expect(store.getDocumentIdsByMetadata({ zero: 0 })).toEqual([numberDoc.id]);
+    expect(store.getDocumentIdsByMetadata({ one: 1 })).toEqual([boolDoc.id]);
+    expect(store.getDocumentIdsByMetadata({ one: true })).toEqual([numberDoc.id]);
+    expect(store.getDocumentIdsByMetadata({ flag: "1" })).toEqual([]);
+    expect(store.getDocumentIdsByMetadata({ tenant: "t1" })).toEqual([doc1.id, doc3.id].sort());
+    expect(store.getDocumentIdsByMetadata({ tenant: "t1", public: false })).toEqual([doc3.id]);
+    expect(store.getDocumentIdsByMetadata({ public: true })).toEqual([doc1.id]);
+    expect(store.getDocumentIdsByMetadata({ level: 2 })).toEqual([doc2.id]);
+    expect(store.getDocumentIdsByMetadata({ tenant: "missing" })).toEqual([]);
+    expect(() => store.getDocumentIdsByMetadata({})).toThrow(InvalidArgumentError);
+    expect(() =>
+      store.getDocumentIdsByMetadata({ nested: { a: 1 } } as unknown as Parameters<
+        EvidenceStore["getDocumentIdsByMetadata"]
+      >[0]),
+    ).toThrow(InvalidArgumentError);
   });
 
   it("computes deterministic corpus, chunk, and dense text hashes", () => {
@@ -729,6 +834,46 @@ describe("openDatabase", () => {
     expect(result.manifest.counts).toEqual({ documents: 2, chunks: 1 });
   });
 
+  it("replaces different documents by replaceDocumentIds in one transaction", () => {
+    const oldDoc = makeDoc("doc-old-version", {
+      version: 1,
+      sourcePath: "/tmp/same-path.pdf",
+      sourceHash: sha256Hex("old-content"),
+    });
+    const oldChunks = [makeChunk(oldDoc.id, 0, "old alpha"), makeChunk(oldDoc.id, 1, "old beta")];
+    commitDoc(store, oldDoc, oldChunks);
+
+    const newDoc = makeDoc("doc-new-version", {
+      version: 2,
+      sourcePath: "/tmp/same-path.pdf",
+      sourceHash: sha256Hex("new-content"),
+    });
+    const newChunk = makeChunk(newDoc.id, 0, "new gamma");
+    const result = store.commitDocument({
+      ...makeInput(newDoc, [newChunk]),
+      replaceDocumentIds: [oldDoc.id],
+    });
+
+    expect(result.replaced).toBe(true);
+    expect(result.oldChunks).toEqual([]);
+    expect(result.replacedOldChunks).toEqual(
+      oldChunks.map((chunk) => ({
+        documentId: oldDoc.id,
+        chunkId: chunk.id,
+        vectorHash: sha256Hex(chunk.embeddingText),
+      })),
+    );
+    expect(result.replacedDocumentIds).toEqual([oldDoc.id]);
+    expect(result.manifest.counts).toEqual({ documents: 1, chunks: 1 });
+    expect(store.getDocument(oldDoc.id)).toBeNull();
+    expect(store.getDocument(newDoc.id)).toEqual(newDoc);
+    expect(store.getDocumentBySourcePath("/tmp/same-path.pdf")).toEqual(newDoc);
+    expect(store.getChunks(oldDoc.id)).toEqual([]);
+    expect(store.getChunks(newDoc.id)).toEqual([newChunk]);
+    expect(store.counts()).toMatchObject({ documents: 1, chunks: 1 });
+    expect(ftsRows(db).map((row) => row.document_id)).toEqual([newDoc.id]);
+  });
+
   it("replaces a document and reports old chunk ids plus updated manifest counts", () => {
     const doc = makeDoc("doc-replace-commit", { title: "Version One" });
     const firstChunks = [
@@ -838,6 +983,20 @@ describe("openDatabase", () => {
     }
   });
 
+  it("fails fast with StorageError on invalid document versions", () => {
+    const doc = makeDoc("doc-bad-version");
+    store.upsertDocument(doc);
+    for (const invalid of [0, -1, 1.5]) {
+      db.prepare("UPDATE documents SET version = ? WHERE id = ?").run(invalid, doc.id);
+      expect(() => store.getDocument(doc.id)).toThrow(StorageError);
+      try {
+        store.getDocument(doc.id);
+      } catch (error) {
+        expect((error as StorageError).code).toBe("schema_mismatch");
+      }
+    }
+  });
+
   it("fails fast with StorageError on corrupt JSON columns and manifests", () => {
     const doc = makeDoc("doc-corrupt");
     store.upsertDocument(doc);
@@ -848,6 +1007,27 @@ describe("openDatabase", () => {
     db.prepare("UPDATE documents SET metadata_json = ? WHERE id = ?").run("[]", doc.id);
     expect(() => store.getDocument(doc.id)).toThrow(StorageError);
 
+    for (const corruptUserMetadata of [
+      "{not json",
+      "[]",
+      '{"nested":{"value":1}}',
+      '{"__proto__":"x"}',
+      '{"invalid key":"x"}',
+      "null",
+    ]) {
+      db.prepare("UPDATE documents SET user_metadata_json = ? WHERE id = ?").run(
+        corruptUserMetadata,
+        doc.id,
+      );
+      expect(() => store.getDocument(doc.id)).toThrow(StorageError);
+      try {
+        store.getDocument(doc.id);
+      } catch (error) {
+        expect((error as StorageError).code).toBe("schema_mismatch");
+      }
+    }
+    db.prepare("UPDATE documents SET user_metadata_json = ? WHERE id = ?").run("{}", doc.id);
+
     db.prepare("DELETE FROM index_manifest").run();
     db.prepare("INSERT INTO index_manifest (id, manifest_json, updated_at) VALUES (1, ?, ?)").run(
       "{broken",
@@ -857,6 +1037,40 @@ describe("openDatabase", () => {
 
     db.prepare("UPDATE index_manifest SET manifest_json = ? WHERE id = 1").run("{}");
     expect(() => store.getManifest()).toThrow(StorageError);
+  });
+  it("lists and replaces all legacy documents sharing one source_path", () => {
+    const oldA = makeDoc("doc-legacy-a", {
+      version: 1,
+      sourcePath: "/tmp/legacy-shared.pdf",
+      sourceHash: sha256Hex("legacy-a"),
+    });
+    const oldB = makeDoc("doc-legacy-b", {
+      version: 1,
+      sourcePath: "/tmp/legacy-shared.pdf",
+      sourceHash: sha256Hex("legacy-b"),
+    });
+    store.commitDocument(makeInput(oldA, [makeChunk(oldA.id, 0, "legacy a")]));
+    store.commitDocument(makeInput(oldB, [makeChunk(oldB.id, 0, "legacy b")]));
+    expect(
+      store
+        .getDocumentsBySourcePath("/tmp/legacy-shared.pdf")
+        .map((doc) => doc.id)
+        .sort(),
+    ).toEqual([oldA.id, oldB.id].sort());
+
+    const newDoc = makeDoc("doc-legacy-new", {
+      version: 2,
+      sourcePath: "/tmp/legacy-shared.pdf",
+      sourceHash: sha256Hex("legacy-new"),
+    });
+    const result = store.commitDocument({
+      ...makeInput(newDoc, [makeChunk(newDoc.id, 0, "legacy new")]),
+      replaceDocumentIds: [oldA.id, oldB.id],
+    });
+    expect(result.replacedDocumentIds).toEqual([oldA.id, oldB.id]);
+    expect(result.replacedOldChunks.map((ref) => ref.documentId)).toEqual([oldA.id, oldB.id]);
+    expect(store.listDocuments()).toHaveLength(1);
+    expect(store.getDocumentBySourcePath("/tmp/legacy-shared.pdf")?.id).toBe(newDoc.id);
   });
 });
 
@@ -925,7 +1139,7 @@ describe("database migrations", () => {
     }
   });
 
-  it("upgrades a v1 database to v2 while preserving canonical data", () => {
+  it("upgrades a v1 database to the latest schema while preserving canonical data", () => {
     const dbPath = path.join(workDir, "v1.sqlite");
     const raw = new Database(dbPath);
     try {
@@ -946,14 +1160,170 @@ describe("database migrations", () => {
     }
     const opened = openDatabase(dbPath);
     try {
-      expect(opened.pragma("user_version", { simple: true })).toBe(2);
+      expect(opened.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
       expect(
         opened
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ingest_jobs'")
           .get(),
       ).toBeDefined();
       const store = new EvidenceStore(opened);
-      expect(store.getDocument("doc-v1")?.title).toBe("V1");
+      expect(store.getDocument("doc-v1")).toMatchObject({
+        title: "V1",
+        version: 1,
+        userMetadata: {},
+      });
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("upgrades a v2 database to v4 with document version defaulting to 1 and empty user metadata, preserving chunks and manifest", () => {
+    const dbPath = path.join(workDir, "v2.sqlite");
+    const raw = new Database(dbPath);
+    try {
+      raw.exec(MIGRATIONS[0]?.sql ?? "");
+      raw.exec(MIGRATIONS[1]?.sql ?? "");
+      raw.pragma("user_version = 2");
+      raw
+        .prepare(
+          "INSERT INTO documents (id, source_path, source_hash, filename, title, page_count, created_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("doc-v2", "/tmp/v2.pdf", "hash-v2", "v2.pdf", "V2", 1, "2026-12-24T00:00:00Z", "{}");
+      raw
+        .prepare(
+          `INSERT INTO chunks (
+             id, document_id, chunk_index, text, embedding_text, page_start, page_end,
+             section_path, block_ids, chunk_type, content_hash, table_id, cell_ids,
+             row_index, header_path, unit, metadata_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "c-v2-00000",
+          "doc-v2",
+          0,
+          "v2 chunk",
+          "v2 chunk",
+          1,
+          1,
+          "[]",
+          "[]",
+          "text",
+          "chunk-hash",
+          null,
+          "[]",
+          null,
+          "[]",
+          "",
+          "{}",
+        );
+      raw
+        .prepare("INSERT INTO index_manifest (id, manifest_json, updated_at) VALUES (1, ?, ?)")
+        .run(
+          JSON.stringify({
+            manifestVersion: 1,
+            indexVersion: "index-v2",
+            corpusHash: "corpus",
+            chunkHash: "chunk",
+            denseTextHash: "dense",
+            chunking: { strategy: "section_max", maxChars: 1800, maxEmbeddingChars: 12000 },
+            chunkingHash: "chunking",
+            embedding: { model: "model", normalize: true, dimension: 4 },
+            vectorStore: { name: "qdrant", collection: null },
+            lexical: {
+              backend: "fts5_word_bm25",
+              tokenizer: "porter unicode61",
+              k1: 1.2,
+              b: 0.75,
+            },
+            counts: { documents: 1, chunks: 1 },
+            builtAt: "2026-12-24T00:00:00Z",
+          }),
+          "2026-12-24T00:00:00Z",
+        );
+      expect(
+        raw
+          .prepare("PRAGMA table_info(documents)")
+          .all()
+          .some((column) => (column as { name: string }).name === "version"),
+      ).toBe(false);
+    } finally {
+      raw.close();
+    }
+    const opened = openDatabase(dbPath);
+    try {
+      expect(opened.pragma("user_version", { simple: true })).toBe(4);
+      const columns = opened.prepare("PRAGMA table_info(documents)").all() as Array<{
+        name: string;
+        notnull: number;
+        dflt_value: string | null;
+      }>;
+      const versionColumn = columns.find((column) => column.name === "version");
+      expect(versionColumn).toMatchObject({ notnull: 1 });
+      expect(versionColumn?.dflt_value).toBe("1");
+      const userMetadataColumn = columns.find((column) => column.name === "user_metadata_json");
+      expect(userMetadataColumn).toMatchObject({ notnull: 1 });
+      expect(userMetadataColumn?.dflt_value).toBe("'{}'");
+      const index = opened
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+        .get("idx_documents_source_path");
+      expect(index).toBeDefined();
+      const store = new EvidenceStore(opened);
+      expect(store.getDocument("doc-v2")).toMatchObject({
+        title: "V2",
+        version: 1,
+        userMetadata: {},
+      });
+      expect(store.getChunks("doc-v2")).toHaveLength(1);
+      expect(store.getManifest()?.indexVersion).toBe("index-v2");
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("upgrades a v3 database to v4 with default empty user metadata and preserves existing data", () => {
+    const dbPath = path.join(workDir, "v3.sqlite");
+    const raw = new Database(dbPath);
+    try {
+      raw.exec(MIGRATIONS[0]?.sql ?? "");
+      raw.exec(MIGRATIONS[1]?.sql ?? "");
+      raw.exec(MIGRATIONS[2]?.sql ?? "");
+      raw.pragma("user_version = 3");
+      raw
+        .prepare(
+          "INSERT INTO documents (id, version, source_path, source_hash, filename, title, page_count, created_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "doc-v3",
+          2,
+          "/tmp/v3.pdf",
+          "hash-v3",
+          "v3.pdf",
+          "V3",
+          1,
+          "2026-12-24T00:00:00Z",
+          '{"source":"v3"}',
+        );
+      expect(
+        raw
+          .prepare("PRAGMA table_info(documents)")
+          .all()
+          .some((column) => (column as { name: string }).name === "user_metadata_json"),
+      ).toBe(false);
+    } finally {
+      raw.close();
+    }
+    const opened = openDatabase(dbPath);
+    try {
+      expect(opened.pragma("user_version", { simple: true })).toBe(4);
+      const store = new EvidenceStore(opened);
+      expect(store.getDocument("doc-v3")).toMatchObject({
+        id: "doc-v3",
+        sourcePath: "/tmp/v3.pdf",
+        version: 2,
+        title: "V3",
+        metadata: { source: "v3" },
+        userMetadata: {},
+      });
     } finally {
       opened.close();
     }
@@ -962,7 +1332,7 @@ describe("database migrations", () => {
   it("fails fast when the database schema version is newer than supported", () => {
     const dbPath = path.join(workDir, "future.sqlite");
     const raw = new Database(dbPath);
-    raw.pragma("user_version = 999");
+    raw.pragma("user_version = 5");
     raw.close();
     try {
       openDatabase(dbPath);
@@ -970,11 +1340,11 @@ describe("database migrations", () => {
     } catch (error) {
       expect(error).toBeInstanceOf(StorageError);
       expect((error as StorageError).code).toBe("schema_mismatch");
-      expect((error as StorageError).message).toContain("999");
+      expect((error as StorageError).message).toContain("5");
     }
     const verify = new Database(dbPath);
     try {
-      expect(verify.pragma("user_version", { simple: true })).toBe(999);
+      expect(verify.pragma("user_version", { simple: true })).toBe(5);
       expect(
         verify
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'documents'")
@@ -1109,5 +1479,107 @@ describe("ArtifactStore", () => {
     expect(
       readdirSync(path.join(path.resolve(dataDir), "artifacts", "assets", "doc-empty")),
     ).toEqual([]);
+  });
+
+  it("reads image assets safely with extension MIME mapping and rejects unsafe segments", () => {
+    const dataDir = path.join(workDir, "data");
+    const artifacts = new ArtifactStore(dataDir);
+    artifacts.saveImageAssets("doc-read", [
+      { blockId: "b1", name: "figure.png", mimeType: "image/png", data: new Uint8Array([1]) },
+      { blockId: "b2", name: "photo.jpg", mimeType: "image/jpeg", data: new Uint8Array([2]) },
+      { blockId: "b3", name: "photo.jpeg", mimeType: "image/jpeg", data: new Uint8Array([3]) },
+      { blockId: "b4", name: "shot.webp", mimeType: "image/webp", data: new Uint8Array([4]) },
+      { blockId: "b5", name: "bitmap.bmp", mimeType: "image/bmp", data: new Uint8Array([5]) },
+      {
+        blockId: "b6",
+        name: "blob.bin",
+        mimeType: "application/octet-stream",
+        data: new Uint8Array([6]),
+      },
+    ]);
+
+    const png = artifacts.readImageAsset("doc-read", "figure.png");
+    expect(png).toMatchObject({ name: "figure.png", mimeType: "image/png" });
+    expect(png?.data).toEqual(new Uint8Array([1]));
+    expect(artifacts.readImageAsset("doc-read", "photo.jpg")).toMatchObject({
+      name: "photo.jpg",
+      mimeType: "image/jpeg",
+    });
+    expect(artifacts.readImageAsset("doc-read", "photo.jpeg")).toMatchObject({
+      name: "photo.jpeg",
+      mimeType: "image/jpeg",
+    });
+    expect(artifacts.readImageAsset("doc-read", "shot.webp")).toMatchObject({
+      name: "shot.webp",
+      mimeType: "image/webp",
+    });
+    expect(artifacts.readImageAsset("doc-read", "bitmap.bmp")).toMatchObject({
+      name: "bitmap.bmp",
+      mimeType: "image/bmp",
+    });
+    expect(artifacts.readImageAsset("doc-read", "blob.bin")).toMatchObject({
+      name: "blob.bin",
+      mimeType: "application/octet-stream",
+    });
+    expect(artifacts.readImageAsset("doc-read", "missing.png")).toBeNull();
+    expect(artifacts.readImageAsset("doc-missing", "figure.png")).toBeNull();
+
+    for (const [documentId, assetName] of [
+      ["../escape", "figure.png"],
+      ["doc-read", "../figure.png"],
+      ["doc-read", "..\\figure.png"],
+      ["doc-read", ".."],
+      ["", "figure.png"],
+      ["doc-read", ""],
+      ["doc-read", "a/b.png"],
+      ["doc-read", "bad\u0000.png"],
+      ["doc-read\u0001", "figure.png"],
+    ] as Array<[string, string]>) {
+      expect(() => artifacts.readImageAsset(documentId, assetName)).toThrow(InvalidArgumentError);
+    }
+  });
+
+  it("removes source and image artifact directories for one document safely", () => {
+    const dataDir = path.join(workDir, "data");
+    const artifacts = new ArtifactStore(dataDir);
+    const resolvedDataDir = path.resolve(dataDir);
+    artifacts.saveSource("doc-remove", "source.pdf", new Uint8Array([1]));
+    artifacts.saveImageAssets("doc-remove", [
+      { blockId: "b1", name: "figure.png", mimeType: "image/png", data: new Uint8Array([2]) },
+    ]);
+    artifacts.saveSource("doc-keep", "keep.pdf", new Uint8Array([3]));
+    artifacts.saveImageAssets("doc-keep", [
+      { blockId: "b2", name: "keep.png", mimeType: "image/png", data: new Uint8Array([4]) },
+    ]);
+
+    artifacts.removeDocumentArtifacts("doc-remove");
+    expect(existsSync(path.join(resolvedDataDir, "artifacts", "sources", "doc-remove"))).toBe(
+      false,
+    );
+    expect(existsSync(path.join(resolvedDataDir, "artifacts", "assets", "doc-remove"))).toBe(false);
+    expect(existsSync(path.join(resolvedDataDir, "artifacts", "sources", "doc-keep"))).toBe(true);
+    expect(existsSync(path.join(resolvedDataDir, "artifacts", "assets", "doc-keep"))).toBe(true);
+    expect(() => artifacts.removeDocumentArtifacts("doc-remove")).not.toThrow();
+    for (const invalid of ["../escape", "doc/remove", "", ".."]) {
+      expect(() => artifacts.removeDocumentArtifacts(invalid)).toThrow(InvalidArgumentError);
+    }
+  });
+
+  it("rejects symlink and directory assets when reading image assets", () => {
+    const dataDir = path.join(workDir, "data");
+    const artifacts = new ArtifactStore(dataDir);
+    artifacts.saveImageAssets("doc-safe", [
+      { blockId: "b1", name: "ok.png", mimeType: "image/png", data: new Uint8Array([1]) },
+    ]);
+    const assetDir = path.join(path.resolve(dataDir), "artifacts", "assets", "doc-safe");
+    const outside = path.join(workDir, "outside-secret.txt");
+    writeFileSync(outside, "secret");
+    symlinkSync(outside, path.join(assetDir, "link.png"));
+    mkdirSync(path.join(assetDir, "dir.png"));
+
+    expect(artifacts.readImageAsset("doc-safe", "ok.png")?.data).toEqual(new Uint8Array([1]));
+    expect(artifacts.readImageAsset("doc-safe", "link.png")).toBeNull();
+    expect(artifacts.readImageAsset("doc-safe", "dir.png")).toBeNull();
+    expect(artifacts.readImageAsset("doc-safe", "missing.png")).toBeNull();
   });
 });

@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROJECTION_CONFIG } from "../../src/config/index.js";
 import {
   EmbeddingError,
   IndexNotReadyError,
   InvalidArgumentError,
+  RerankError,
   StorageError,
   VectorStoreError,
 } from "../../src/errors.js";
@@ -11,13 +12,17 @@ import { LexicalIndex } from "../../src/indexing/lexical.js";
 import type { VectorRecord } from "../../src/indexing/vectorstores/types.js";
 import {
   type Chunk,
+  type ChunkType,
   type Document,
   makeChunkContentHash,
   makeChunkId,
   type SearchOptions,
   sha256Hex,
 } from "../../src/models.js";
+import { loadLanguageResource } from "../../src/resources.js";
+import { matchesChunkFilters } from "../../src/retrieval/filters.js";
 import { RetrievalPipeline, type RetrievalPipelineOptions } from "../../src/retrieval/pipeline.js";
+import type { RerankClient } from "../../src/retrieval/rerank.js";
 import { EvidenceStore } from "../../src/storage/evidence-store.js";
 import { type Db, openDatabase } from "../../src/storage/sqlite.js";
 import { FakeEmbedder } from "../fakes/fake-embedder.js";
@@ -53,6 +58,7 @@ function makeDocument(
 ): Document {
   return {
     id: documentId,
+    version: 1,
     sourcePath: `/docs/${documentId}.pdf`,
     sourceHash: sha256Hex(`source-${documentId}`),
     filename: `${documentId}.pdf`,
@@ -63,6 +69,7 @@ function makeDocument(
     normalizerVersion: "2",
     createdAt: "2026-12-24T00:00:00Z",
     metadata: {},
+    userMetadata: {},
     ...overrides,
   };
 }
@@ -263,7 +270,7 @@ describe("RetrievalPipeline", () => {
       "indexVersion",
       "query",
     ]);
-    expect(result.contractVersion).toBe("2");
+    expect(result.contractVersion).toBe("3");
     expect(result.query).toBe("alpha");
     expect(result.indexVersion).toBe(manifest.indexVersion);
     expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([
@@ -297,6 +304,7 @@ describe("RetrievalPipeline", () => {
           filename: doc1.filename,
           contentHash: doc1.sourceHash,
           parserVersion: "mineru-2026",
+          version: 1,
         },
         locator: {
           pages: [1],
@@ -330,6 +338,7 @@ describe("RetrievalPipeline", () => {
       uri: doc2.sourcePath,
       filename: doc2.filename,
       contentHash: doc2.sourceHash,
+      version: 1,
     });
     expect(third.citation.source).not.toHaveProperty("parserVersion");
     expect(third.scores?.fused).toBeCloseTo(1 / 63, 12);
@@ -341,7 +350,7 @@ describe("RetrievalPipeline", () => {
       expect(item.rank).toBe(hit?.rank);
     }
 
-    expect(embedder.calls).toEqual([{ texts: ["alpha"] }]);
+    expect(embedder.calls).toEqual([{ kind: "query", texts: ["alpha"] }]);
     expect(vectorStore.calls.search).toHaveLength(1);
     expect(vectorStore.calls.search[0]?.topK).toBe(40);
     expect(vectorStore.calls.search[0]?.vector).toEqual([1, 0, 0, 0]);
@@ -377,6 +386,8 @@ describe("RetrievalPipeline", () => {
     expect(result.context[0]?.content).toBe("Alpha apples");
     expect(result.context[0]?.rank).toBe(1);
     expect(result.context[0]?.citation.chunkId).toBe(result.hits[0]?.citation.chunkId);
+    expect(result.context[0]?.truncated).toBe(true);
+    expect(result.hits[0]).not.toHaveProperty("truncated");
   });
 
   it("routes URL queries through the exact lexical channel with weight 1.2", async () => {
@@ -424,7 +435,7 @@ describe("RetrievalPipeline", () => {
       }
     }
     const gatedEmbedder = {
-      async embed(texts: string[]): Promise<number[][]> {
+      async embedQuery(text: string): Promise<number[]> {
         observed.push("embed:start");
         await new Promise<void>((resolve, reject) => {
           const timer = setTimeout(
@@ -437,7 +448,7 @@ describe("RetrievalPipeline", () => {
           });
         });
         observed.push("embed:done");
-        return texts.map(keywordVector);
+        return keywordVector(text);
       },
     };
     const observingVectorStore = {
@@ -485,7 +496,7 @@ describe("RetrievalPipeline", () => {
       markSettled = resolve;
     });
     const failingEmbedder = {
-      embed: (): Promise<number[][]> =>
+      embedQuery: (): Promise<number[]> =>
         Promise.resolve().then(() => {
           try {
             throw new EmbeddingError("embed failed after lexical", {
@@ -555,6 +566,33 @@ describe("RetrievalPipeline", () => {
     expect(cueResult.hits[0]?.citation.chunkId).toBe(chunk.id);
   });
 
+  it("uses injected language identifier cues for Chinese compact-code exact search", async () => {
+    const doc = makeDocument("doc-zhcue000000000", "中文单据");
+    const chunk = makeChunk(doc.id, 0, "订单号 ABC1234 已创建。", {
+      embeddingText: "alpha",
+    });
+    await commitDoc(doc, [chunk]);
+    const zh = loadLanguageResource("zh");
+
+    const byLanguage = makePipeline({ languageResource: zh });
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const positive = await byLanguage.search("订单号 ABC1234");
+    expect(positive.hits[0]?.citation.chunkId).toBe(chunk.id);
+    expect(positive.hits[0]?.scores?.channels?.exact_lexical).toBeGreaterThan(0);
+
+    const negative = await byLanguage.search("请介绍 ABC1234");
+    expect(negative.hits.every((hit) => hit.scores?.channels?.exact_lexical === undefined)).toBe(
+      true,
+    );
+
+    const byCues = makePipeline({ identifierCues: zh.identifierCues });
+    vectorStore.resetCalls();
+    const cueResult = await byCues.search("工单号 ABC1234");
+    expect(cueResult.hits[0]?.citation.chunkId).toBe(chunk.id);
+    expect(cueResult.hits[0]?.scores?.channels?.exact_lexical).toBeGreaterThan(0);
+  });
+
   it("applies documentIds, pages, chunkTypes, and excludeChunkTypes filters to all channels", async () => {
     const { doc2, doc1Chunks, doc2Chunks } = await seedReadyIndex();
 
@@ -614,7 +652,7 @@ describe("RetrievalPipeline", () => {
       filters: { documentIds: ["doc-missing"] },
     });
     expect(result).toEqual({
-      contractVersion: "2",
+      contractVersion: "3",
       query: "alpha",
       indexVersion: manifest.indexVersion,
       hits: [],
@@ -623,6 +661,201 @@ describe("RetrievalPipeline", () => {
     expect(embedder.calls).toEqual([]);
     expect(vectorStore.calls.search).toEqual([]);
     expect(vectorStore.calls.count).toBe(1);
+  });
+
+  it("applies metadata filters across lexical, exact, dense, and neighbor channels", async () => {
+    const doc1 = makeDocument("doc-meta0001aaaaaaaa", "Acme Public", {
+      userMetadata: { tenant: "acme", public: true, tier: 1 },
+    });
+    const doc2 = makeDocument("doc-meta0002aaaaaaaa", "Acme Private", {
+      userMetadata: { tenant: "acme", public: false, tier: 2 },
+    });
+    const doc3 = makeDocument("doc-meta0003aaaaaaaa", "Other Public", {
+      userMetadata: { tenant: "other", public: true, tier: 1 },
+    });
+    const chunk1 = makeChunk(doc1.id, 0, "Alpha apples acme public ticket INC-2024-01.", {
+      embeddingText: "alpha",
+      pageStart: 1,
+      pageEnd: 1,
+      sectionPath: ["Main"],
+    });
+    const chunk2 = makeChunk(doc2.id, 0, "Alpha apples acme private.", {
+      embeddingText: "alpha",
+      pageStart: 1,
+      pageEnd: 1,
+      sectionPath: ["Main"],
+    });
+    const chunk3 = makeChunk(doc3.id, 0, "Alpha apples other public ticket INC-2024-01.", {
+      embeddingText: "alpha",
+      pageStart: 1,
+      pageEnd: 1,
+      sectionPath: ["Main"],
+    });
+    await commitDoc(doc1, [chunk1]);
+    await commitDoc(doc2, [chunk2]);
+    await commitDoc(doc3, [chunk3]);
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+
+    const tenantMatch = await pipeline.search("alpha", {
+      filters: { metadata: { tenant: "acme" } },
+    });
+    expect([...new Set(tenantMatch.hits.map((hit) => hit.citation.documentId))].sort()).toEqual(
+      [doc1.id, doc2.id].sort(),
+    );
+    expect(tenantMatch.hits.every((hit) => hit.citation.documentId !== doc3.id)).toBe(true);
+    expect(tenantMatch.hits.every((hit) => (hit.scores?.channels?.lexical ?? 0) > 0)).toBe(true);
+    expect(tenantMatch.hits.every((hit) => hit.scores?.channels?.dense !== undefined)).toBe(true);
+    expect(vectorStore.calls.search[0]?.filters).toEqual({
+      documentIds: [doc1.id, doc2.id].sort(),
+    });
+    expect(vectorStore.calls.search[0]?.filters).not.toHaveProperty("metadata");
+
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const exactFiltered = await pipeline.search("INC-2024-01", {
+      filters: { metadata: { tenant: "acme" } },
+    });
+    const exactDocumentIds = new Set(exactFiltered.hits.map((hit) => hit.citation.documentId));
+    expect(exactDocumentIds.has(doc1.id)).toBe(true);
+    expect(exactDocumentIds.has(doc2.id)).toBe(true);
+    expect(exactDocumentIds.has(doc3.id)).toBe(false);
+    const exactHit = exactFiltered.hits.find((hit) => hit.citation.documentId === doc1.id);
+    expect(exactHit?.scores?.channels?.exact_lexical).toBeGreaterThan(0);
+    expect(exactFiltered.hits.find((hit) => hit.citation.documentId === doc3.id)).toBeUndefined();
+    expect(vectorStore.calls.search[0]?.filters).toEqual({
+      documentIds: [doc1.id, doc2.id].sort(),
+    });
+
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const booleanNumberMatch = await pipeline.search("alpha", {
+      filters: { metadata: { public: false, tier: 2 } },
+    });
+    expect(booleanNumberMatch.hits.map((hit) => hit.citation.documentId)).toEqual([doc2.id]);
+    expect(vectorStore.calls.search[0]?.filters).toEqual({ documentIds: [doc2.id] });
+
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const combined = await pipeline.search("alpha", {
+      filters: {
+        metadata: { tenant: "acme" },
+        documentIds: [doc2.id],
+        pages: [1],
+        chunkTypes: ["text"],
+        excludeChunkTypes: ["table_row"],
+      },
+    });
+    expect(combined.hits.map((hit) => hit.citation.documentId)).toEqual([doc2.id]);
+    expect(vectorStore.calls.search[0]?.filters).toEqual({
+      documentIds: [doc2.id],
+      pages: [1],
+      chunkTypes: ["text"],
+      excludeChunkTypes: ["table_row"],
+    });
+
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const events: Array<Record<string, unknown>> = [];
+    const noMatch = await pipeline.search("alpha", {
+      filters: { metadata: { tenant: "missing" } },
+      onTrace: (event) => events.push({ ...event }),
+    });
+    expect(noMatch.hits).toEqual([]);
+    expect(noMatch.context).toEqual([]);
+    expect(embedder.calls).toEqual([]);
+    expect(vectorStore.calls.search).toEqual([]);
+    expect(
+      events.filter((event) => event.status === "skipped").map((event) => event.stage),
+    ).toEqual(expect.arrayContaining(["embed", "lexical", "dense", "fusion", "rerank", "context"]));
+    expect(
+      events.filter((event) => event.stage !== "index_check" && event.stage !== "rerank"),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ status: "skipped", code: "empty_filters" }),
+      ]),
+    );
+
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const typeMismatch = await pipeline.search("alpha", {
+      filters: { metadata: { public: "true" } },
+    });
+    expect(typeMismatch.hits).toEqual([]);
+    expect(embedder.calls).toEqual([]);
+
+    const neighborDoc = makeDocument("doc-meta-neighbor01", "Meta Neighbors", {
+      userMetadata: { tenant: "neighbor" },
+    });
+    const before = makeChunk(neighborDoc.id, 0, "context neighbor before", {
+      embeddingText: "neighbor-alpha",
+      pageStart: 1,
+      pageEnd: 1,
+      sectionPath: ["Main"],
+    });
+    const middle = makeChunk(neighborDoc.id, 1, "Alpha middle anchor content.", {
+      embeddingText: "alpha",
+      pageStart: 1,
+      pageEnd: 1,
+      sectionPath: ["Main"],
+    });
+    const after = makeChunk(neighborDoc.id, 2, "context neighbor after", {
+      embeddingText: "neighbor-alpha",
+      pageStart: 1,
+      pageEnd: 1,
+      sectionPath: ["Main"],
+    });
+    await commitDoc(neighborDoc, [before, middle, after]);
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const neighborResult = await pipeline.search("alpha", {
+      topK: 1,
+      filters: { metadata: { tenant: "neighbor" } },
+    });
+    expect(neighborResult.hits.map((hit) => hit.citation.chunkId)).toEqual([middle.id]);
+    expect(neighborResult.context.map((item) => item.citation.chunkId)).toEqual([
+      middle.id,
+      before.id,
+      after.id,
+    ]);
+    expect(
+      neighborResult.context.every((item) => item.citation.documentId === neighborDoc.id),
+    ).toBe(true);
+    expect(vectorStore.calls.search[0]?.filters).toEqual({ documentIds: [neighborDoc.id] });
+
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const emptyIntersection = await pipeline.search("alpha", {
+      filters: { metadata: { tenant: "neighbor" }, documentIds: [doc1.id] },
+    });
+    expect(emptyIntersection.hits).toEqual([]);
+    expect(embedder.calls).toEqual([]);
+    expect(vectorStore.calls.search).toEqual([]);
+
+    const filterableChunk = {
+      documentId: "doc-filterable",
+      chunkType: "text" as const,
+      pageStart: 1,
+      pageEnd: 1,
+    };
+    expect(matchesChunkFilters(filterableChunk, { metadata: { tenant: "x" } })).toBe(false);
+    expect(
+      matchesChunkFilters(filterableChunk, { metadata: { tenant: "x" } }, new Set(["doc-other"])),
+    ).toBe(false);
+    expect(
+      matchesChunkFilters(
+        filterableChunk,
+        { metadata: { tenant: "x" }, pages: [2] },
+        new Set(["doc-filterable"]),
+      ),
+    ).toBe(false);
+    expect(
+      matchesChunkFilters(
+        filterableChunk,
+        { metadata: { tenant: "x" } },
+        new Set(["doc-filterable"]),
+      ),
+    ).toBe(true);
   });
 
   it("validates arguments before any embedder or vector calls", async () => {
@@ -649,6 +882,55 @@ describe("RetrievalPipeline", () => {
       ["alpha", { filters: { pages: ["1"] } as unknown as SearchOptions["filters"] }],
       ["alpha", { filters: { chunkTypes: [1] } as unknown as SearchOptions["filters"] }],
       ["alpha", { filters: { excludeChunkTypes: [null] } as unknown as SearchOptions["filters"] }],
+      ["alpha", { filters: { chunkTypes: ["bogus"] } as unknown as SearchOptions["filters"] }],
+      [
+        "alpha",
+        { filters: { excludeChunkTypes: ["table_bogus"] } as unknown as SearchOptions["filters"] },
+      ],
+      [
+        "alpha",
+        { filters: { chunkTypes: ["text", "unknown"] } as unknown as SearchOptions["filters"] },
+      ],
+      ["alpha", { filters: { metadata: {} } as unknown as SearchOptions["filters"] }],
+      ["alpha", { filters: { metadata: null } as unknown as SearchOptions["filters"] }],
+      ["alpha", { filters: { metadata: [] } as unknown as SearchOptions["filters"] }],
+      [
+        "alpha",
+        { filters: { metadata: { nested: { a: 1 } } } as unknown as SearchOptions["filters"] },
+      ],
+      ["alpha", { filters: { metadata: { list: [1] } } as unknown as SearchOptions["filters"] }],
+      [
+        "alpha",
+        { filters: { metadata: { nan: Number.NaN } } as unknown as SearchOptions["filters"] },
+      ],
+      [
+        "alpha",
+        {
+          filters: {
+            metadata: { inf: Number.POSITIVE_INFINITY },
+          } as unknown as SearchOptions["filters"],
+        },
+      ],
+      [
+        "alpha",
+        { filters: { metadata: { "bad key": "x" } } as unknown as SearchOptions["filters"] },
+      ],
+      [
+        "alpha",
+        {
+          filters: {
+            metadata: JSON.parse('{"__proto__":"x"}') as Record<string, string>,
+          } as unknown as SearchOptions["filters"],
+        },
+      ],
+      [
+        "alpha",
+        {
+          filters: {
+            metadata: { long: "x".repeat(1001) },
+          } as unknown as SearchOptions["filters"],
+        },
+      ],
     ];
 
     for (const [query, options] of cases) {
@@ -717,6 +999,21 @@ describe("RetrievalPipeline", () => {
     );
     await expectRejection(
       makePipeline({ embeddingNormalize: false }).search("alpha"),
+      IndexNotReadyError,
+      "index_stale",
+    );
+    await expectRejection(
+      makePipeline({ embeddingMaxInputChars: 500 }).search("alpha"),
+      IndexNotReadyError,
+      "index_stale",
+    );
+    await expectRejection(
+      makePipeline({ embeddingQueryPrefix: "query: " }).search("alpha"),
+      IndexNotReadyError,
+      "index_stale",
+    );
+    await expectRejection(
+      makePipeline({ embeddingDocumentPrefix: "passage: " }).search("alpha"),
       IndexNotReadyError,
       "index_stale",
     );
@@ -906,6 +1203,235 @@ describe("RetrievalPipeline", () => {
     const caught = await expectRejection(pipeline.search("alpha"), EmbeddingError, "network_error");
     expect(caught).toBe(thrown);
     expect(vectorStore.calls.search).toEqual([]);
+  });
+
+  it("caches index validation per manifest indexVersion and revalidates after writes", async () => {
+    await seedReadyIndex();
+    const first = await pipeline.search("alpha");
+    expect(first.hits.length).toBeGreaterThan(0);
+    expect(vectorStore.calls.count).toBe(1);
+
+    await pipeline.search("alpha", {
+      filters: { documentIds: [first.hits[0]?.citation.documentId ?? ""] },
+    });
+    expect(vectorStore.calls.count).toBe(1);
+
+    const newDoc = makeDocument("doc-1234567890abcdef", "New Doc");
+    const newChunk = makeChunk(newDoc.id, 0, "Alpha delta new content.", {
+      embeddingText: "alpha",
+    });
+    await commitDoc(newDoc, [newChunk]);
+    await pipeline.search("alpha");
+    expect(vectorStore.calls.count).toBe(2);
+
+    const deleted = store.deleteDocuments([newDoc.id]);
+    await vectorStore.delete(deleted.vectorRefs);
+    await pipeline.search("alpha");
+    expect(vectorStore.calls.count).toBe(3);
+
+    vectorStore.resetCalls();
+    const retryPipeline = makePipeline({});
+    vectorStore.countError = new VectorStoreError("vector store unavailable", {
+      code: "unavailable",
+      retryable: true,
+    });
+    await expectRejection(retryPipeline.search("alpha"), VectorStoreError, "unavailable");
+    expect(vectorStore.calls.count).toBe(1);
+    vectorStore.countError = null;
+    await retryPipeline.search("alpha");
+    expect(vectorStore.calls.count).toBe(2);
+  });
+
+  it("pushes filters without materializing all chunk ids and handles empty filter arrays", async () => {
+    const { doc1, doc1Chunks } = await seedReadyIndex();
+    const getChunksSpy = vi.spyOn(store, "getChunks");
+    const filtered = await pipeline.search("alpha", {
+      filters: {
+        documentIds: [doc1.id],
+        pages: [2],
+        chunkTypes: ["text"],
+        excludeChunkTypes: ["table_row"],
+      },
+    });
+    expect(filtered.hits.map((hit) => hit.citation.chunkId)).toEqual([doc1Chunks[1]?.id]);
+    expect(getChunksSpy).not.toHaveBeenCalled();
+    getChunksSpy.mockRestore();
+
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const events: Array<Record<string, unknown>> = [];
+    for (const filters of [
+      { documentIds: [] as string[] },
+      { pages: [] as number[] },
+      { chunkTypes: [] as ChunkType[] },
+    ]) {
+      const result = await pipeline.search("alpha", {
+        filters,
+        onTrace: (event) => events.push({ ...event }),
+      });
+      expect(result.hits).toEqual([]);
+      expect(result.context).toEqual([]);
+    }
+    expect(
+      events.filter((event) => event.status === "skipped").map((event) => event.stage),
+    ).toEqual(expect.arrayContaining(["embed", "lexical", "dense", "fusion", "rerank", "context"]));
+    expect(
+      events.filter((event) => event.stage !== "index_check" && event.stage !== "rerank"),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ status: "skipped", code: "empty_filters" }),
+      ]),
+    );
+    expect(embedder.calls).toEqual([]);
+    expect(vectorStore.calls.search).toEqual([]);
+
+    const excludedNothing = await pipeline.search("alpha", {
+      filters: { excludeChunkTypes: [] },
+    });
+    expect(excludedNothing.hits.length).toBeGreaterThan(0);
+  });
+
+  it("validates SearchOptions.signal shape before index or network work", async () => {
+    await seedReadyIndex();
+    const invalidSignals: unknown[] = [
+      null,
+      {},
+      { aborted: true },
+      { aborted: false, addEventListener: () => {} },
+      123,
+      "signal",
+    ];
+    for (const signal of invalidSignals) {
+      await expectRejection(
+        pipeline.search("alpha", { signal: signal as AbortSignal }),
+        InvalidArgumentError,
+        "invalid_argument",
+      );
+    }
+    expect(embedder.calls).toEqual([]);
+    expect(vectorStore.calls.count).toBe(0);
+    expect(vectorStore.calls.search).toEqual([]);
+  });
+
+  it("rejects pre-aborted search signals with EmbeddingError(aborted)", async () => {
+    await seedReadyIndex();
+    const controller = new AbortController();
+    controller.abort(new Error("already cancelled"));
+    const events: Array<Record<string, unknown>> = [];
+    const error = await expectRejection(
+      pipeline.search("alpha", {
+        signal: controller.signal,
+        onTrace: (event) => events.push({ ...event }),
+      }),
+      EmbeddingError,
+      "aborted",
+    );
+    expect((error as EmbeddingError).retryable).toBe(false);
+    expect(embedder.calls[0]?.options?.signal).toBe(controller.signal);
+    expect(vectorStore.calls.search).toEqual([]);
+    expect(events.find((event) => event.stage === "embed")).toMatchObject({
+      status: "error",
+      code: "aborted",
+    });
+  });
+
+  it("aborts an in-flight query embedding through the search signal", async () => {
+    await seedReadyIndex();
+    const controller = new AbortController();
+    let receivedSignal: AbortSignal | undefined;
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const slowEmbedder = {
+      embedQuery(_text: string, options?: { signal?: AbortSignal }): Promise<number[]> {
+        receivedSignal = options?.signal;
+        markStarted?.();
+        return new Promise<number[]>((_resolve, reject) => {
+          const signal = options?.signal;
+          const fail = (): void => {
+            reject(
+              new EmbeddingError("embedding request aborted", {
+                code: "aborted",
+                retryable: false,
+                cause: signal?.reason,
+              }),
+            );
+          };
+          if (signal?.aborted) {
+            fail();
+            return;
+          }
+          signal?.addEventListener("abort", fail, { once: true });
+        });
+      },
+    };
+    const events: Array<Record<string, unknown>> = [];
+    const slowPipeline = makePipeline({ embedder: slowEmbedder });
+    const searchPromise = slowPipeline.search("alpha", {
+      signal: controller.signal,
+      onTrace: (event) => events.push({ ...event }),
+    });
+    await started;
+    expect(receivedSignal).toBe(controller.signal);
+    controller.abort(new Error("cancel embed"));
+    const error = await expectRejection(searchPromise, EmbeddingError, "aborted");
+    expect((error as EmbeddingError).retryable).toBe(false);
+    expect(vectorStore.calls.search).toEqual([]);
+    expect(events.find((event) => event.stage === "embed")).toMatchObject({
+      status: "error",
+      code: "aborted",
+    });
+  });
+
+  it("passes the search signal to rerank and aborts slow rerank with RerankError(aborted)", async () => {
+    await seedReadyIndex();
+    const controller = new AbortController();
+    let receivedSignal: AbortSignal | undefined;
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const fakeRerank = {
+      maxCandidates: 30,
+      maxTextChars: 4_000,
+      async rerank(
+        _query: string,
+        _texts: string[],
+        options?: { signal?: AbortSignal },
+      ): Promise<never> {
+        receivedSignal = options?.signal;
+        markStarted?.();
+        await new Promise<void>((resolve) => {
+          const signal = options?.signal;
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        throw new RerankError("rerank request aborted", {
+          code: "aborted",
+          retryable: false,
+          attempts: 1,
+        });
+      },
+    } as unknown as RerankClient;
+    const events: Array<Record<string, unknown>> = [];
+    const rerankPipeline = makePipeline({ rerankClient: fakeRerank, rerankEnabled: true });
+    const searchPromise = rerankPipeline.search("alpha", {
+      signal: controller.signal,
+      onTrace: (event) => events.push({ ...event }),
+    });
+    await started;
+    expect(receivedSignal).toBe(controller.signal);
+    controller.abort(new Error("cancel rerank"));
+    const error = await expectRejection(searchPromise, RerankError, "aborted");
+    expect((error as RerankError).retryable).toBe(false);
+    expect(events.find((event) => event.stage === "rerank")).toMatchObject({
+      status: "error",
+      code: "aborted",
+    });
   });
 
   it("propagates VectorStoreError from count and search", async () => {

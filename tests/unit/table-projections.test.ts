@@ -11,6 +11,7 @@ import {
   type Table,
   type TableCell,
 } from "../../src/models.js";
+import { loadLanguageResource } from "../../src/resources.js";
 
 const documentId = "doc-0123456789abcdef";
 const tableId = makeTableId(documentId, 1, 0);
@@ -202,6 +203,106 @@ describe("table projections", () => {
     expect(cell.metadata).not.toHaveProperty("numberValue");
     expect(cell.metadata).not.toHaveProperty("unit");
     expect(cell.metadata).not.toHaveProperty("scale");
+  });
+
+  it("uses language resource labels for schema/row text and column fallback prefixes", () => {
+    const input = standardTableInput();
+    const cells = input.cells.map((cell) =>
+      cell.isHeader ? cell : { ...cell, colHeaderPath: [] },
+    );
+    const en = loadLanguageResource("en").tableProjection;
+    const zh = loadLanguageResource("zh").tableProjection;
+
+    const enDrafts = buildTableProjectionChunks({ ...input, cells, labels: en });
+    const enSchema = enDrafts.find((draft) => draft.chunkType === "table_schema");
+    const enRow = enDrafts.find((draft) => draft.chunkType === "table_row");
+    expect(enSchema?.text).toContain("columns: FY2024 | FY2025");
+    expect(enSchema?.text).toContain("rows: Revenue");
+    expect(enSchema?.text).toContain("notes: All figures in USD millions.");
+    expect(enRow?.text).toContain("col1: $1,000");
+    expect(enRow?.text).toContain("col2: 25%");
+
+    const zhDrafts = buildTableProjectionChunks({ ...input, cells, labels: zh });
+    const zhSchema = zhDrafts.find((draft) => draft.chunkType === "table_schema");
+    const zhRow = zhDrafts.find((draft) => draft.chunkType === "table_row");
+    expect(zhSchema?.text).toContain("列: FY2024 | FY2025");
+    expect(zhSchema?.text).toContain("行: Revenue");
+    expect(zhSchema?.text).toContain("注释: All figures in USD millions.");
+    expect(zhRow?.text).toContain("列1: $1,000");
+    expect(zhRow?.text).toContain("列2: 25%");
+
+    const chunks = buildDocumentChunks({
+      documentId,
+      blocks: [makeTableBlock()],
+      tables: input.tables,
+      cells,
+      documentTitle: "Quarterly Review",
+      tableProjectionLabels: zh,
+    });
+    expect(chunks.find((chunk) => chunk.chunkType === "table_schema")?.text).toContain(
+      "列: FY2024 | FY2025",
+    );
+  });
+
+  it("chunks table blocks without canonical Table records as text fallback without double indexing", () => {
+    const fallbackBlockId = makeBlockId(documentId, 1, 2);
+    const fallbackBlock: Block = {
+      id: fallbackBlockId,
+      documentId,
+      pageIndex: 1,
+      orderIndex: 2,
+      type: "table",
+      text: "Plain table fallback\nSecond row text",
+      sectionPath: ["Appendix"],
+      bbox: null,
+      level: null,
+      metadata: { original_type: "table" },
+    };
+    const input = standardTableInput();
+    const chunks = buildDocumentChunks({
+      documentId,
+      blocks: [makeTableBlock(), fallbackBlock],
+      tables: input.tables,
+      cells: input.cells,
+      documentTitle: "Quarterly Review",
+    });
+    const fallbackChunks = chunks.filter((chunk) => chunk.metadata.tableFallback === true);
+    expect(fallbackChunks).toHaveLength(1);
+    expect(fallbackChunks[0]).toMatchObject({
+      chunkType: "text",
+      text: "Plain table fallback\nSecond row text",
+      blockIds: [fallbackBlockId],
+      metadata: { tableFallback: true },
+    });
+    expect(
+      chunks.some((chunk) => chunk.chunkType === "text" && chunk.blockIds.includes(tableBlockId)),
+    ).toBe(false);
+    expect(chunks.filter((chunk) => chunk.chunkType.startsWith("table_"))).toHaveLength(4);
+
+    const emptyFallback = buildDocumentChunks({
+      documentId,
+      blocks: [{ ...fallbackBlock, id: makeBlockId(documentId, 1, 3), text: "   \n" }],
+      tables: [],
+      cells: [],
+    });
+    expect(emptyFallback).toEqual([]);
+
+    const splitChunks = buildDocumentChunks({
+      documentId,
+      blocks: [
+        {
+          ...fallbackBlock,
+          id: makeBlockId(documentId, 1, 4),
+          text: "First fallback sentence. Second fallback sentence.",
+        },
+      ],
+      tables: [],
+      cells: [],
+      maxChars: 25,
+    });
+    expect(splitChunks.length).toBeGreaterThan(1);
+    expect(splitChunks.every((chunk) => chunk.metadata.tableFallback === true)).toBe(true);
+    expect(splitChunks.every((chunk) => chunk.metadata.split === true)).toBe(true);
   });
 
   it("keeps row header paths for columns whose data cell is empty", () => {

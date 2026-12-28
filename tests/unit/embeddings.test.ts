@@ -21,6 +21,8 @@ function embeddingConfig(
     timeoutMs: 5_000,
     normalize: true,
     maxInputChars: 12_000,
+    queryPrefix: "",
+    documentPrefix: "",
     ...overrides,
   };
 }
@@ -111,6 +113,44 @@ describe("EmbeddingClient", () => {
     expect(calls[1]?.body).toEqual({ model: "fake-model", input: ["xy", "zzzzz"] });
     expect(calls[0]?.headers.get("content-type")).toBe("application/json");
     expect(calls[0]?.headers.get("authorization")).toBe("Bearer sk-test-key");
+  });
+
+  it("applies query/document prefixes after truncating the original text and keeps embed document semantics", async () => {
+    const { fetchImpl, calls } = createFetch(async (request) => {
+      const input = (request.body as { input: string[] }).input;
+      return jsonResponse({
+        data: input.map((text, index) => ({ index, embedding: [text.length, index + 1] })),
+      });
+    });
+    const client = new EmbeddingClient(
+      embeddingConfig({
+        batchSize: 2,
+        maxInputChars: 5,
+        normalize: false,
+        queryPrefix: "query: ",
+        documentPrefix: "passage: ",
+      }),
+      { fetchImpl },
+    );
+
+    await expect(client.embedQuery("abcdef")).resolves.toEqual([12, 1]);
+    expect(calls[0]?.body).toEqual({ model: "fake-model", input: ["query: abcde"] });
+
+    await expect(client.embedDocuments(["abcdef", "xy", "zzzzzz"])).resolves.toEqual([
+      [14, 1],
+      [11, 2],
+      [14, 1],
+    ]);
+    expect(calls[1]?.body).toEqual({
+      model: "fake-model",
+      input: ["passage: abcde", "passage: xy"],
+    });
+    expect(calls[2]?.body).toEqual({ model: "fake-model", input: ["passage: zzzzz"] });
+
+    const viaEmbedCallsBefore = calls.length;
+    await expect(client.embed(["abcdef"])).resolves.toEqual([[14, 1]]);
+    expect(calls).toHaveLength(viaEmbedCallsBefore + 1);
+    expect(calls.at(-1)?.body).toEqual({ model: "fake-model", input: ["passage: abcde"] });
   });
 
   it("omits Authorization when no API key is configured", async () => {

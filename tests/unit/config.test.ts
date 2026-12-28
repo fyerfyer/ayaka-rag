@@ -52,6 +52,8 @@ describe("resolveConfig", () => {
       timeoutMs: 120_000,
       normalize: true,
       maxInputChars: 12_000,
+      queryPrefix: "",
+      documentPrefix: "",
     });
     expect(resolved.mineru).toMatchObject({
       baseUrl: "http://mineru.test",
@@ -69,6 +71,57 @@ describe("resolveConfig", () => {
     expect(resolved.rerank).toBeNull();
     expect(resolved.retrieval).toEqual({ topK: 10, maxContextChars: 14_000, rerank: false });
     expect(resolved.ingest).toEqual({ parseConcurrency: 2, upsertBatchSize: 256 });
+  });
+
+  it("resolves embedding query/document prefixes verbatim with empty defaults", () => {
+    const resolved = resolveConfig(
+      {
+        ...baseConfig(),
+        embedding: {
+          endpoint: "http://embed.test/v1/embeddings",
+          model: "fake-model",
+          queryPrefix: "query: ",
+          documentPrefix: " passage: ",
+        },
+      },
+      {},
+    );
+    expect(resolved.embedding.queryPrefix).toBe("query: ");
+    expect(resolved.embedding.documentPrefix).toBe(" passage: ");
+    expect(
+      resolveConfig(
+        {
+          ...baseConfig(),
+          embedding: {
+            endpoint: "http://embed.test/v1/embeddings",
+            model: "fake-model",
+            queryPrefix: "",
+            documentPrefix: "",
+          },
+        },
+        {},
+      ).embedding,
+    ).toMatchObject({ queryPrefix: "", documentPrefix: "" });
+    for (const invalid of [
+      { queryPrefix: 1 },
+      { documentPrefix: null },
+      { queryPrefix: ["q"] },
+      { documentPrefix: {} },
+    ]) {
+      expect(() =>
+        resolveConfig(
+          {
+            ...baseConfig(),
+            embedding: {
+              endpoint: "http://embed.test/v1/embeddings",
+              model: "fake-model",
+              ...invalid,
+            },
+          } as unknown as RagConfig,
+          {},
+        ),
+      ).toThrow(ConfigError);
+    }
   });
 
   it("fails fast when embedding is missing or empty", () => {
@@ -247,6 +300,7 @@ describe("resolveConfig", () => {
       maxCandidates: 30,
       maxTextChars: 4000,
     });
+    expect(resolved.rerank).not.toHaveProperty("model");
     expect(resolved.retrieval.rerank).toBe(true);
 
     const explicit = resolveConfig(
@@ -255,6 +309,7 @@ describe("resolveConfig", () => {
         rerank: {
           endpoint: "https://rerank.test/rerank",
           apiKey: "k",
+          model: "  rerank-model  ",
           timeoutMs: 100,
           maxCandidates: 5,
           maxTextChars: 50,
@@ -266,6 +321,7 @@ describe("resolveConfig", () => {
     expect(explicit.rerank).toMatchObject({
       endpoint: "https://rerank.test/rerank",
       apiKey: "k",
+      model: "rerank-model",
       timeoutMs: 100,
       maxCandidates: 5,
       maxTextChars: 50,
@@ -288,6 +344,10 @@ describe("resolveConfig", () => {
     }
     for (const rerank of [
       { endpoint: "http://rerank.test/rerank", apiKey: "a", apiKeyEnv: "AYAKA_RERANK_KEY" },
+      { endpoint: "http://rerank.test/rerank", model: "" },
+      { endpoint: "http://rerank.test/rerank", model: "   " },
+      { endpoint: "http://rerank.test/rerank", model: 1 },
+      { endpoint: "http://rerank.test/rerank", model: null },
       { endpoint: "http://rerank.test/rerank", timeoutMs: 0 },
       { endpoint: "http://rerank.test/rerank", maxCandidates: 0 },
       { endpoint: "http://rerank.test/rerank", maxCandidates: 101 },

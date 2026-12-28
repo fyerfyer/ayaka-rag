@@ -13,6 +13,7 @@ import {
   StorageError,
   VectorStoreError,
 } from "../../src/errors.js";
+import type { IngestInput } from "../../src/ingestion/inputs.js";
 import type { IngestEvent, IngestReport, JobProgress } from "../../src/models.js";
 import { CANCEL_REASON_PREFIX, INGEST_JOB_NAME } from "../../src/queue/constants.js";
 import {
@@ -114,13 +115,58 @@ describe("queue job data and options", () => {
     }
   });
 
-  it("builds and parses minimal ingest job data", () => {
-    const data = buildIngestJobData(["/tmp/a.pdf"], true);
-    expect(data).toEqual({ version: 1, paths: ["/tmp/a.pdf"], force: true });
+  it("builds and parses v2 ingest job data and remains compatible with v1 paths data", () => {
+    const entries: IngestInput[] = [
+      {
+        sourceKey: "memory:report.pdf",
+        readPath: "/tmp/kb/cache/submissions/uuid/report.pdf",
+        filename: "report.pdf",
+        mimeType: "application/pdf",
+        metadata: { tenant: "acme", version: 2, public: true },
+        staged: true,
+      },
+      {
+        sourceKey: "/tmp/a.pdf",
+        readPath: "/tmp/a.pdf",
+        filename: "a.pdf",
+        metadata: {},
+        staged: false,
+      },
+    ];
+    const data = buildIngestJobData(entries, true);
+    expect(data).toEqual({ version: 2, force: true, entries });
     expect(parseIngestJobData(data)).toEqual({ success: true, data });
+
+    const v1 = parseIngestJobData({
+      version: 1,
+      paths: ["/tmp/a.pdf"],
+      force: false,
+    });
+    expect(v1).toEqual({
+      success: true,
+      data: {
+        version: 2,
+        force: false,
+        entries: [
+          {
+            sourceKey: "/tmp/a.pdf",
+            readPath: "/tmp/a.pdf",
+            filename: "a.pdf",
+            metadata: {},
+            staged: false,
+          },
+        ],
+      },
+    });
+
     for (const invalid of [
       {},
-      { version: 2, paths: [], force: false },
+      { version: 3, paths: [], force: false },
+      { version: 2, entries: [], force: false, paths: [] },
+      { version: 2, entries: [{ ...entries[0], extra: 1 }], force: false },
+      { version: 2, entries: [{ ...entries[0], metadata: { nested: { a: 1 } } }], force: false },
+      { version: 2, entries: [{ ...entries[0], staged: "true" }], force: false },
+      { version: 2, entries: [{ ...entries[0], metadata: {} }], force: "false" },
       { version: 1, paths: [""], force: false },
       { version: 1, paths: [], force: "false" },
       { version: 1, paths: [], force: false, extra: 1 },
@@ -271,25 +317,25 @@ describe("worker-core executeIngestJob", () => {
   }
 
   it("runs the engine and emits progress snapshots", async () => {
-    const captured: unknown[] = [];
+    const captured: Array<{ inputs: IngestInput[]; force?: boolean; signalInstance: boolean }> = [];
     const options = input({
       engine: {
-        addDocuments: async (paths, opts) => {
+        addDocuments: async (inputs, opts) => {
           captured.push({
-            paths,
+            inputs,
             force: opts.force,
             signalInstance: opts.signal instanceof AbortSignal,
           });
           opts.progress?.({ type: "discover", total: 1 });
           opts.progress?.({
             type: "file",
-            path: paths[0] ?? "",
+            path: inputs[0]?.sourceKey ?? "",
             status: "started",
             stage: "parse",
           });
           opts.progress?.({
             type: "file",
-            path: paths[0] ?? "",
+            path: inputs[0]?.sourceKey ?? "",
             status: "done",
             documentId: "doc-1",
           });
@@ -307,7 +353,21 @@ describe("worker-core executeIngestJob", () => {
       total: 1,
       percent: 100,
     });
-    expect(captured).toEqual([{ paths: ["/tmp/a.pdf"], force: false, signalInstance: true }]);
+    expect(captured).toEqual([
+      {
+        inputs: [
+          {
+            sourceKey: "/tmp/a.pdf",
+            readPath: "/tmp/a.pdf",
+            filename: "a.pdf",
+            metadata: {},
+            staged: false,
+          },
+        ],
+        force: false,
+        signalInstance: true,
+      },
+    ]);
     expect(options.progress[0]?.stage).toBe("queued");
     expect(options.progress.at(-1)?.stage).toBe("completed");
   });

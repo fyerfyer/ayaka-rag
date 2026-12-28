@@ -45,9 +45,17 @@ describe("scope guards", () => {
       "startWorker",
       "jobId",
       "queueName",
+      "RetrievedChunk",
+      "IngestEvent",
+      "openRagInternal",
+      "JOB_HANDLE_CONSTRUCTION_TOKEN",
     ]) {
       expect(content, `src/index.ts must not contain ${forbidden}`).not.toContain(forbidden);
     }
+    expect(content).toContain("IndexRepairReport");
+    const modelsSourceForFilters = readFileSync(path.join(root, "src/models.ts"), "utf8");
+    expect(modelsSourceForFilters).toContain("chunkTypes?: ChunkType[];");
+    expect(modelsSourceForFilters).toContain("excludeChunkTypes?: ChunkType[];");
     const lexicalSource = readFileSync(path.join(root, "src/indexing/lexical.ts"), "utf8");
     expect(lexicalSource).not.toContain("evidence-store");
     expect(lexicalSource).not.toContain("EvidenceStore");
@@ -72,7 +80,7 @@ describe("scope guards", () => {
       "VectorStoreError",
     ].sort();
     expect([...exported].sort()).toEqual(expectedExports);
-    expect(api.CONTRACT_VERSION).toBe("2");
+    expect(api.CONTRACT_VERSION).toBe("3");
     for (const forbiddenKey of [
       "asTool",
       "ask",
@@ -88,7 +96,19 @@ describe("scope guards", () => {
     }
     const prototype = api.Rag.prototype as unknown as Record<string, unknown>;
     expect(typeof api.Rag.open).toBe("function");
-    for (const method of ["submitDocuments", "search", "status", "close"]) {
+    expect(api.Rag.open).toHaveLength(2);
+    for (const method of [
+      "submitDocuments",
+      "listDocuments",
+      "getDocument",
+      "deleteDocuments",
+      "getTable",
+      "getMedia",
+      "repairIndex",
+      "search",
+      "status",
+      "close",
+    ]) {
       expect(typeof prototype[method]).toBe("function");
     }
     for (const forbiddenMethod of ["startWorker", "addDocuments", "asTool", "ask", "buildIndex"]) {
@@ -99,6 +119,22 @@ describe("scope guards", () => {
       expect(typeof jobHandlePrototype[method]).toBe("function");
     }
     expect(jobHandlePrototype.queueName).toBeUndefined();
+    const fakeService = { assertOpen: () => {} };
+    const fakeBackend = {
+      snapshot: async () => ({}),
+      wait: async () => ({}),
+      cancel: async () => "requested",
+      retry: async () => "requeued",
+    };
+    const JobHandleCtor = api.JobHandle as unknown as new (...args: unknown[]) => unknown;
+    expect(() => new JobHandleCtor(fakeService, fakeBackend, "job-1")).toThrow(
+      api.InvalidArgumentError,
+    );
+    expect(
+      () => new JobHandleCtor(Symbol("fake-token"), fakeService, fakeBackend, "job-1"),
+    ).toThrow(api.InvalidArgumentError);
+    expect("JOB_HANDLE_CONSTRUCTION_TOKEN" in api).toBe(false);
+    expect("openRagInternal" in api).toBe(false);
   });
 
   it("removes external queue backends, worker APIs, CLI and custom queue interfaces", () => {
