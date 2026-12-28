@@ -188,7 +188,7 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
 | `AyakaRagError` | `closed` | `Rag.close()` 后调用 `submitDocuments/search/status` 或 `JobHandle` 方法 | 不重试 |
 | `StorageError` | `sqlite_error` / `schema_mismatch` / `lock_error` / `lock_release_failed` | SQLite/迁移/锁文件/锁释放失败；schema 高于支持版本 fail fast | 不重试（`schema_mismatch` 在队列内永久失败） |
 
-- 配置/参数错误在 `Rag.open`、`submitDocuments`、`wait` 等入口 fail fast，不创建坏任务、不发起网络。完整错误类见 `docs/dev/error-model.md`。
+- 配置/参数错误在 `Rag.open`、`submitDocuments`、`wait` 等入口 fail fast，不创建坏任务、不发起网络；错误类与稳定 code 通过公开包导出类型与 API 文档说明。
 
 ## 9. Schema v2 与回滚
 
