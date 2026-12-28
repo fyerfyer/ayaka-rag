@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
 
-export const CONTRACT_VERSION = "2" as const;
+export const CONTRACT_VERSION = "3" as const;
 export const NORMALIZER_VERSION = "2";
+
+export type MetadataValue = string | number | boolean;
+export type UserMetadata = Record<string, MetadataValue>;
 
 export interface Document {
   id: string;
+  version: number;
   sourcePath: string;
   sourceHash: string;
   filename: string;
@@ -15,7 +19,13 @@ export interface Document {
   normalizerVersion: string | null;
   createdAt: string;
   metadata: Record<string, unknown>;
+  userMetadata: UserMetadata;
 }
+
+export type SubmitDocumentInput =
+  | string
+  | { path: string; metadata?: UserMetadata }
+  | { data: Uint8Array; filename: string; mimeType?: string; metadata?: UserMetadata };
 
 export interface Page {
   documentId: string;
@@ -127,6 +137,7 @@ export interface CitationSource {
   filename?: string;
   contentHash?: string;
   parserVersion?: string;
+  version?: number;
 }
 
 export interface CitationLocator {
@@ -176,6 +187,31 @@ export interface EvidenceItem {
   rank: number;
   scores?: EvidenceScores;
   relation?: EvidenceRelation;
+  truncated?: boolean;
+}
+
+export interface MediaAsset {
+  documentId: string;
+  name: string;
+  mimeType: string;
+  data: Uint8Array;
+}
+
+export interface DeleteDocumentsTargets {
+  documentIds?: string[];
+  paths?: string[];
+}
+
+export interface DeleteDocumentsResult {
+  deleted: Array<{ documentId: string; sourcePath: string; version: number }>;
+  missing: Array<{ kind: "documentId" | "path"; value: string }>;
+}
+
+export interface IndexRepairReport {
+  expectedPoints: number;
+  existingPoints: number;
+  orphanPointsDeleted: number;
+  missingPointsReembedded: number;
 }
 
 export interface SearchResult {
@@ -207,8 +243,9 @@ export interface SearchTraceEvent {
 export interface SearchFilters {
   documentIds?: string[];
   pages?: number[];
-  chunkTypes?: string[];
-  excludeChunkTypes?: string[];
+  chunkTypes?: ChunkType[];
+  excludeChunkTypes?: ChunkType[];
+  metadata?: UserMetadata;
 }
 
 export interface SearchOptions {
@@ -217,6 +254,7 @@ export interface SearchOptions {
   filters?: SearchFilters;
   rerank?: boolean;
   onTrace?: (event: SearchTraceEvent) => void;
+  signal?: AbortSignal;
 }
 
 export interface AddDocumentsOptions {
@@ -349,7 +387,14 @@ export interface IndexManifest {
   denseTextHash: string;
   chunking: { strategy: "section_max"; maxChars: 1800; maxEmbeddingChars: 12000 };
   chunkingHash: string;
-  embedding: { model: string; normalize: boolean; dimension: number };
+  embedding: {
+    model: string;
+    normalize: boolean;
+    dimension: number;
+    maxInputChars?: number;
+    queryPrefix?: string;
+    documentPrefix?: string;
+  };
   vectorStore: { name: string; collection: string | null };
   lexical: { backend: "fts5_word_bm25"; tokenizer: "porter unicode61"; k1: 1.2; b: 0.75 };
   counts: { documents: number; chunks: number };

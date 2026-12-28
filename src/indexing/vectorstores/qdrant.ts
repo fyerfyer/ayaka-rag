@@ -54,6 +54,17 @@ export interface QdrantPointLike {
   payload: Record<string, unknown>;
 }
 
+export interface QdrantScrollPointLike {
+  id?: string | number;
+  vector?: number[];
+  payload?: unknown;
+}
+
+export interface QdrantScrollResultLike {
+  points?: QdrantScrollPointLike[];
+  next_page_offset?: unknown;
+}
+
 export interface QdrantCollectionInfoLike {
   points_count?: number | null;
   config?: {
@@ -98,6 +109,10 @@ export interface QdrantClientLike {
     },
   ): Promise<QdrantQueryResultLike>;
   delete(collection: string, params: { wait: boolean; points: string[] }): Promise<unknown>;
+  scroll(
+    collection: string,
+    params: { limit: number; offset?: unknown; with_payload: true; with_vector: false },
+  ): Promise<QdrantScrollResultLike>;
 }
 
 interface PayloadIndexSpec {
@@ -229,6 +244,17 @@ function readVectorConfig(
     }
   }
   return null;
+}
+
+function offsetKey(offset: unknown): string {
+  if (typeof offset === "string") return `s:${offset}`;
+  if (typeof offset === "number") return `n:${offset}`;
+  if (typeof offset === "boolean") return `b:${offset}`;
+  try {
+    return `j:${JSON.stringify(offset)}`;
+  } catch {
+    return `x:${String(offset)}`;
+  }
 }
 
 function buildFilter(filters: VectorFilters | undefined): QdrantFilterLike | undefined {
@@ -392,6 +418,65 @@ export class QdrantVectorStore implements VectorStore {
     return await this.translate("count", async () => {
       const info = await this.client.getCollection(this.collection);
       return info?.points_count ?? 0;
+    });
+  }
+
+  async listPointRefs(): Promise<VectorPointRef[]> {
+    return await this.translate("listPointRefs", async () => {
+      const refs: VectorPointRef[] = [];
+      const limit = 256;
+      let offset: unknown;
+      const seenOffsets = new Set<string>();
+      while (true) {
+        const params: {
+          limit: number;
+          offset?: unknown;
+          with_payload: true;
+          with_vector: false;
+        } = { limit, with_payload: true, with_vector: false };
+        if (offset !== undefined) params.offset = offset;
+        const result = await this.client.scroll(this.collection, params);
+        const points = result?.points;
+        if (!Array.isArray(points)) {
+          throw new VectorStoreError(
+            `Qdrant listPointRefs on collection "${this.collection}" returned an invalid response: missing points array`,
+            { code: "operation_failed", retryable: false },
+          );
+        }
+        for (const point of points) {
+          if (!isRecord(point) || !isRecord(point.payload)) {
+            throw new VectorStoreError(
+              `Qdrant listPointRefs on collection "${this.collection}" returned a point without an object payload`,
+              { code: "operation_failed", retryable: false },
+            );
+          }
+          const documentId = point.payload.document_id;
+          const chunkId = point.payload.chunk_id;
+          const vectorHash = point.payload.vector_hash;
+          if (
+            typeof documentId !== "string" ||
+            documentId.length === 0 ||
+            typeof chunkId !== "string" ||
+            chunkId.length === 0 ||
+            typeof vectorHash !== "string" ||
+            vectorHash.length === 0
+          ) {
+            throw new VectorStoreError(
+              `Qdrant listPointRefs on collection "${this.collection}" returned a point with invalid document_id/chunk_id/vector_hash payload fields`,
+              { code: "operation_failed", retryable: false },
+            );
+          }
+          refs.push({ documentId, chunkId, vectorHash });
+        }
+        const nextOffset = result.next_page_offset;
+        if (nextOffset === undefined || nextOffset === null) break;
+        const nextKey = offsetKey(nextOffset);
+        if (offset !== undefined && nextKey === offsetKey(offset)) break;
+        if (seenOffsets.has(nextKey)) break;
+        seenOffsets.add(nextKey);
+        offset = nextOffset;
+      }
+      return refs;
     });
   }
 

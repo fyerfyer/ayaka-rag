@@ -1,11 +1,69 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
-import { StorageError } from "../errors.js";
+import { InvalidArgumentError, StorageError } from "../errors.js";
 import { errorMessage } from "../logging.js";
 import type { ImageAsset } from "../models.js";
 
 const FALLBACK_FILENAME = "source.bin";
+
+const MIME_BY_EXTENSION: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+};
+
+export function assertSafePathSegment(value: unknown, label: string): asserts value is string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new InvalidArgumentError(`${label} must be a non-empty string`);
+  }
+  if (value.includes("/") || value.includes("\\") || value.includes("..") || value === ".") {
+    throw new InvalidArgumentError(
+      `${label} must be a safe path segment without path separators or '..'`,
+    );
+  }
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code <= 0x1f || code === 0x7f) {
+      throw new InvalidArgumentError(`${label} must not contain control characters`);
+    }
+  }
+}
+
+function assertInsideDirectory(baseDir: string, target: string, label: string): void {
+  const relative = path.relative(baseDir, target);
+  if (
+    relative.length === 0 ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    throw new InvalidArgumentError(`${label} path escapes its artifact directory`);
+  }
+}
+
+function mimeTypeForAssetName(name: string): string {
+  return MIME_BY_EXTENSION[path.extname(name).toLowerCase()] ?? "application/octet-stream";
+}
+
+function isErrnoCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
+}
 
 function stripControlCharacters(value: string): string {
   let result = "";
@@ -32,6 +90,10 @@ function sanitizeFilename(value: string): string {
   return sanitizeSegment(value, FALLBACK_FILENAME);
 }
 
+export function sanitizeImageAssetName(value: string): string {
+  return sanitizeSegment(value, FALLBACK_FILENAME);
+}
+
 export class ArtifactStore {
   readonly parseCacheDir: string;
   readonly dataDir: string;
@@ -53,6 +115,43 @@ export class ArtifactStore {
     return target;
   }
 
+  stageSubmission(filename: string, bytes: Uint8Array): string {
+    if (!(bytes instanceof Uint8Array)) {
+      throw new InvalidArgumentError("staged submission bytes must be a Uint8Array");
+    }
+    const dir = path.join(this.dataDir, "cache", "submissions", randomUUID());
+    const target = path.join(dir, sanitizeFilename(filename));
+    this.writeAtomic(target, bytes);
+    return target;
+  }
+
+  removeStagedSubmission(stagedPath: string): void {
+    const submissionsRoot = path.resolve(this.dataDir, "cache", "submissions");
+    const target = path.resolve(stagedPath);
+    const relative = path.relative(submissionsRoot, target);
+    if (
+      relative.length === 0 ||
+      relative === ".." ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative)
+    ) {
+      throw new InvalidArgumentError("staged submission path escapes the submissions directory");
+    }
+    try {
+      const parent = path.dirname(target);
+      if (path.dirname(parent) === submissionsRoot) {
+        rmSync(parent, { recursive: true, force: true });
+      } else {
+        rmSync(target, { recursive: true, force: true });
+      }
+    } catch (error) {
+      throw new StorageError(
+        `Failed to remove staged submission ${stagedPath}: ${errorMessage(error)}`,
+        { code: "artifact_error", cause: error },
+      );
+    }
+  }
+
   saveImageAssets(documentId: string, assets: ImageAsset[]): void {
     const dir = path.join(
       this.dataDir,
@@ -62,7 +161,68 @@ export class ArtifactStore {
     );
     mkdirSync(dir, { recursive: true });
     for (const asset of assets) {
-      this.writeAtomic(path.join(dir, sanitizeFilename(asset.name)), asset.data);
+      this.writeAtomic(path.join(dir, sanitizeImageAssetName(asset.name)), asset.data);
+    }
+  }
+
+  readImageAsset(
+    documentId: string,
+    assetName: string,
+  ): { data: Uint8Array; mimeType: string; name: string } | null {
+    assertSafePathSegment(documentId, "documentId");
+    assertSafePathSegment(assetName, "assetName");
+    const assetsRoot = path.resolve(this.dataDir, "artifacts", "assets");
+    const documentDir = path.resolve(assetsRoot, documentId);
+    assertInsideDirectory(assetsRoot, documentDir, "documentId");
+    const target = path.resolve(documentDir, assetName);
+    assertInsideDirectory(documentDir, target, "assetName");
+    let raw: Buffer;
+    try {
+      let assetsRootReal: string;
+      let documentDirReal: string;
+      try {
+        assetsRootReal = realpathSync(assetsRoot);
+        documentDirReal = realpathSync(documentDir);
+      } catch (error) {
+        if (isErrnoCode(error, "ENOENT")) return null;
+        throw error;
+      }
+      assertInsideDirectory(assetsRootReal, documentDirReal, "documentId");
+      const targetStat = lstatSync(target);
+      if (!targetStat.isFile() || targetStat.isSymbolicLink()) return null;
+      const targetReal = realpathSync(target);
+      assertInsideDirectory(documentDirReal, targetReal, "assetName");
+      raw = readFileSync(targetReal);
+    } catch (error) {
+      if (error instanceof InvalidArgumentError) throw error;
+      if (isErrnoCode(error, "ENOENT")) return null;
+      throw new StorageError(`Failed to read image asset ${assetName}: ${errorMessage(error)}`, {
+        code: "artifact_error",
+        cause: error,
+      });
+    }
+    return {
+      data: new Uint8Array(raw),
+      mimeType: mimeTypeForAssetName(assetName),
+      name: assetName,
+    };
+  }
+
+  removeDocumentArtifacts(documentId: string): void {
+    assertSafePathSegment(documentId, "documentId");
+    const roots = ["sources", "assets"] as const;
+    for (const kind of roots) {
+      const baseDir = path.resolve(this.dataDir, "artifacts", kind);
+      const target = path.resolve(baseDir, documentId);
+      assertInsideDirectory(baseDir, target, "documentId");
+      try {
+        rmSync(target, { recursive: true, force: true });
+      } catch (error) {
+        throw new StorageError(
+          `Failed to remove ${kind} artifacts for document ${documentId}: ${errorMessage(error)}`,
+          { code: "artifact_error", cause: error },
+        );
+      }
     }
   }
 

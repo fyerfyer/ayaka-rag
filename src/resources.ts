@@ -2,15 +2,19 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ConfigError } from "./errors.js";
+import type { TableProjectionLabels } from "./indexing/table-projections.js";
+import type { IdentifierCues } from "./text/identifiers.js";
 
 export type LanguageCode = "en" | "zh";
 
-interface LanguageResource {
+export interface LanguageResource {
   language: LanguageCode;
   version: number;
   genericTitlePrefixes: string[];
   stopwords: ReadonlySet<string>;
   stopwordList: readonly string[];
+  tableProjection: TableProjectionLabels;
+  identifierCues: IdentifierCues;
 }
 
 let cachedResourcesDir: string | null = null;
@@ -55,6 +59,65 @@ function readStringArray(value: unknown, field: string, source: string): string[
     });
   }
   return value as string[];
+}
+
+function readNonEmptyString(value: unknown, field: string, source: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ConfigError(`Resource ${source} field ${field} must be a non-empty string`, {
+      code: "missing_resource",
+    });
+  }
+  return value.trim();
+}
+
+function readCueArray(value: unknown, field: string, source: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new ConfigError(`Resource ${source} field ${field} must be a string array`, {
+      code: "missing_resource",
+    });
+  }
+  const cues: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new ConfigError(
+        `Resource ${source} field ${field} must contain only non-empty strings`,
+        { code: "missing_resource" },
+      );
+    }
+    cues.push(item.trim());
+  }
+  return cues;
+}
+
+function readTableProjectionLabels(raw: unknown, source: string): TableProjectionLabels {
+  if (!isRecord(raw)) {
+    throw new ConfigError(`Resource ${source} field tableProjection must be an object`, {
+      code: "missing_resource",
+    });
+  }
+  return {
+    columnsLabel: readNonEmptyString(raw.columnsLabel, "tableProjection.columnsLabel", source),
+    rowsLabel: readNonEmptyString(raw.rowsLabel, "tableProjection.rowsLabel", source),
+    notesLabel: readNonEmptyString(raw.notesLabel, "tableProjection.notesLabel", source),
+    columnFallbackPrefix: readNonEmptyString(
+      raw.columnFallbackPrefix,
+      "tableProjection.columnFallbackPrefix",
+      source,
+    ),
+  };
+}
+
+function readIdentifierCues(raw: unknown, source: string): IdentifierCues {
+  if (!isRecord(raw)) {
+    throw new ConfigError(`Resource ${source} field identifier must be an object`, {
+      code: "missing_resource",
+    });
+  }
+  return {
+    simpleCueWords: readCueArray(raw.simpleCueWords, "identifier.simpleCueWords", source),
+    phraseCuePatterns: readCueArray(raw.phraseCuePatterns, "identifier.phraseCuePatterns", source),
+    periodPrefixes: readCueArray(raw.periodPrefixes, "identifier.periodPrefixes", source),
+  };
 }
 
 export function loadLanguageResource(
@@ -128,11 +191,15 @@ export function loadLanguageResource(
       code: "missing_resource",
     });
   }
+  const tableProjection = readTableProjectionLabels(raw.tableProjection, languageFile);
+  const identifierCues = readIdentifierCues(raw.identifier, languageFile);
   return {
     language,
     version: raw.version,
     genericTitlePrefixes,
     stopwords,
     stopwordList: [...stopwords],
+    tableProjection,
+    identifierCues,
   };
 }

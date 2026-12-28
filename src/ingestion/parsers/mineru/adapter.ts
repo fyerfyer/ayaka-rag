@@ -75,6 +75,7 @@ interface RequestContext {
 
 export class MinerUAdapter implements Parser {
   readonly name = "mineru";
+  readonly normalizerVersion = NORMALIZER_VERSION;
   private readonly config: ResolvedMineruConfig;
   private readonly fetchImpl: typeof fetch;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;

@@ -2,5 +2,62 @@
   "language": "zh",
   "version": 1,
   "genericTitlePrefixes": ["目录", "年度报告"],
+  "tableProjection": {
+    "columnsLabel": "列",
+    "rowsLabel": "行",
+    "notesLabel": "注释",
+    "columnFallbackPrefix": "列"
+  },
+  "identifier": {
+    "simpleCueWords": [
+      "编号",
+      "编码",
+      "单号",
+      "文号",
+      "序号",
+      "证件号",
+      "订单号",
+      "工单号",
+      "参考号",
+      "文档号",
+      "表单号",
+      "链接",
+      "网址",
+      "代码",
+      "标识符",
+      "号码",
+      "凭证号",
+      "合同号",
+      "发票号",
+      "账号"
+    ],
+    "phraseCuePatterns": [
+      "编号为",
+      "编号是",
+      "编码为",
+      "单号为",
+      "订单号为",
+      "工单号为",
+      "参考号为",
+      "文档号为",
+      "表单号为",
+      "号码为"
+    ],
+    "periodPrefixes": [
+      "FY",
+      "CY",
+      "Q",
+      "H",
+      "MONTH",
+      "WEEK",
+      "YEAR",
+      "PRE",
+      "BEGINNING",
+      "OF",
+      "IN",
+      "财年",
+      "年度"
+    ]
+  },
   "stopwordsFile": "stopwords/zh.json"
 }

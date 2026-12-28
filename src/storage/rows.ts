@@ -1,9 +1,11 @@
 import { StorageError } from "../errors.js";
-import type { Block, Chunk, Document, Page, Table, TableCell } from "../models.js";
+import { validateUserMetadata } from "../metadata.js";
+import type { Block, Chunk, Document, Page, Table, TableCell, UserMetadata } from "../models.js";
 import { parseJsonColumn } from "./sqlite.js";
 
 export interface DocumentRow {
   id: string;
+  version: number;
   source_path: string;
   source_hash: string;
   filename: string;
@@ -14,6 +16,7 @@ export interface DocumentRow {
   normalizer_version: string | null;
   created_at: string;
   metadata_json: string;
+  user_metadata_json: string;
 }
 
 export interface PageRow {
@@ -102,6 +105,18 @@ function parseMetadata(raw: string, label: string): Record<string, unknown> {
     throw new StorageError(`Invalid JSON object in ${label}`, { code: "schema_mismatch" });
   }
   return value;
+}
+
+function parseUserMetadata(raw: string, label: string): UserMetadata {
+  const value = parseJsonColumn<unknown>(raw, label);
+  try {
+    return validateUserMetadata(value, { allowEmpty: true, label });
+  } catch (error) {
+    throw new StorageError(`Invalid user metadata in ${label}`, {
+      code: "schema_mismatch",
+      cause: error,
+    });
+  }
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -231,8 +246,14 @@ function parseNumberArrayOrNull(raw: string | null, label: string): number[] | n
 }
 
 export function mapDocumentRow(row: DocumentRow): Document {
+  if (typeof row.version !== "number" || !Number.isInteger(row.version) || row.version < 1) {
+    throw new StorageError(`Invalid document version in documents for ${row.id}`, {
+      code: "schema_mismatch",
+    });
+  }
   return {
     id: row.id,
+    version: row.version,
     sourcePath: row.source_path,
     sourceHash: row.source_hash,
     filename: row.filename,
@@ -243,6 +264,10 @@ export function mapDocumentRow(row: DocumentRow): Document {
     normalizerVersion: row.normalizer_version,
     createdAt: row.created_at,
     metadata: parseMetadata(row.metadata_json, `documents.metadata_json for ${row.id}`),
+    userMetadata: parseUserMetadata(
+      row.user_metadata_json,
+      `documents.user_metadata_json for ${row.id}`,
+    ),
   };
 }
 

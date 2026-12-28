@@ -1,8 +1,62 @@
 import { isIP } from "node:net";
 import { InvalidArgumentError } from "../errors.js";
 
+export interface IdentifierCues {
+  simpleCueWords: readonly string[];
+  phraseCuePatterns: readonly string[];
+  periodPrefixes: readonly string[];
+}
+
+export const DEFAULT_ENGLISH_IDENTIFIER_CUES: IdentifierCues = {
+  simpleCueWords: [
+    "identifier",
+    "identifiers",
+    "id",
+    "ids",
+    "code",
+    "codes",
+    "uuid",
+    "guid",
+    "doi",
+    "url",
+    "urls",
+    "link",
+    "links",
+    "isbn",
+    "issn",
+    "arxiv",
+    "accession",
+    "serial",
+    "serials",
+    "ticket",
+    "tickets",
+  ],
+  phraseCuePatterns: [
+    "reference number",
+    "reference numbers",
+    "reference no",
+    "reference nos",
+    "document number",
+    "document numbers",
+    "document no",
+    "document nos",
+    "form number",
+    "form numbers",
+    "form no",
+    "form nos",
+    "reference #",
+    "reference#",
+    "document #",
+    "document#",
+    "form #",
+    "form#",
+  ],
+  periodPrefixes: ["FY", "CY", "Q", "H", "MONTH", "WEEK", "YEAR", "PRE", "BEGINNING", "OF", "IN"],
+};
+
 interface ExactIdentifierOptions {
   maxTerms?: number;
+  cues?: IdentifierCues;
 }
 
 type ExactIdentifierKind =
@@ -40,11 +94,6 @@ const IPV4_RE = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g;
 const SEPARATED_CODE_RE =
   /(?<![A-Za-z0-9_-])[A-Z]{2,}(?:[-_][A-Z0-9]{3,})(?:[-_][A-Z0-9]{2,})*(?![A-Za-z0-9_-])/g;
 const COMPACT_CODE_RE = /(?<![A-Za-z0-9_-])[A-Za-z0-9]{5,}(?![A-Za-z0-9_-])/g;
-const PERIOD_PREFIX_RE = /^(?:FY|CY|Q|H|MONTH|WEEK|YEAR|PRE|BEGINNING|OF|IN)\d/i;
-const SIMPLE_CUE_RE =
-  /\b(?:identifiers?|ids?|codes?|uuid|guid|doi|urls?|links?|isbn|issn|arxiv|accession|serials?|tickets?)\b/i;
-const PHRASE_CUE_RE =
-  /\b(?:reference|document|form)\s+(?:numbers?|nos?)\b|\b(?:reference|document|form)\s*#/i;
 
 function countChar(value: string, char: string): number {
   let count = 0;
@@ -74,12 +123,53 @@ function trimTrailingPunctuation(value: string): string {
   return result;
 }
 
-function hasPeriodPrefix(value: string): boolean {
-  return PERIOD_PREFIX_RE.test(value.replace(/[-_]/g, ""));
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function hasIdentifierCue(text: string): boolean {
-  return SIMPLE_CUE_RE.test(text) || PHRASE_CUE_RE.test(text);
+function cueSource(cue: string): string | null {
+  const trimmed = cue.trim();
+  if (trimmed.length === 0) return null;
+  const escaped = escapeRegExp(trimmed).replace(/\s+/g, "\\s+");
+  const first = trimmed[0] ?? "";
+  const last = trimmed[trimmed.length - 1] ?? "";
+  const prefix = /[A-Za-z0-9_]/.test(first) ? "(?<![A-Za-z0-9_])" : "";
+  const suffix = /[A-Za-z0-9_]/.test(last) ? "(?![A-Za-z0-9_])" : "";
+  return `${prefix}${escaped}${suffix}`;
+}
+
+function compileCueRegex(cues: IdentifierCues): RegExp | null {
+  const sources: string[] = [];
+  for (const cue of cues.simpleCueWords) {
+    const source = cueSource(cue);
+    if (source !== null) sources.push(source);
+  }
+  for (const cue of cues.phraseCuePatterns) {
+    const source = cueSource(cue);
+    if (source !== null) sources.push(source);
+  }
+  if (sources.length === 0) return null;
+  return new RegExp(`(?:${sources.join("|")})`, "i");
+}
+
+function hasPeriodPrefix(value: string, periodPrefixes: readonly string[]): boolean {
+  const normalized = value.replace(/[-_]/g, "").toLowerCase();
+  for (const prefix of periodPrefixes) {
+    const normalizedPrefix = prefix.trim().replace(/[-_]/g, "").toLowerCase();
+    if (normalizedPrefix.length === 0) continue;
+    if (!normalized.startsWith(normalizedPrefix)) continue;
+    const next = normalized.charAt(normalizedPrefix.length);
+    if (next >= "0" && next <= "9") return true;
+  }
+  return false;
+}
+
+export function hasIdentifierCue(
+  text: string,
+  cues: IdentifierCues = DEFAULT_ENGLISH_IDENTIFIER_CUES,
+): boolean {
+  const pattern = compileCueRegex(cues);
+  return pattern?.test(text) ?? false;
 }
 
 function overlapsAccepted(accepted: RawIdentifierMatch[], start: number, end: number): boolean {
@@ -104,7 +194,7 @@ function collectPattern(
   }
 }
 
-function findIdentifierMatches(text: string): RawIdentifierMatch[] {
+function findIdentifierMatches(text: string, cues: IdentifierCues): RawIdentifierMatch[] {
   const accepted: RawIdentifierMatch[] = [];
 
   collectPattern(text, URL_RE, accepted, (raw) => {
@@ -153,14 +243,14 @@ function findIdentifierMatches(text: string): RawIdentifierMatch[] {
 
   collectPattern(text, SEPARATED_CODE_RE, accepted, (raw) => {
     if (!/[\d]/.test(raw) || !/[A-Z]/.test(raw)) return null;
-    if (hasPeriodPrefix(raw)) return null;
+    if (hasPeriodPrefix(raw, cues.periodPrefixes)) return null;
     return { value: raw, kind: "separated_code", strong: true };
   });
 
-  if (hasIdentifierCue(text)) {
+  if (hasIdentifierCue(text, cues)) {
     collectPattern(text, COMPACT_CODE_RE, accepted, (raw) => {
       if (!/[A-Za-z]/.test(raw) || !/\d/.test(raw)) return null;
-      if (hasPeriodPrefix(raw)) return null;
+      if (hasPeriodPrefix(raw, cues.periodPrefixes)) return null;
       return { value: raw, kind: "compact_code", strong: false };
     });
   }
@@ -189,7 +279,8 @@ export function extractExactIdentifierMatches(
   options?: ExactIdentifierOptions,
 ): ExactIdentifierMatch[] {
   const maxTerms = resolveMaxTerms(options);
-  return findIdentifierMatches(text)
+  const cues = options?.cues ?? DEFAULT_ENGLISH_IDENTIFIER_CUES;
+  return findIdentifierMatches(text, cues)
     .slice(0, maxTerms)
     .map((match) => ({
       value: match.value,

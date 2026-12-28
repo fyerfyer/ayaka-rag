@@ -19,14 +19,28 @@ interface JobHandleBackend {
   retry(id: string): Promise<JobRetryOutcome>;
 }
 
+export const JOB_HANDLE_CONSTRUCTION_TOKEN: unique symbol = Symbol(
+  "ayaka-rag.JobHandle.construction",
+);
+
 export class JobHandle {
   readonly id: string;
+  private readonly service: OpenAwareService;
+  private readonly backend: JobHandleBackend;
 
   constructor(
-    private readonly service: OpenAwareService,
-    private readonly backend: JobHandleBackend,
+    token: typeof JOB_HANDLE_CONSTRUCTION_TOKEN,
+    service: OpenAwareService,
+    backend: JobHandleBackend,
     id: string,
   ) {
+    if (token !== JOB_HANDLE_CONSTRUCTION_TOKEN) {
+      throw new InvalidArgumentError(
+        "JobHandle cannot be constructed directly; obtain it from Rag.submitDocuments()",
+      );
+    }
+    this.service = service;
+    this.backend = backend;
     this.id = id;
   }
 

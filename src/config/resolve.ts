@@ -128,6 +128,8 @@ export function resolveConfig(
     timeoutMs: raw.embedding.timeoutMs,
     normalize: raw.embedding.normalize,
     maxInputChars: raw.embedding.maxInputChars,
+    queryPrefix: raw.embedding.queryPrefix,
+    documentPrefix: raw.embedding.documentPrefix,
   };
 
   const injectedParser = deps.parser;
@@ -203,6 +205,7 @@ export function resolveConfig(
     rerank = {
       endpoint,
       ...(rerankApiKey === undefined ? {} : { apiKey: rerankApiKey }),
+      ...(raw.rerank.model === undefined ? {} : { model: raw.rerank.model }),
       timeoutMs: raw.rerank.timeoutMs,
       maxCandidates: raw.rerank.maxCandidates,
       maxTextChars: raw.rerank.maxTextChars,

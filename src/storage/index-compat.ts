@@ -1,3 +1,4 @@
+import { EMBEDDING_DEFAULTS } from "../config/defaults.js";
 import { IndexNotReadyError } from "../errors.js";
 import type { IndexManifest, IndexProjectionInfo } from "../models.js";
 import {
@@ -11,6 +12,9 @@ import {
 interface IndexCompatibilityInput {
   embeddingModel: string;
   embeddingNormalize: boolean;
+  embeddingMaxInputChars: number;
+  embeddingQueryPrefix: string;
+  embeddingDocumentPrefix: string;
   embeddingDimension?: number;
   requirePositiveDimension?: boolean;
   chunkingHash: string;
@@ -39,6 +43,28 @@ export function indexCompatibilityIssues(
     issues.push({
       code: "index_stale",
       message: `embedding normalize ${input.embeddingNormalize} does not match manifest normalize ${manifest.embedding.normalize}`,
+    });
+  }
+  const manifestMaxInputChars =
+    manifest.embedding.maxInputChars ?? EMBEDDING_DEFAULTS.maxInputChars;
+  if (manifestMaxInputChars !== input.embeddingMaxInputChars) {
+    issues.push({
+      code: "index_stale",
+      message: `embedding maxInputChars ${input.embeddingMaxInputChars} does not match manifest maxInputChars ${manifestMaxInputChars}`,
+    });
+  }
+  const manifestQueryPrefix = manifest.embedding.queryPrefix ?? "";
+  if (manifestQueryPrefix !== input.embeddingQueryPrefix) {
+    issues.push({
+      code: "index_stale",
+      message: `embedding queryPrefix ${JSON.stringify(input.embeddingQueryPrefix)} does not match manifest queryPrefix ${JSON.stringify(manifestQueryPrefix)}`,
+    });
+  }
+  const manifestDocumentPrefix = manifest.embedding.documentPrefix ?? "";
+  if (manifestDocumentPrefix !== input.embeddingDocumentPrefix) {
+    issues.push({
+      code: "index_stale",
+      message: `embedding documentPrefix ${JSON.stringify(input.embeddingDocumentPrefix)} does not match manifest documentPrefix ${JSON.stringify(manifestDocumentPrefix)}`,
     });
   }
   if (input.requirePositiveDimension === true && manifest.embedding.dimension <= 0) {

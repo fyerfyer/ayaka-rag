@@ -9,18 +9,41 @@ import {
   type Table,
   type TableCell,
 } from "../models.js";
+import { type LanguageCode, loadLanguageResource } from "../resources.js";
 import { canonicalJson } from "../storage/sqlite.js";
 import { bindImages } from "./multimodal.js";
 import {
   buildTableProjectionChunks,
   type ChunkDraft,
+  DEFAULT_TABLE_PROJECTION_LABELS,
   type TableProjectionConfig,
+  type TableProjectionLabels,
 } from "./table-projections.js";
 
-export function getChunkingHash(): string {
+interface ChunkingHashInput {
+  language: LanguageCode;
+  tableProjection?: TableProjectionLabels;
+}
+
+type ChunkingHashLanguage = LanguageCode | ChunkingHashInput;
+
+export function getChunkingHash(input?: ChunkingHashLanguage): string {
+  const resource: { language: LanguageCode; tableProjection: TableProjectionLabels } =
+    input === undefined
+      ? { language: "en", tableProjection: DEFAULT_TABLE_PROJECTION_LABELS }
+      : typeof input === "string"
+        ? loadLanguageResource(input)
+        : input.tableProjection === undefined
+          ? loadLanguageResource(input.language)
+          : { language: input.language, tableProjection: input.tableProjection };
   return stableHashWithLength(
     32,
-    canonicalJson({ text: CHUNKING_CONFIG, projections: PROJECTION_CONFIG }),
+    canonicalJson({
+      language: resource.language,
+      text: CHUNKING_CONFIG,
+      projections: PROJECTION_CONFIG,
+      tableProjection: resource.tableProjection,
+    }),
   );
 }
 
@@ -129,6 +152,9 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
       maxEmbeddingChars,
     );
     const chunkIndex = chunks.length;
+    const chunkMetadata = groupBlocks.some((block) => block.metadata.tableFallback === true)
+      ? { ...metadata, tableFallback: true }
+      : metadata;
 
     chunks.push({
       id: makeChunkId(input.documentId, chunkIndex),
@@ -147,7 +173,7 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
       rowIndex: null,
       headerPath: [],
       unit: "",
-      metadata,
+      metadata: chunkMetadata,
     });
   };
 
@@ -207,6 +233,7 @@ export interface BuildDocumentChunksInput {
   imageAssets?: readonly ImageAsset[];
   maxChars?: number;
   maxEmbeddingChars?: number;
+  tableProjectionLabels?: TableProjectionLabels;
 }
 
 function finalizeChunk(
@@ -241,9 +268,24 @@ function finalizeChunk(
 export function buildDocumentChunks(input: BuildDocumentChunksInput): Chunk[] {
   const maxChars = input.maxChars ?? CHUNKING_CONFIG.maxChars;
   const maxEmbeddingChars = input.maxEmbeddingChars ?? CHUNKING_CONFIG.maxEmbeddingChars;
+  const canonicalTableBlockIds = new Set(input.tables.map((table) => table.blockId));
+  const chunkInputBlocks = input.blocks.map((block) => {
+    if (
+      block.type !== "table" ||
+      canonicalTableBlockIds.has(block.id) ||
+      block.text.trim().length === 0
+    ) {
+      return block;
+    }
+    return {
+      ...block,
+      type: "text",
+      metadata: { ...block.metadata, tableFallback: true },
+    };
+  });
   const textChunks = chunkBlocks({
     documentId: input.documentId,
-    blocks: input.blocks,
+    blocks: chunkInputBlocks,
     ...(input.documentTitle === undefined ? {} : { documentTitle: input.documentTitle }),
     maxChars,
     maxEmbeddingChars,
@@ -262,6 +304,7 @@ export function buildDocumentChunks(input: BuildDocumentChunksInput): Chunk[] {
     tables: input.tables,
     cells: input.cells,
     config: PROJECTION_CONFIG.table as TableProjectionConfig,
+    ...(input.tableProjectionLabels === undefined ? {} : { labels: input.tableProjectionLabels }),
   });
 
   const drafts: ChunkDraft[] = [

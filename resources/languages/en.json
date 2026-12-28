@@ -5,5 +5,69 @@
     "table of contents",
     "annual report"
   ],
+  "tableProjection": {
+    "columnsLabel": "columns",
+    "rowsLabel": "rows",
+    "notesLabel": "notes",
+    "columnFallbackPrefix": "col"
+  },
+  "identifier": {
+    "simpleCueWords": [
+      "identifier",
+      "identifiers",
+      "id",
+      "ids",
+      "code",
+      "codes",
+      "uuid",
+      "guid",
+      "doi",
+      "url",
+      "urls",
+      "link",
+      "links",
+      "isbn",
+      "issn",
+      "arxiv",
+      "accession",
+      "serial",
+      "serials",
+      "ticket",
+      "tickets"
+    ],
+    "phraseCuePatterns": [
+      "reference number",
+      "reference numbers",
+      "reference no",
+      "reference nos",
+      "document number",
+      "document numbers",
+      "document no",
+      "document nos",
+      "form number",
+      "form numbers",
+      "form no",
+      "form nos",
+      "reference #",
+      "reference#",
+      "document #",
+      "document#",
+      "form #",
+      "form#"
+    ],
+    "periodPrefixes": [
+      "FY",
+      "CY",
+      "Q",
+      "H",
+      "MONTH",
+      "WEEK",
+      "YEAR",
+      "PRE",
+      "BEGINNING",
+      "OF",
+      "IN"
+    ]
+  },
   "stopwordsFile": "stopwords/en.json"
 }

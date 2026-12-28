@@ -59,6 +59,17 @@ function parseManifestJson(raw: string): IndexManifest {
       code: "schema_mismatch",
     });
   }
+  const embedding = parsed.embedding as Record<string, unknown>;
+  if (
+    (embedding.maxInputChars !== undefined &&
+      (!isFiniteNumber(embedding.maxInputChars) || embedding.maxInputChars <= 0)) ||
+    (embedding.queryPrefix !== undefined && typeof embedding.queryPrefix !== "string") ||
+    (embedding.documentPrefix !== undefined && typeof embedding.documentPrefix !== "string")
+  ) {
+    throw new StorageError("Invalid index manifest embedding metadata", {
+      code: "schema_mismatch",
+    });
+  }
   return parsed as unknown as IndexManifest;
 }
 

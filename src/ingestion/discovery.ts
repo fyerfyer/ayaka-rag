@@ -3,7 +3,8 @@ import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { InvalidArgumentError } from "../errors.js";
 import { errorMessage } from "../logging.js";
-import type { IngestErrorInfo } from "../models.js";
+import type { IngestErrorInfo, UserMetadata } from "../models.js";
+import type { IngestInput } from "./inputs.js";
 import type { Parser, SourceRef } from "./parsers/types.js";
 
 const MIME_TYPES: Record<string, string> = {
@@ -32,18 +33,21 @@ const MIME_TYPES: Record<string, string> = {
   bmp: "image/bmp",
 };
 
-interface DiscoveredSource {
+export interface DiscoveredSource {
   kind: "source";
   ref: SourceRef;
+  readPath: string;
+  metadata: UserMetadata;
+  staged: boolean;
 }
 
-interface DiscoveredFailure {
+export interface DiscoveredFailure {
   kind: "failed";
   path: string;
   error: IngestErrorInfo;
 }
 
-type DiscoveryEntry = DiscoveredSource | DiscoveredFailure;
+export type DiscoveryEntry = DiscoveredSource | DiscoveredFailure;
 
 function extensionOf(filename: string): string | undefined {
   const dot = filename.lastIndexOf(".");
@@ -51,10 +55,14 @@ function extensionOf(filename: string): string | undefined {
   return filename.slice(dot + 1).toLowerCase();
 }
 
+export function inferMimeType(filename: string): string | undefined {
+  const extension = extensionOf(filename);
+  return extension === undefined ? undefined : MIME_TYPES[extension];
+}
+
 function makeSourceRef(filePath: string): SourceRef {
   const filename = path.basename(filePath);
-  const extension = extensionOf(filename);
-  const mimeType = extension === undefined ? undefined : MIME_TYPES[extension];
+  const mimeType = inferMimeType(filename);
   if (mimeType === undefined) return { path: filePath, filename };
   return { path: filePath, filename, mimeType };
 }
@@ -68,6 +76,10 @@ async function statPath(inputPath: string): Promise<Stats> {
       cause: error,
     });
   }
+}
+
+function copyMetadata(metadata: UserMetadata): UserMetadata {
+  return { ...metadata };
 }
 
 async function walkDirectory(
@@ -95,7 +107,7 @@ async function walkDirectory(
     if (!entry.isFile()) continue;
     const key = path.resolve(fullPath);
     if (seenKeys.has(key)) continue;
-    const ref = makeSourceRef(fullPath);
+    const ref = makeSourceRef(key);
     if (!parser.supports(ref)) continue;
     seenKeys.add(key);
     refs.push(ref);
@@ -103,33 +115,57 @@ async function walkDirectory(
 }
 
 export async function discoverEntries(
-  rawPaths: string[],
+  inputs: IngestInput[],
   parser: Parser,
 ): Promise<DiscoveryEntry[]> {
   const seenKeys = new Set<string>();
   const entries: DiscoveryEntry[] = [];
-  for (const inputPath of rawPaths) {
-    const key = path.resolve(inputPath);
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    const stats = await statPath(inputPath);
+  for (const input of inputs) {
+    const inputKey = input.staged ? `staged:${input.sourceKey}` : path.resolve(input.readPath);
+    if (seenKeys.has(inputKey)) continue;
+    seenKeys.add(inputKey);
+    const stats = await statPath(input.readPath);
     if (stats.isDirectory()) {
+      if (input.staged) {
+        throw new InvalidArgumentError(
+          `Staged input ${input.sourceKey} must be a regular file, not a directory`,
+        );
+      }
       const refs: SourceRef[] = [];
-      await walkDirectory(inputPath, parser, seenKeys, refs);
+      await walkDirectory(input.readPath, parser, seenKeys, refs);
       refs.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
-      for (const ref of refs) entries.push({ kind: "source", ref });
+      for (const ref of refs) {
+        entries.push({
+          kind: "source",
+          ref,
+          readPath: ref.path,
+          metadata: copyMetadata(input.metadata),
+          staged: false,
+        });
+      }
       continue;
     }
     if (!stats.isFile()) {
-      throw new InvalidArgumentError(`Path is not a regular file or directory: ${inputPath}`);
+      throw new InvalidArgumentError(`Path is not a regular file or directory: ${input.readPath}`);
     }
-    const ref = makeSourceRef(inputPath);
+    const mimeType = input.mimeType ?? inferMimeType(input.filename);
+    const ref: SourceRef = {
+      path: input.sourceKey,
+      filename: input.filename,
+      ...(mimeType === undefined ? {} : { mimeType }),
+    };
     if (parser.supports(ref)) {
-      entries.push({ kind: "source", ref });
+      entries.push({
+        kind: "source",
+        ref,
+        readPath: input.readPath,
+        metadata: copyMetadata(input.metadata),
+        staged: input.staged,
+      });
     } else {
       entries.push({
         kind: "failed",
-        path: inputPath,
+        path: input.sourceKey,
         error: {
           stage: "discover",
           code: "unsupported_source",

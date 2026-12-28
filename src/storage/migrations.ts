@@ -2,7 +2,7 @@ import { StorageError } from "../errors.js";
 import { errorMessage } from "../logging.js";
 import type { Db } from "./sqlite.js";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 
 interface Migration {
   version: number;
@@ -168,9 +168,20 @@ CREATE INDEX IF NOT EXISTS idx_ingest_jobs_retention
   ON ingest_jobs(state, seq);
 `;
 
+const DOCUMENT_VERSIONING_SQL = `
+ALTER TABLE documents ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS idx_documents_source_path ON documents(source_path);
+`;
+
+const DOCUMENT_USER_METADATA_SQL = `
+ALTER TABLE documents ADD COLUMN user_metadata_json TEXT NOT NULL DEFAULT '{}';
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: INITIAL_SCHEMA_SQL },
   { version: 2, sql: INGEST_JOBS_SCHEMA_SQL },
+  { version: 3, sql: DOCUMENT_VERSIONING_SQL },
+  { version: 4, sql: DOCUMENT_USER_METADATA_SQL },
 ];
 
 function validateMigrations(migrations: readonly Migration[]): void {

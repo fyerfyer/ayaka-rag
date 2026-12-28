@@ -1,6 +1,6 @@
 import { EmbeddingError } from "../errors.js";
 import type { VectorRecord } from "../indexing/vectorstores/types.js";
-import type { Chunk, Document } from "../models.js";
+import type { Chunk, Document, UserMetadata } from "../models.js";
 import { sha256Hex, utcNow } from "../models.js";
 import type { ParseResult, SourceRef } from "./parsers/types.js";
 
@@ -19,14 +19,17 @@ function pageRange(pageStart: number, pageEnd: number): number[] {
 
 export function buildDocument(input: {
   documentId: string;
+  version: number;
   ref: SourceRef;
   sourceHash: string;
   fingerprint: string;
   parseResult: ParseResult;
+  userMetadata: UserMetadata;
 }): Document {
   const { parseResult } = input;
   return {
     id: input.documentId,
+    version: input.version,
     sourcePath: input.ref.path,
     sourceHash: input.sourceHash,
     filename: input.ref.filename,
@@ -37,6 +40,7 @@ export function buildDocument(input: {
     normalizerVersion: parseResult.normalizerVersion,
     createdAt: utcNow(),
     metadata: parseResult.metadata ?? {},
+    userMetadata: { ...input.userMetadata },
   };
 }
 

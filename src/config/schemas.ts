@@ -23,6 +23,8 @@ const EmbeddingSchema = z
     timeoutMs: z.number().int().min(1).default(EMBEDDING_DEFAULTS.timeoutMs),
     normalize: z.boolean().default(EMBEDDING_DEFAULTS.normalize),
     maxInputChars: z.number().int().min(1).default(EMBEDDING_DEFAULTS.maxInputChars),
+    queryPrefix: z.string().default(EMBEDDING_DEFAULTS.queryPrefix),
+    documentPrefix: z.string().default(EMBEDDING_DEFAULTS.documentPrefix),
   })
   .strict();
 
@@ -56,6 +58,7 @@ const RerankSchema = z
   .object({
     endpoint: z.string().trim().min(1),
     ...SecretFields,
+    model: z.string().trim().min(1).optional(),
     timeoutMs: z.number().int().min(1).default(RERANK_DEFAULTS.timeoutMs),
     maxCandidates: z.number().int().min(1).max(100).default(RERANK_DEFAULTS.maxCandidates),
     maxTextChars: z.number().int().min(1).default(RERANK_DEFAULTS.maxTextChars),

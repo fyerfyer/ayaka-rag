@@ -192,13 +192,17 @@ export class RerankClient {
       headers.Authorization = `Bearer ${this.config.apiKey}`;
     }
 
+    const requestBody =
+      this.config.model === undefined
+        ? { query, texts, truncate: true }
+        : { model: this.config.model, query, texts, truncate: true };
     let response: Response;
     try {
       response = await raceWithAbort(
         this.fetchImpl(this.config.endpoint, {
           method: "POST",
           headers,
-          body: JSON.stringify({ query, texts, truncate: true }),
+          body: JSON.stringify(requestBody),
           signal: combined,
         }),
         combined,

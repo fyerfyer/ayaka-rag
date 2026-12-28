@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import os from "node:os";
 import type { ResolvedQueueConfig } from "../config/index.js";
 import { AyakaRagError, JobError } from "../errors.js";
+import type { IngestInput } from "../ingestion/inputs.js";
 import { errorMessage, type LogSink, sanitizeErrorMessage, writeDefaultLog } from "../logging.js";
 import type {
   IngestReport,
@@ -14,7 +15,7 @@ import type {
 } from "../models.js";
 import type { Db } from "../storage/sqlite.js";
 import { CANCEL_REASON_PREFIX, DEFAULT_CANCEL_REASON, INGEST_JOB_NAME } from "./constants.js";
-import { autoJobId, buildIngestJobData } from "./job-data.js";
+import { autoJobId, buildIngestJobData, parseIngestJobData } from "./job-data.js";
 import { jobErrorMessage, parseIngestReportJson, parseJobProgressJson } from "./progress.js";
 import {
   cancelJob,
@@ -200,10 +201,10 @@ export class SqliteQueueBackend {
     runtime.loopPromise = loop();
   }
 
-  async submit(request: { paths: string[]; force: boolean }): Promise<{ id: string }> {
+  async submit(request: { entries: IngestInput[]; force: boolean }): Promise<{ id: string }> {
     this.assertNotClosed();
     const id = autoJobId();
-    const data = buildIngestJobData(request.paths, request.force);
+    const data = buildIngestJobData(request.entries, request.force);
     const { created } = enqueueJob(
       this.db,
       {
@@ -599,7 +600,12 @@ export class SqliteQueueBackend {
         { id, owner, result: result.report, progress: result.finalProgress, now },
         this.retention(),
       );
-      if (!ok) {
+      if (ok) {
+        const parsed = parseIngestJobData(rawData);
+        if (parsed.success) {
+          this.engine.cleanupStagedInputs?.(parsed.data.entries);
+        }
+      } else {
         onError(
           new JobError(`Job ${id} completed but lease was lost before persistence`, {
             code: "queue_error",

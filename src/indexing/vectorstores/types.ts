@@ -61,5 +61,6 @@ export interface VectorStore {
   search(query: VectorQuery): Promise<VectorHit[]>;
   delete(refs: VectorPointRef[]): Promise<void>;
   count(): Promise<number>;
+  listPointRefs?(): Promise<VectorPointRef[]>;
   close(): Promise<void>;
 }

@@ -64,16 +64,47 @@ try {
   assert.match(notices, /stopwords-iso/);
   await rag.close();
   assert.equal(existsSync(path.join(dataDir, ".rag.lock")), false);
+  const extraArgRag = await mod.Rag.open(
+    config,
+    { parser: fakeParser, vectorStore: fakeVectorStore },
+    { attempts: 0, pollIntervalMs: -1 },
+  );
+  assert.equal((await extraArgRag.status()).state, "empty");
+  await extraArgRag.close();
   assert.equal(typeof mod.ConfigError, "function");
   assert.equal(typeof mod.JobError, "function");
   assert.equal(typeof mod.IngestLockedError, "function");
   assert.equal(typeof mod.IngestCancelledError, "function");
   assert.equal(typeof mod.RagLockedError, "function");
   assert.equal(typeof mod.RerankError, "function");
-  assert.equal(mod.CONTRACT_VERSION, "2");
+  assert.equal(mod.CONTRACT_VERSION, "3");
   assert.equal(typeof mod.JobHandle, "function");
   assert.equal(typeof mod.Rag.open, "function");
-  for (const method of ["submitDocuments", "search", "status", "close"]) {
+  assert.equal(mod.Rag.open.length, 2);
+  assert.throws(
+    () => new mod.JobHandle({ assertOpen() {} }, {}, "job-x"),
+    (error) => error instanceof mod.InvalidArgumentError,
+  );
+  const indexDts = await readFile(path.join(packageDir, "dist", "index.d.ts"), "utf8");
+  for (const forbiddenType of ["RetrievedChunk", "IngestEvent"]) {
+    assert.equal(
+      indexDts.includes(forbiddenType),
+      false,
+      `package types must not export ${forbiddenType}`,
+    );
+  }
+  for (const method of [
+    "submitDocuments",
+    "listDocuments",
+    "getDocument",
+    "deleteDocuments",
+    "getTable",
+    "getMedia",
+    "repairIndex",
+    "search",
+    "status",
+    "close",
+  ]) {
     assert.equal(typeof mod.Rag.prototype[method], "function");
   }
   assert.equal(mod.Rag.prototype.startWorker, undefined);
@@ -87,6 +118,10 @@ try {
     "RerankClient",
     "asTool",
     "ask",
+    "RetrievedChunk",
+    "IngestEvent",
+    "openRagInternal",
+    "JOB_HANDLE_CONSTRUCTION_TOKEN",
   ]) {
     assert.equal(forbidden in mod, false, `package must not export ${forbidden}`);
   }

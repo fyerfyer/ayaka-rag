@@ -15,6 +15,20 @@ export interface ChunkDraft {
   metadata: Record<string, unknown>;
 }
 
+export interface TableProjectionLabels {
+  columnsLabel: string;
+  rowsLabel: string;
+  notesLabel: string;
+  columnFallbackPrefix: string;
+}
+
+export const DEFAULT_TABLE_PROJECTION_LABELS: TableProjectionLabels = {
+  columnsLabel: "columns",
+  rowsLabel: "rows",
+  notesLabel: "notes",
+  columnFallbackPrefix: "col",
+};
+
 export interface TableProjectionConfig {
   strategy: "schema_row_cell";
   schemaMaxChars: number;
@@ -30,6 +44,7 @@ export interface BuildTableProjectionInput {
   tables: Table[];
   cells: TableCell[];
   config: TableProjectionConfig;
+  labels?: TableProjectionLabels;
 }
 
 function uniqueNonEmpty(values: readonly string[]): string[] {
@@ -94,13 +109,14 @@ function isDataCell(table: Table, cell: TableCell): boolean {
   return isQualifyingRowCell(table, cell) && cell.rowIndex >= table.headerRows;
 }
 
-function dataCellLabel(cell: TableCell): string {
+function dataCellLabel(cell: TableCell, labels: TableProjectionLabels): string {
   const label = colLabel(cell);
-  return label.length > 0 ? label : `col${cell.colIndex}`;
+  return label.length > 0 ? label : `${labels.columnFallbackPrefix}${cell.colIndex}`;
 }
 
 export function buildTableProjectionChunks(input: BuildTableProjectionInput): ChunkDraft[] {
   const { config } = input;
+  const labels = input.labels ?? DEFAULT_TABLE_PROJECTION_LABELS;
   const blocksById = new Map(input.blocks.map((block) => [block.id, block]));
   const cellsByTable = new Map<string, TableCell[]>();
   for (const cell of input.cells) {
@@ -191,9 +207,11 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
       const rawPieces: string[] = [];
       if (documentTitle) rawPieces.push(documentTitle);
       if (caption.trim()) rawPieces.push(caption);
-      if (columnLabels.length > 0) rawPieces.push(`columns: ${columnLabels.join(" | ")}`);
-      if (rowLabels.length > 0) rawPieces.push(`rows: ${rowLabels.join(" | ")}`);
-      if (notes.length > 0) rawPieces.push(`notes: ${notes.join(" | ")}`);
+      if (columnLabels.length > 0) {
+        rawPieces.push(`${labels.columnsLabel}: ${columnLabels.join(" | ")}`);
+      }
+      if (rowLabels.length > 0) rawPieces.push(`${labels.rowsLabel}: ${rowLabels.join(" | ")}`);
+      if (notes.length > 0) rawPieces.push(`${labels.notesLabel}: ${notes.join(" | ")}`);
       const text = dedupePreservingRaw(rawPieces).join(" | ");
       if (text.length > 0) {
         const budgeted = truncateToBudget(text, config.schemaMaxChars);
@@ -220,7 +238,7 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
       const rowHeaderColumnCells = rowCells.filter(
         (cell) => !cell.isHeader && cell.colIndex >= table.headerCols,
       );
-      const cellLines = rowDataCells.map((cell) => `${dataCellLabel(cell)}: ${cell.text}`);
+      const cellLines = rowDataCells.map((cell) => `${dataCellLabel(cell, labels)}: ${cell.text}`);
       const rawPieces: string[] = [];
       if (caption.trim()) rawPieces.push(caption);
       if (rowLabel) rawPieces.push(rowLabel);

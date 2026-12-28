@@ -33,6 +33,11 @@ export interface ParseResult {
 
 export interface Parser {
   readonly name: string;
+  /**
+   * Normalizer version this parser produces in ParseResult.normalizerVersion.
+   * Defaults to NORMALIZER_VERSION when omitted.
+   */
+  readonly normalizerVersion?: string;
   supports(source: SourceRef): boolean;
   fingerprint(source: ParserSource): Promise<string>;
   parse(source: ParserSource, ctx?: ParseContext): Promise<ParseResult>;

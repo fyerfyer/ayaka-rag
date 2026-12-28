@@ -1,5 +1,7 @@
 import { StorageError } from "../errors.js";
 import { errorMessage } from "../logging.js";
+import type { SearchFilters } from "../models.js";
+import { buildChunkFilterSql } from "../storage/chunk-filters.js";
 import {
   type Db,
   LEXICAL_BACKEND,
@@ -31,6 +33,7 @@ interface SearchOptions {
   allowedIds?: ReadonlySet<string> | null;
   chunkType?: string;
   offset?: number;
+  filters?: SearchFilters;
 }
 
 const BM25_WEIGHTS = "1.0, 1.0, 1.0, 1.0, 1.0";
@@ -142,6 +145,7 @@ export class LexicalIndex {
     return this.runMatch(matchExpression, take, skip, {
       allowedIds,
       chunkType: options?.chunkType,
+      filters: options?.filters,
     });
   }
 
@@ -159,14 +163,21 @@ export class LexicalIndex {
     if (tokens.length === 0) return [];
 
     const matchExpression = `"${tokens.join(" ").replace(/"/g, '""')}"`;
-    return this.runMatch(matchExpression, take, 0, { allowedIds });
+    return this.runMatch(matchExpression, take, 0, {
+      allowedIds,
+      filters: options?.filters,
+    });
   }
 
   private runMatch(
     matchExpression: string,
     take: number,
     skip: number,
-    options: { allowedIds: ReadonlySet<string> | null; chunkType?: string },
+    options: {
+      allowedIds: ReadonlySet<string> | null;
+      chunkType?: string;
+      filters?: SearchFilters;
+    },
   ): LexicalHit[] {
     const params: unknown[] = [matchExpression];
     let sql = `SELECT ${LEXICAL_TABLE_NAME}.chunk_id AS chunk_id,
@@ -181,6 +192,11 @@ export class LexicalIndex {
     if (options.allowedIds !== null) {
       sql += " AND chunks.id IN (SELECT value FROM json_each(?))";
       params.push(JSON.stringify([...options.allowedIds]));
+    }
+    const filterSql = buildChunkFilterSql(options.filters, "chunks");
+    if (filterSql.clauses.length > 0) {
+      sql += ` AND ${filterSql.clauses.join(" AND ")}`;
+      params.push(...filterSql.params);
     }
     const limit = Math.max((skip + take) * 8, 200);
     sql += ` ORDER BY bm25(${LEXICAL_TABLE_NAME}, ${BM25_WEIGHTS}), chunks.id LIMIT ?`;

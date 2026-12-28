@@ -11,6 +11,8 @@ export interface EmbeddingConfigInput {
   timeoutMs?: number;
   normalize?: boolean;
   maxInputChars?: number;
+  queryPrefix?: string;
+  documentPrefix?: string;
 }
 
 export interface MineruConfigInput {
@@ -37,6 +39,7 @@ export interface RerankConfigInput {
   endpoint: string;
   apiKey?: string;
   apiKeyEnv?: string;
+  model?: string;
   timeoutMs?: number;
   maxCandidates?: number;
   maxTextChars?: number;
@@ -66,6 +69,8 @@ export interface ResolvedEmbeddingConfig {
   timeoutMs: number;
   normalize: boolean;
   maxInputChars: number;
+  queryPrefix: string;
+  documentPrefix: string;
 }
 
 export interface ResolvedMineruConfig {
@@ -90,6 +95,7 @@ export interface ResolvedQdrantConfig {
 export interface ResolvedRerankConfig {
   endpoint: string;
   apiKey?: string;
+  model?: string;
   timeoutMs: number;
   maxCandidates: number;
   maxTextChars: number;

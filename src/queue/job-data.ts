@@ -2,18 +2,38 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { InvalidArgumentError } from "../errors.js";
+import { type IngestInput, validateIngestInputs } from "../ingestion/inputs.js";
 import { validateInputPaths } from "../ingestion/paths.js";
 import { INGEST_JOB_VERSION } from "./constants.js";
 
 interface IngestJobData {
   version: typeof INGEST_JOB_VERSION;
-  paths: string[];
   force: boolean;
+  entries: IngestInput[];
 }
 
-const IngestJobDataSchema = z
+const IngestJobEntrySchema = z
+  .object({
+    sourceKey: z.string().min(1),
+    readPath: z.string().min(1),
+    filename: z.string().min(1),
+    mimeType: z.string().min(1).optional(),
+    metadata: z.unknown(),
+    staged: z.boolean(),
+  })
+  .strict();
+
+const IngestJobDataV2Schema = z
   .object({
     version: z.literal(INGEST_JOB_VERSION),
+    force: z.boolean(),
+    entries: z.array(IngestJobEntrySchema),
+  })
+  .strict();
+
+const IngestJobDataV1Schema = z
+  .object({
+    version: z.literal(1),
     paths: z.array(z.string().min(1)),
     force: z.boolean(),
   })
@@ -87,20 +107,55 @@ export function validateWaitOptions<T extends { onProgress?: unknown }>(
   return result;
 }
 
-export function buildIngestJobData(paths: string[], force: boolean): IngestJobData {
-  return { version: INGEST_JOB_VERSION, paths, force };
+export function buildIngestJobData(entries: IngestInput[], force: boolean): IngestJobData {
+  const validated = validateIngestInputs(entries);
+  return { version: INGEST_JOB_VERSION, force, entries: validated };
 }
 
-export function parseIngestJobData(
-  raw: unknown,
-): { success: true; data: IngestJobData } | { success: false; message: string } {
-  const parsed = IngestJobDataSchema.safeParse(raw);
-  if (parsed.success) return { success: true, data: parsed.data };
-  const message = parsed.error.issues
+function zodErrorMessage(error: z.ZodError): string {
+  return error.issues
     .map((issue) => {
       const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
       return `${field}: ${issue.message}`;
     })
     .join("; ");
-  return { success: false, message };
+}
+
+export function parseIngestJobData(
+  raw: unknown,
+): { success: true; data: IngestJobData } | { success: false; message: string } {
+  if (
+    typeof raw === "object" &&
+    raw !== null &&
+    !Array.isArray(raw) &&
+    (raw as { version?: unknown }).version === 1
+  ) {
+    const parsedV1 = IngestJobDataV1Schema.safeParse(raw);
+    if (!parsedV1.success) return { success: false, message: zodErrorMessage(parsedV1.error) };
+    const entries: IngestInput[] = parsedV1.data.paths.map((rawPath) => ({
+      sourceKey: rawPath,
+      readPath: rawPath,
+      filename: path.basename(rawPath) || "root",
+      metadata: {},
+      staged: false,
+    }));
+    return {
+      success: true,
+      data: { version: INGEST_JOB_VERSION, force: parsedV1.data.force, entries },
+    };
+  }
+  const parsed = IngestJobDataV2Schema.safeParse(raw);
+  if (!parsed.success) return { success: false, message: zodErrorMessage(parsed.error) };
+  try {
+    const entries = validateIngestInputs(parsed.data.entries);
+    return {
+      success: true,
+      data: { version: INGEST_JOB_VERSION, force: parsed.data.force, entries },
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
 }

@@ -1,3 +1,4 @@
+import { EMBEDDING_DEFAULTS } from "../config/defaults.js";
 import { StorageError } from "../errors.js";
 import { errorMessage } from "../logging.js";
 import type {
@@ -11,8 +12,10 @@ import type {
   SearchFilters,
   Table,
   TableCell,
+  UserMetadata,
 } from "../models.js";
 import { sha256Hex, stableHashWithLength, utcNow } from "../models.js";
+import { buildChunkFilterSql, metadataDocumentClauses } from "./chunk-filters.js";
 import { assertIndexCompatible } from "./index-compat.js";
 import { readManifest, writeManifest } from "./manifest.js";
 import {
@@ -35,7 +38,6 @@ import {
   LEXICAL_BACKEND,
   LEXICAL_BM25_B,
   LEXICAL_BM25_K1,
-  LEXICAL_TABLE_NAME,
   LEXICAL_TOKENIZER,
   rebuildLexicalProjectionRows,
   sqliteChunkHash,
@@ -61,10 +63,48 @@ interface OldChunkRef {
   vectorHash: string;
 }
 
+interface ReplacedOldChunkRef {
+  documentId: string;
+  chunkId: string;
+  vectorHash: string;
+}
+
 interface CommitDocumentResult {
   manifest: IndexManifest;
   oldChunks: OldChunkRef[];
   replaced: boolean;
+  replacedOldChunks: ReplacedOldChunkRef[];
+  replacedDocumentIds: string[];
+}
+
+interface DeleteDocumentsResult {
+  deleted: Document[];
+  vectorRefs: Array<{ documentId: string; chunkId: string; vectorHash: string }>;
+}
+
+function computeIndexVersion(input: {
+  embeddingModel: string;
+  vectorStoreName: string;
+  vectorStoreCollection: string | null;
+  corpusHash: string;
+  chunkHash: string;
+  denseTextHash: string;
+  chunkingHash: string;
+  embeddingDimension: number;
+}): string {
+  return stableHashWithLength(
+    32,
+    input.embeddingModel,
+    input.vectorStoreName,
+    input.vectorStoreCollection,
+    input.corpusHash,
+    input.chunkHash,
+    input.denseTextHash,
+    input.chunkingHash,
+    input.embeddingDimension,
+    LEXICAL_BACKEND,
+    LEXICAL_TOKENIZER,
+  );
 }
 
 export class EvidenceStore {
@@ -104,28 +144,34 @@ export class EvidenceStore {
     });
   }
 
+  getDocumentsBySourcePath(sourcePath: string): Document[] {
+    return this.wrap(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM documents
+           WHERE source_path = ?
+           ORDER BY version DESC, created_at DESC, id DESC`,
+        )
+        .all(sourcePath) as DocumentRow[];
+      return rows.map(mapDocumentRow);
+    });
+  }
+
+  getDocumentBySourcePath(sourcePath: string): Document | null {
+    return this.getDocumentsBySourcePath(sourcePath)[0] ?? null;
+  }
+
   listDocuments(): Document[] {
     return this.wrap(() => {
-      const rows = this.db.prepare("SELECT * FROM documents ORDER BY id").all() as DocumentRow[];
+      const rows = this.db
+        .prepare("SELECT * FROM documents ORDER BY source_path, id")
+        .all() as DocumentRow[];
       return rows.map(mapDocumentRow);
     });
   }
 
   upsertDocument(doc: Document): void {
     this.wrap(() => this.upsertDocumentRaw(doc));
-  }
-
-  deleteDocument(documentId: string): void {
-    withTransaction(this.db, () => {
-      const ftsRows = this.db
-        .prepare(`SELECT rowid AS rowid FROM ${LEXICAL_TABLE_NAME} WHERE document_id = ?`)
-        .all(documentId) as Array<{ rowid: number }>;
-      const deleteFtsRow = this.db.prepare(`DELETE FROM ${LEXICAL_TABLE_NAME} WHERE rowid = ?`);
-      for (const row of ftsRows) {
-        deleteFtsRow.run(row.rowid);
-      }
-      this.db.prepare("DELETE FROM documents WHERE id = ?").run(documentId);
-    });
   }
 
   replacePages(documentId: string, pages: Page[]): void {
@@ -169,6 +215,15 @@ export class EvidenceStore {
               .prepare("SELECT * FROM tables WHERE document_id = ? ORDER BY page_index, id")
               .all(documentId) as TableRow[]);
       return rows.map(mapTableRow);
+    });
+  }
+
+  getTable(tableId: string): Table | null {
+    return this.wrap(() => {
+      const row = this.db.prepare("SELECT * FROM tables WHERE id = ?").get(tableId) as
+        | TableRow
+        | undefined;
+      return row ? mapTableRow(row) : null;
     });
   }
 
@@ -279,36 +334,25 @@ export class EvidenceStore {
     });
   }
 
-  filterChunkIds(filters: SearchFilters): Set<string> {
+  hasChunksMatchingFilters(filters: SearchFilters): boolean {
+    const { clauses, params } = buildChunkFilterSql(filters, "chunks");
     return this.wrap(() => {
-      const clauses: string[] = [];
-      const params: unknown[] = [];
-      if (filters.documentIds !== undefined) {
-        clauses.push("chunks.document_id IN (SELECT value FROM json_each(?))");
-        params.push(JSON.stringify(filters.documentIds));
-      }
-      if (filters.pages !== undefined) {
-        clauses.push(
-          `EXISTS (
-             SELECT 1 FROM json_each(?) AS page_filter
-             WHERE CAST(page_filter.value AS INTEGER) BETWEEN chunks.page_start AND chunks.page_end
-           )`,
-        );
-        params.push(JSON.stringify(filters.pages));
-      }
-      if (filters.chunkTypes !== undefined) {
-        clauses.push("chunks.chunk_type IN (SELECT value FROM json_each(?))");
-        params.push(JSON.stringify(filters.chunkTypes));
-      }
-      if (filters.excludeChunkTypes !== undefined) {
-        clauses.push("chunks.chunk_type NOT IN (SELECT value FROM json_each(?))");
-        params.push(JSON.stringify(filters.excludeChunkTypes));
-      }
       const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+      const row = this.db
+        .prepare(`SELECT 1 AS matched FROM chunks${where} LIMIT 1`)
+        .get(...params) as { matched: number } | undefined;
+      return row !== undefined;
+    });
+  }
+
+  getDocumentIdsByMetadata(metadata: UserMetadata): string[] {
+    const { clauses, params } = metadataDocumentClauses(metadata, "documents");
+    const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+    return this.wrap(() => {
       const rows = this.db
-        .prepare(`SELECT chunks.id AS id FROM chunks${where}`)
+        .prepare(`SELECT id FROM documents${where} ORDER BY id`)
         .all(...params) as Array<{ id: string }>;
-      return new Set(rows.map((row) => row.id));
+      return rows.map((row) => row.id);
     });
   }
 
@@ -380,16 +424,28 @@ export class EvidenceStore {
     this.wrap(() => writeManifest(this.db, manifest));
   }
 
-  commitDocument(input: CommitDocumentInput): CommitDocumentResult {
+  commitDocument(
+    input: CommitDocumentInput & { replaceDocumentIds?: string[] },
+  ): CommitDocumentResult {
     return withTransaction(this.db, () => {
       const documentId = input.document.id;
+      const embedding: IndexManifest["embedding"] = {
+        model: input.embedding.model,
+        normalize: input.embedding.normalize,
+        dimension: input.embedding.dimension,
+        maxInputChars: input.embedding.maxInputChars ?? EMBEDDING_DEFAULTS.maxInputChars,
+        queryPrefix: input.embedding.queryPrefix ?? EMBEDDING_DEFAULTS.queryPrefix,
+        documentPrefix: input.embedding.documentPrefix ?? EMBEDDING_DEFAULTS.documentPrefix,
+      };
       const existingManifest = this.getManifest();
       if (existingManifest !== null) {
         assertIndexCompatible(existingManifest, {
-          embeddingModel: input.embedding.model,
-          embeddingNormalize: input.embedding.normalize,
-          embeddingDimension:
-            existingManifest.counts.chunks > 0 ? input.embedding.dimension : undefined,
+          embeddingModel: embedding.model,
+          embeddingNormalize: embedding.normalize,
+          embeddingMaxInputChars: embedding.maxInputChars ?? EMBEDDING_DEFAULTS.maxInputChars,
+          embeddingQueryPrefix: embedding.queryPrefix ?? EMBEDDING_DEFAULTS.queryPrefix,
+          embeddingDocumentPrefix: embedding.documentPrefix ?? EMBEDDING_DEFAULTS.documentPrefix,
+          embeddingDimension: existingManifest.counts.chunks > 0 ? embedding.dimension : undefined,
           chunkingHash: input.chunkingHash,
           projectionVersion: input.projections.version,
           projections: input.projections,
@@ -399,18 +455,31 @@ export class EvidenceStore {
       const existing = this.db.prepare("SELECT id FROM documents WHERE id = ?").get(documentId) as
         | { id: string }
         | undefined;
-      const replaced = existing !== undefined;
+      let replaced = existing !== undefined;
       let oldChunks: OldChunkRef[] = [];
       if (replaced) {
-        const oldRows = this.db
-          .prepare(
-            "SELECT id, embedding_text FROM chunks WHERE document_id = ? ORDER BY chunk_index",
-          )
-          .all(documentId) as Array<{ id: string; embedding_text: string }>;
-        oldChunks = oldRows.map((row) => ({
-          chunkId: row.id,
-          vectorHash: sha256Hex(row.embedding_text),
-        }));
+        oldChunks = this.collectOldChunkRefs(documentId);
+      }
+
+      const replacedOldChunks: ReplacedOldChunkRef[] = [];
+      const replacedDocumentIds = [...new Set(input.replaceDocumentIds ?? [])].filter(
+        (replaceDocumentId) => replaceDocumentId !== documentId,
+      );
+      for (const replaceDocumentId of replacedDocumentIds) {
+        const oldDocument = this.db
+          .prepare("SELECT id FROM documents WHERE id = ?")
+          .get(replaceDocumentId) as { id: string } | undefined;
+        if (oldDocument === undefined) {
+          throw new StorageError(
+            `Document ${replaceDocumentId} to replace does not exist in documents`,
+            { code: "schema_mismatch" },
+          );
+        }
+        replaced = true;
+        for (const chunkRef of this.collectOldChunkRefs(replaceDocumentId)) {
+          replacedOldChunks.push({ documentId: replaceDocumentId, ...chunkRef });
+        }
+        this.db.prepare("DELETE FROM documents WHERE id = ?").run(replaceDocumentId);
       }
 
       this.upsertDocumentRaw(input.document);
@@ -433,25 +502,22 @@ export class EvidenceStore {
 
       const manifest: IndexManifest = {
         manifestVersion: 1,
-        indexVersion: stableHashWithLength(
-          32,
-          input.embedding.model,
-          input.vectorStore.name,
-          input.vectorStore.collection,
+        indexVersion: computeIndexVersion({
+          embeddingModel: embedding.model,
+          vectorStoreName: input.vectorStore.name,
+          vectorStoreCollection: input.vectorStore.collection,
           corpusHash,
           chunkHash,
           denseTextHash,
-          input.chunkingHash,
-          input.embedding.dimension,
-          LEXICAL_BACKEND,
-          LEXICAL_TOKENIZER,
-        ),
+          chunkingHash: input.chunkingHash,
+          embeddingDimension: embedding.dimension,
+        }),
         corpusHash,
         chunkHash,
         denseTextHash,
         chunking: input.chunking,
         chunkingHash: input.chunkingHash,
-        embedding: input.embedding,
+        embedding,
         vectorStore: input.vectorStore,
         lexical: {
           backend: LEXICAL_BACKEND,
@@ -464,18 +530,104 @@ export class EvidenceStore {
         builtAt: utcNow(),
       };
       writeManifest(this.db, manifest);
-      return { manifest, oldChunks, replaced };
+      return { manifest, oldChunks, replaced, replacedOldChunks, replacedDocumentIds };
     });
+  }
+
+  deleteDocuments(documentIds: string[]): DeleteDocumentsResult {
+    return withTransaction(this.db, () => {
+      const deleted: Document[] = [];
+      const vectorRefs: Array<{ documentId: string; chunkId: string; vectorHash: string }> = [];
+      for (const documentId of documentIds) {
+        const documentRow = this.db
+          .prepare("SELECT * FROM documents WHERE id = ?")
+          .get(documentId) as DocumentRow | undefined;
+        if (documentRow === undefined) continue;
+        deleted.push(mapDocumentRow(documentRow));
+        const chunkRows = this.db
+          .prepare(
+            "SELECT id, embedding_text FROM chunks WHERE document_id = ? ORDER BY chunk_index",
+          )
+          .all(documentId) as Array<{ id: string; embedding_text: string }>;
+        for (const chunk of chunkRows) {
+          vectorRefs.push({
+            documentId,
+            chunkId: chunk.id,
+            vectorHash: sha256Hex(chunk.embedding_text),
+          });
+        }
+        this.db.prepare("DELETE FROM documents WHERE id = ?").run(documentId);
+      }
+      if (deleted.length === 0) {
+        return { deleted, vectorRefs };
+      }
+
+      rebuildLexicalProjectionRows(this.db);
+      const counts = this.db
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM documents) AS documents,
+             (SELECT COUNT(*) FROM chunks) AS chunks`,
+        )
+        .get() as { documents: number; chunks: number };
+      if (counts.chunks === 0) {
+        this.db.prepare("DELETE FROM index_manifest WHERE id = 1").run();
+        return { deleted, vectorRefs };
+      }
+
+      const existingManifest = this.getManifest();
+      if (existingManifest === null) {
+        throw new StorageError(
+          "Index manifest is missing; cannot update manifest after document deletion",
+          { code: "schema_mismatch" },
+        );
+      }
+      const corpusHash = this.corpusHash();
+      const chunkHash = this.chunkHash();
+      const denseTextHash = this.denseTextHash();
+      const manifest: IndexManifest = {
+        ...existingManifest,
+        indexVersion: computeIndexVersion({
+          embeddingModel: existingManifest.embedding.model,
+          vectorStoreName: existingManifest.vectorStore.name,
+          vectorStoreCollection: existingManifest.vectorStore.collection,
+          corpusHash,
+          chunkHash,
+          denseTextHash,
+          chunkingHash: existingManifest.chunkingHash,
+          embeddingDimension: existingManifest.embedding.dimension,
+        }),
+        corpusHash,
+        chunkHash,
+        denseTextHash,
+        counts: { documents: counts.documents, chunks: counts.chunks },
+        builtAt: utcNow(),
+      };
+      writeManifest(this.db, manifest);
+      return { deleted, vectorRefs };
+    });
+  }
+
+  private collectOldChunkRefs(documentId: string): OldChunkRef[] {
+    const rows = this.db
+      .prepare("SELECT id, embedding_text FROM chunks WHERE document_id = ? ORDER BY chunk_index")
+      .all(documentId) as Array<{ id: string; embedding_text: string }>;
+    return rows.map((row) => ({
+      chunkId: row.id,
+      vectorHash: sha256Hex(row.embedding_text),
+    }));
   }
 
   private upsertDocumentRaw(doc: Document): void {
     this.db
       .prepare(
         `INSERT INTO documents (
-           id, source_path, source_hash, filename, title, page_count,
-           parser_version, parser_fingerprint, normalizer_version, created_at, metadata_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           id, version, source_path, source_hash, filename, title, page_count,
+           parser_version, parser_fingerprint, normalizer_version, created_at, metadata_json,
+           user_metadata_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
+           version = excluded.version,
            source_path = excluded.source_path,
            source_hash = excluded.source_hash,
            filename = excluded.filename,
@@ -485,10 +637,12 @@ export class EvidenceStore {
            parser_fingerprint = excluded.parser_fingerprint,
            normalizer_version = excluded.normalizer_version,
            created_at = excluded.created_at,
-           metadata_json = excluded.metadata_json`,
+           metadata_json = excluded.metadata_json,
+           user_metadata_json = excluded.user_metadata_json`,
       )
       .run(
         doc.id,
+        doc.version,
         doc.sourcePath,
         doc.sourceHash,
         doc.filename,
@@ -499,6 +653,7 @@ export class EvidenceStore {
         doc.normalizerVersion,
         doc.createdAt,
         canonicalJson(doc.metadata),
+        canonicalJson(doc.userMetadata),
       );
   }
 

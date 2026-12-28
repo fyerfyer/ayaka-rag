@@ -8,6 +8,8 @@ export const EMBEDDING_DEFAULTS = {
   timeoutMs: 120_000,
   normalize: true,
   maxInputChars: 12_000,
+  queryPrefix: "",
+  documentPrefix: "",
 } as const;
 
 export const MINERU_DEFAULTS = {

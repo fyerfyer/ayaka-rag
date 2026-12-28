@@ -10,6 +10,7 @@ import {
   StorageError,
   VectorStoreError,
 } from "../errors.js";
+import type { IngestInput } from "../ingestion/inputs.js";
 import { clipText, notifyErrorSafely } from "../logging.js";
 import type { IngestReport, JobProgress } from "../models.js";
 import { CANCEL_REASON_PREFIX, DEFAULT_CANCEL_REASON, INGEST_JOB_NAME } from "./constants.js";
@@ -18,13 +19,14 @@ import { IngestProgressTracker } from "./progress.js";
 
 export interface IngestEngineLike {
   addDocuments(
-    paths: string[],
+    inputs: IngestInput[],
     opts: {
       force?: boolean;
       progress?: (event: import("../models.js").IngestEvent) => void;
       signal?: AbortSignal;
     },
   ): Promise<IngestReport>;
+  cleanupStagedInputs?(inputs: readonly IngestInput[]): void;
 }
 
 export interface ExecuteIngestJobInput {
@@ -135,7 +137,7 @@ export async function executeIngestJob(
   }
 
   try {
-    const report = await input.engine.addDocuments(parsed.data.paths, {
+    const report = await input.engine.addDocuments(parsed.data.entries, {
       force: parsed.data.force,
       signal: input.signal,
       progress: (event) => {

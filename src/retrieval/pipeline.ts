@@ -1,4 +1,10 @@
-import { PROJECTION_CONFIG, PROJECTION_VERSION, RETRIEVAL_POLICY } from "../config/index.js";
+import { isAbortSignalLike } from "../abort-signal.js";
+import {
+  EMBEDDING_DEFAULTS,
+  PROJECTION_CONFIG,
+  PROJECTION_VERSION,
+  RETRIEVAL_POLICY,
+} from "../config/index.js";
 import {
   EmbeddingError,
   IndexNotReadyError,
@@ -7,10 +13,12 @@ import {
   StorageError,
 } from "../errors.js";
 import type { LexicalIndex } from "../indexing/lexical.js";
-import type { VectorQuery, VectorStore } from "../indexing/vectorstores/types.js";
+import type { VectorFilters, VectorQuery, VectorStore } from "../indexing/vectorstores/types.js";
 import { clipText, sanitizeErrorMessage, writeDefaultLog } from "../logging.js";
+import { validateUserMetadata } from "../metadata.js";
 import {
   type Chunk,
+  type ChunkType,
   type Citation,
   type CitationLocator,
   type CitationSource,
@@ -30,14 +38,16 @@ import {
   sha256Hex,
 } from "../models.js";
 import { analyzeQuery } from "../query/rules.js";
+import type { LanguageResource } from "../resources.js";
 import type { EvidenceStore } from "../storage/evidence-store.js";
 import { assertIndexCompatible } from "../storage/index-compat.js";
 import { buildContext } from "./context.js";
+import { matchesChunkFilters } from "./filters.js";
 import { type FusedHit, type RankedItem, reciprocalRankFusion } from "./fusion.js";
 import type { RerankClient } from "./rerank.js";
 
 interface RetrievalEmbedder {
-  embed(texts: string[], options?: { signal?: AbortSignal }): Promise<number[][]>;
+  embedQuery(text: string, options?: { signal?: AbortSignal }): Promise<number[]>;
 }
 
 export interface RetrievalPipelineOptions {
@@ -47,11 +57,16 @@ export interface RetrievalPipelineOptions {
   embedder: RetrievalEmbedder;
   embeddingModel: string;
   embeddingNormalize: boolean;
+  embeddingMaxInputChars?: number;
+  embeddingQueryPrefix?: string;
+  embeddingDocumentPrefix?: string;
   chunkingHash: string;
   defaultTopK: number;
   defaultMaxContextChars: number;
   rerankClient?: RerankClient | null;
   rerankEnabled?: boolean;
+  identifierCues?: LanguageResource["identifierCues"];
+  languageResource?: LanguageResource;
 }
 
 interface ValidatedSearchOptions {
@@ -60,6 +75,7 @@ interface ValidatedSearchOptions {
   filters: SearchFilters | undefined;
   rerank: boolean | undefined;
   onTrace: ((event: SearchTraceEvent) => void) | undefined;
+  signal: AbortSignal | undefined;
 }
 
 interface RerankResolution {
@@ -67,7 +83,20 @@ interface RerankResolution {
   skipCode: "not_configured" | "disabled" | "no_candidates";
 }
 
-const KNOWN_FILTER_KEYS = new Set(["documentIds", "pages", "chunkTypes", "excludeChunkTypes"]);
+const KNOWN_FILTER_KEYS = new Set([
+  "documentIds",
+  "pages",
+  "chunkTypes",
+  "excludeChunkTypes",
+  "metadata",
+]);
+const KNOWN_CHUNK_TYPES: ReadonlySet<string> = new Set<ChunkType>([
+  "text",
+  "table_row",
+  "table_cell",
+  "table_schema",
+  "image",
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -79,6 +108,25 @@ function validateStringArray(raw: unknown, label: string): string[] | undefined 
     throw new InvalidArgumentError(`filters.${label} must be an array of strings`);
   }
   return [...(raw as string[])];
+}
+
+function validateChunkTypeArray(raw: unknown, label: string): ChunkType[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new InvalidArgumentError(
+      `filters.${label} must be an array of known chunk types (text, table_row, table_cell, table_schema, image)`,
+    );
+  }
+  const values: ChunkType[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !KNOWN_CHUNK_TYPES.has(item)) {
+      throw new InvalidArgumentError(
+        `filters.${label} must contain only known chunk types (text, table_row, table_cell, table_schema, image)`,
+      );
+    }
+    values.push(item as ChunkType);
+  }
+  return values;
 }
 
 function validateFilters(value: unknown): SearchFilters | undefined {
@@ -94,9 +142,9 @@ function validateFilters(value: unknown): SearchFilters | undefined {
   const filters: SearchFilters = {};
   const documentIds = validateStringArray(value.documentIds, "documentIds");
   if (documentIds !== undefined) filters.documentIds = documentIds;
-  const chunkTypes = validateStringArray(value.chunkTypes, "chunkTypes");
+  const chunkTypes = validateChunkTypeArray(value.chunkTypes, "chunkTypes");
   if (chunkTypes !== undefined) filters.chunkTypes = chunkTypes;
-  const excludeChunkTypes = validateStringArray(value.excludeChunkTypes, "excludeChunkTypes");
+  const excludeChunkTypes = validateChunkTypeArray(value.excludeChunkTypes, "excludeChunkTypes");
   if (excludeChunkTypes !== undefined) filters.excludeChunkTypes = excludeChunkTypes;
 
   const rawPages = value.pages;
@@ -109,7 +157,27 @@ function validateFilters(value: unknown): SearchFilters | undefined {
     }
     filters.pages = [...(rawPages as number[])];
   }
+  if (value.metadata !== undefined) {
+    filters.metadata = validateUserMetadata(value.metadata, {
+      allowEmpty: false,
+      label: "filters.metadata",
+    });
+  }
   return filters;
+}
+
+function toVectorFilters(
+  filters: SearchFilters,
+  effectiveDocumentIds: string[] | undefined,
+): VectorFilters {
+  const vectorFilters: VectorFilters = {};
+  if (effectiveDocumentIds !== undefined) vectorFilters.documentIds = [...effectiveDocumentIds];
+  if (filters.pages !== undefined) vectorFilters.pages = [...filters.pages];
+  if (filters.chunkTypes !== undefined) vectorFilters.chunkTypes = [...filters.chunkTypes];
+  if (filters.excludeChunkTypes !== undefined) {
+    vectorFilters.excludeChunkTypes = [...filters.excludeChunkTypes];
+  }
+  return vectorFilters;
 }
 
 function validateSearchOptions(
@@ -135,6 +203,9 @@ function validateSearchOptions(
   if (options?.onTrace !== undefined && typeof options.onTrace !== "function") {
     throw new InvalidArgumentError("onTrace must be a function");
   }
+  if (options?.signal !== undefined && !isAbortSignalLike(options.signal)) {
+    throw new InvalidArgumentError("signal must be an AbortSignal");
+  }
   const filters = validateFilters(options?.filters);
   return {
     topK,
@@ -142,23 +213,18 @@ function validateSearchOptions(
     filters,
     rerank: options?.rerank,
     onTrace: options?.onTrace,
+    signal: options?.signal,
   };
 }
 
-function validateEmbeddingResponse(rows: unknown, expectedDimension: number): number[] {
-  if (!Array.isArray(rows) || rows.length !== 1) {
-    throw new EmbeddingError("Embedder must return exactly one embedding vector for the query", {
-      code: "invalid_response",
-    });
-  }
-  const row: unknown = rows[0];
-  if (!Array.isArray(row)) {
+function validateEmbeddingVector(vectorValue: unknown, expectedDimension: number): number[] {
+  if (!Array.isArray(vectorValue)) {
     throw new EmbeddingError("Embedder returned a non-array embedding vector", {
       code: "invalid_response",
     });
   }
   const vector: number[] = [];
-  for (const value of row) {
+  for (const value of vectorValue) {
     if (typeof value !== "number" || !Number.isFinite(value)) {
       throw new EmbeddingError("Embedder returned a non-finite or non-numeric embedding value", {
         code: "invalid_response",
@@ -182,6 +248,64 @@ function pageRange(pageStart: number, pageEnd: number): number[] {
     pages.push(page);
   }
   return pages;
+}
+
+function sameSectionPath(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function isTableProjectionType(chunkType: string): boolean {
+  return chunkType === "table_schema" || chunkType === "table_row" || chunkType === "table_cell";
+}
+
+function neighborMatchesAnchor(anchor: RetrievedChunk, neighbor: Chunk): boolean {
+  if (!sameSectionPath(anchor.sectionPath, neighbor.sectionPath)) return false;
+  if (anchor.chunkType === "text") {
+    return neighbor.chunkType === "text";
+  }
+  if (anchor.chunkType === "image") {
+    return neighbor.chunkType === "image";
+  }
+  if (isTableProjectionType(anchor.chunkType)) {
+    if (neighbor.chunkType !== anchor.chunkType) return false;
+    const anchorTableId = anchor.tableId ?? null;
+    if (typeof anchorTableId !== "string" || anchorTableId.length === 0) return false;
+    return neighbor.tableId === anchorTableId;
+  }
+  return neighbor.chunkType === anchor.chunkType;
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  createError: () => Error,
+): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(createError());
+  return new Promise<T>((resolve, reject) => {
+    function cleanup(): void {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    function onAbort(): void {
+      cleanup();
+      reject(createError());
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
 }
 
 function errorCode(error: unknown): string {
@@ -251,6 +375,7 @@ function toEvidenceItem(
     uri: document.sourcePath,
     filename: document.filename,
     contentHash: document.sourceHash,
+    version: document.version,
   };
   if (document.parserVersion) {
     source.parserVersion = document.parserVersion;
@@ -294,11 +419,15 @@ function toEvidenceItem(
     scores,
   };
   if (relation !== undefined) item.relation = relation;
+  if (chunk.metadata.truncated === true || chunk.metadata.truncatedBinding === true) {
+    item.truncated = true;
+  }
   return item;
 }
 
 export class RetrievalPipeline {
   private readonly options: RetrievalPipelineOptions;
+  private verifiedIndexVersion: string | null = null;
 
   constructor(options: RetrievalPipelineOptions) {
     this.options = options;
@@ -312,7 +441,7 @@ export class RetrievalPipeline {
     if (trimmed.length === 0) {
       throw new InvalidArgumentError("query must not be empty");
     }
-    const { topK, maxContextChars, filters, rerank, onTrace } = validateSearchOptions(
+    const { topK, maxContextChars, filters, rerank, onTrace, signal } = validateSearchOptions(
       options,
       this.options.defaultTopK,
       this.options.defaultMaxContextChars,
@@ -366,8 +495,7 @@ export class RetrievalPipeline {
     }
     emitTrace("index_check", "ok", indexStart);
 
-    const allowedIds = filters !== undefined ? this.options.store.filterChunkIds(filters) : null;
-    if (allowedIds !== null && allowedIds.size === 0) {
+    const emptyFiltersResult = (): SearchResult => {
       emitTrace("embed", "skipped", startTrace(), { code: "empty_filters" });
       emitTrace("lexical", "skipped", startTrace(), { code: "empty_filters" });
       emitTrace("dense", "skipped", startTrace(), { code: "empty_filters" });
@@ -381,9 +509,31 @@ export class RetrievalPipeline {
         hits: [],
         context: [],
       };
+    };
+
+    let metadataDocumentIds: ReadonlySet<string> | undefined;
+    let effectiveDocumentIds: string[] | undefined = filters?.documentIds;
+    if (filters?.metadata !== undefined) {
+      const matchedIds = this.options.store.getDocumentIdsByMetadata(filters.metadata);
+      if (matchedIds.length === 0) return emptyFiltersResult();
+      const matchedSet = new Set(matchedIds);
+      metadataDocumentIds = matchedSet;
+      effectiveDocumentIds =
+        filters.documentIds === undefined
+          ? matchedIds
+          : filters.documentIds.filter((documentId) => matchedSet.has(documentId));
+      if (effectiveDocumentIds.length === 0) return emptyFiltersResult();
+    }
+    if (filters !== undefined && !this.options.store.hasChunksMatchingFilters(filters)) {
+      return emptyFiltersResult();
     }
 
-    const plan = analyzeQuery(trimmed);
+    const identifierCues =
+      this.options.identifierCues ?? this.options.languageResource?.identifierCues;
+    const plan = analyzeQuery(
+      trimmed,
+      identifierCues === undefined ? undefined : { cues: identifierCues },
+    );
     const rerankClient = this.options.rerankClient ?? null;
     const channelTopK =
       rerankResolution.enabled && rerankClient !== null
@@ -391,7 +541,10 @@ export class RetrievalPipeline {
         : Math.max(RETRIEVAL_POLICY.channelTopKFloor, topK);
     // Start the embedding network request before doing independent local lexical work.
     const embedStart = startTrace();
-    const embeddingPromise = this.options.embedder.embed([trimmed]);
+    const embeddingPromise =
+      signal === undefined
+        ? this.options.embedder.embedQuery(trimmed)
+        : this.options.embedder.embedQuery(trimmed, { signal });
     // Local synchronous work below may throw before awaiting; mark the promise as handled so a
     // later rejection cannot surface as an unhandled rejection.
     embeddingPromise.catch(() => {});
@@ -399,12 +552,14 @@ export class RetrievalPipeline {
     let lexicalHits: RankedItem[];
     let exactHits: RankedItem[];
     try {
-      lexicalHits = this.options.lexical.search(trimmed, channelTopK, {
-        allowedIds: allowedIds ?? undefined,
-      });
+      lexicalHits = this.options.lexical.search(
+        trimmed,
+        channelTopK,
+        filters === undefined ? undefined : { filters },
+      );
       exactHits =
         plan.useExactChannel && plan.exactTerms.length > 0
-          ? this.searchExact(plan.exactTerms, allowedIds)
+          ? this.searchExact(plan.exactTerms, filters)
           : [];
       emitTrace("lexical", "ok", lexicalStart, { candidates: lexicalHits.length });
     } catch (error) {
@@ -414,8 +569,14 @@ export class RetrievalPipeline {
 
     let queryVector: number[];
     try {
-      const embeddingRows = await embeddingPromise;
-      queryVector = validateEmbeddingResponse(embeddingRows, manifest.embedding.dimension);
+      const embeddingVector = await raceWithAbort(embeddingPromise, signal, () => {
+        return new EmbeddingError("embedding request aborted", {
+          code: "aborted",
+          retryable: false,
+          cause: signal?.reason,
+        });
+      });
+      queryVector = validateEmbeddingVector(embeddingVector, manifest.embedding.dimension);
     } catch (error) {
       emitTrace("embed", "error", embedStart, { code: errorCode(error) });
       throw error;
@@ -424,7 +585,7 @@ export class RetrievalPipeline {
 
     const denseQuery: VectorQuery = { vector: queryVector, topK: channelTopK };
     if (filters !== undefined) {
-      denseQuery.filters = filters;
+      denseQuery.filters = toVectorFilters(filters, effectiveDocumentIds);
     }
     const denseStart = startTrace();
     let denseHits: RankedItem[];
@@ -500,7 +661,20 @@ export class RetrievalPipeline {
             .slice(0, rerankClient.maxTextChars);
         });
         try {
-          const result = await rerankClient.rerank(trimmed, texts);
+          const rerankPromise = rerankClient.rerank(
+            trimmed,
+            texts,
+            signal === undefined ? undefined : { signal },
+          );
+          rerankPromise.catch(() => {});
+          const result = await raceWithAbort(rerankPromise, signal, () => {
+            return new RerankError("rerank request aborted", {
+              code: "aborted",
+              retryable: false,
+              attempts: 1,
+              cause: signal?.reason,
+            });
+          });
           const seen = new Set<number>();
           const reorderedPool: RetrievedChunk[] = [];
           for (const hit of result.hits) {
@@ -568,8 +742,9 @@ export class RetrievalPipeline {
       }).context;
       const neighbors = this.collectNeighbors(
         baseContext,
-        allowedIds,
+        filters,
         new Set(hitsRetrieved.map((hit) => hit.chunkId)),
+        metadataDocumentIds,
       );
       const contextRetrieved = buildContext([...hitsRetrieved, ...neighbors], {
         maxChunks: RETRIEVAL_POLICY.contextMaxChunks,
@@ -640,8 +815,9 @@ export class RetrievalPipeline {
 
   private collectNeighbors(
     anchors: RetrievedChunk[],
-    allowedIds: ReadonlySet<string> | null,
+    filters: SearchFilters | undefined,
     excludedIds: ReadonlySet<string>,
+    metadataDocumentIds?: ReadonlySet<string>,
   ): RetrievedChunk[] {
     if (anchors.length === 0) return [];
     const neighbors: RetrievedChunk[] = [];
@@ -654,24 +830,22 @@ export class RetrievalPipeline {
       const rowIndex = anchor.rowIndex ?? null;
       let adjacent: Chunk[];
       let kind: EvidenceRelation["kind"];
-      if (
-        anchor.chunkType === "table_row" &&
-        typeof tableId === "string" &&
-        tableId.length > 0 &&
-        typeof rowIndex === "number"
-      ) {
-        adjacent = this.options.store.getTableRowChunks(
-          tableId,
-          rowIndex,
-          RETRIEVAL_POLICY.neighborWindow,
-        );
-        kind = "neighbor_table_row";
+      if (anchor.chunkType === "table_row") {
+        if (typeof tableId === "string" && tableId.length > 0 && typeof rowIndex === "number") {
+          adjacent = this.options.store.getTableRowChunks(
+            tableId,
+            rowIndex,
+            RETRIEVAL_POLICY.neighborWindow,
+          );
+          kind = "neighbor_table_row";
+        } else {
+          adjacent = [];
+          kind = "neighbor_chunk";
+        }
       } else {
-        adjacent = this.options.store.getAdjacentChunks(
-          anchor.documentId,
-          chunkIndex,
-          RETRIEVAL_POLICY.neighborWindow,
-        );
+        adjacent = this.options.store
+          .getAdjacentChunks(anchor.documentId, chunkIndex, RETRIEVAL_POLICY.neighborWindow)
+          .filter((chunk) => neighborMatchesAnchor(anchor, chunk));
         kind = "neighbor_chunk";
       }
       let perAnchor = 0;
@@ -682,7 +856,7 @@ export class RetrievalPipeline {
         )
           break;
         if (seen.has(chunk.id)) continue;
-        if (allowedIds !== null && !allowedIds.has(chunk.id)) continue;
+        if (!matchesChunkFilters(chunk, filters, metadataDocumentIds)) continue;
         if (chunk.text.trim().length === 0) continue;
         seen.add(chunk.id);
         neighbors.push({
@@ -722,10 +896,15 @@ export class RetrievalPipeline {
     const { store, lexical, vectorStore } = this.options;
     const manifest = store.getManifest();
     if (manifest === null) {
+      this.verifiedIndexVersion = null;
       throw new IndexNotReadyError("Index manifest is missing; ingest documents before searching", {
         code: "index_missing",
       });
     }
+    if (this.verifiedIndexVersion === manifest.indexVersion) {
+      return manifest;
+    }
+    this.verifiedIndexVersion = null;
     const counts = store.counts();
     if (counts.chunks === 0) {
       throw new IndexNotReadyError("Index contains no chunks; ingest documents before searching", {
@@ -753,6 +932,11 @@ export class RetrievalPipeline {
     assertIndexCompatible(manifest, {
       embeddingModel: this.options.embeddingModel,
       embeddingNormalize: this.options.embeddingNormalize,
+      embeddingMaxInputChars:
+        this.options.embeddingMaxInputChars ?? EMBEDDING_DEFAULTS.maxInputChars,
+      embeddingQueryPrefix: this.options.embeddingQueryPrefix ?? EMBEDDING_DEFAULTS.queryPrefix,
+      embeddingDocumentPrefix:
+        this.options.embeddingDocumentPrefix ?? EMBEDDING_DEFAULTS.documentPrefix,
       requirePositiveDimension: true,
       chunkingHash: this.options.chunkingHash,
       projectionVersion: PROJECTION_VERSION,
@@ -781,15 +965,18 @@ export class RetrievalPipeline {
         { code: "vector_count_mismatch" },
       );
     }
+    this.verifiedIndexVersion = manifest.indexVersion;
     return manifest;
   }
 
-  private searchExact(terms: string[], allowedIds: ReadonlySet<string> | null): RankedItem[] {
+  private searchExact(terms: string[], filters: SearchFilters | undefined): RankedItem[] {
     const byChunkId = new Map<string, RankedItem>();
     for (const term of terms) {
-      const hits = this.options.lexical.searchPhrase(term, 20, {
-        allowedIds: allowedIds ?? undefined,
-      });
+      const hits = this.options.lexical.searchPhrase(
+        term,
+        20,
+        filters === undefined ? undefined : { filters },
+      );
       for (const hit of hits) {
         const existing = byChunkId.get(hit.chunkId);
         if (existing === undefined) {

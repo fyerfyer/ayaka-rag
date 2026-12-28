@@ -1,5 +1,9 @@
 import { InvalidArgumentError } from "../errors.js";
-import { type ExactIdentifierMatch, extractExactIdentifierMatches } from "../text/identifiers.js";
+import {
+  type ExactIdentifierMatch,
+  extractExactIdentifierMatches,
+  type IdentifierCues,
+} from "../text/identifiers.js";
 
 interface QueryPlan {
   queryType: "semantic" | "exact_identifier";
@@ -10,6 +14,7 @@ interface QueryPlan {
 
 interface QueryAnalysisOptions {
   maxExactTerms?: number;
+  cues?: IdentifierCues;
 }
 
 const DEFAULT_MAX_EXACT_TERMS = 4;
@@ -30,6 +35,7 @@ export function analyzeQuery(query: string, options?: QueryAnalysisOptions): Que
 
   const allMatches = extractExactIdentifierMatches(trimmed, {
     maxTerms: Number.MAX_SAFE_INTEGER,
+    ...(options?.cues === undefined ? {} : { cues: options.cues }),
   });
   const exactTerms = allMatches
     .slice(0, maxExactTerms)

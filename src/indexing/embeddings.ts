@@ -91,7 +91,35 @@ export class EmbeddingClient {
     this.maxTimeout = options.retry?.maxTimeout ?? DEFAULT_MAX_TIMEOUT_MS;
   }
 
+  async embedQuery(text: string, options: { signal?: AbortSignal } = {}): Promise<number[]> {
+    const vectors = await this.embedRequest([text], this.config.queryPrefix, options);
+    const vector = vectors[0];
+    if (vector === undefined) {
+      throw new EmbeddingError("embedding response returned no vector for the query", {
+        code: "invalid_response",
+        retryable: false,
+      });
+    }
+    return vector;
+  }
+
+  async embedDocuments(
+    texts: string[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<number[][]> {
+    return await this.embedRequest(texts, this.config.documentPrefix, options);
+  }
+
+  // Compatibility alias: `embed` keeps document semantics.
   async embed(texts: string[], options: { signal?: AbortSignal } = {}): Promise<number[][]> {
+    return await this.embedDocuments(texts, options);
+  }
+
+  private async embedRequest(
+    texts: string[],
+    prefix: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<number[][]> {
     if (texts.length === 0) return [];
     const signal = options.signal;
     if (signal?.aborted) {
@@ -101,10 +129,12 @@ export class EmbeddingClient {
         cause: abortReason(signal),
       });
     }
-    const truncated = texts.map((text) => text.slice(0, this.config.maxInputChars));
+    // Truncate the original text first, then prepend the prefix; the prefix is not
+    // counted against maxInputChars so chunk text truncation semantics stay stable.
+    const prepared = texts.map((text) => `${prefix}${text.slice(0, this.config.maxInputChars)}`);
     const vectors: number[][] = [];
-    for (let offset = 0; offset < truncated.length; offset += this.config.batchSize) {
-      const batch = truncated.slice(offset, offset + this.config.batchSize);
+    for (let offset = 0; offset < prepared.length; offset += this.config.batchSize) {
+      const batch = prepared.slice(offset, offset + this.config.batchSize);
       const batchVectors = await this.embedBatch(batch, signal);
       vectors.push(...batchVectors);
     }
