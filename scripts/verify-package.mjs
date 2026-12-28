@@ -69,6 +69,8 @@ try {
   assert.equal(typeof mod.IngestLockedError, "function");
   assert.equal(typeof mod.IngestCancelledError, "function");
   assert.equal(typeof mod.RagLockedError, "function");
+  assert.equal(typeof mod.RerankError, "function");
+  assert.equal(mod.CONTRACT_VERSION, "2");
   assert.equal(typeof mod.JobHandle, "function");
   assert.equal(typeof mod.Rag.open, "function");
   for (const method of ["submitDocuments", "search", "status", "close"]) {
@@ -82,6 +84,9 @@ try {
     "RedisConfigInput",
     "StartWorkerOptions",
     "WorkerHandle",
+    "RerankClient",
+    "asTool",
+    "ask",
   ]) {
     assert.equal(forbidden in mod, false, `package must not export ${forbidden}`);
   }

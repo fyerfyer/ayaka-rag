@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import pMap from "p-map";
+import { CHUNKING_CONFIG, PROJECTION_CONFIG, PROJECTION_VERSION } from "../config/index.js";
 import {
   EmbeddingError,
   IngestCancelledError,
@@ -7,7 +8,7 @@ import {
   ParserError,
   VectorStoreError,
 } from "../errors.js";
-import { CHUNKING_CONFIG, chunkBlocks, getChunkingHash } from "../indexing/chunking.js";
+import { buildDocumentChunks, getChunkingHash } from "../indexing/chunking.js";
 import type { VectorRecord, VectorStore } from "../indexing/vectorstores/types.js";
 import { errorMessage } from "../logging.js";
 import {
@@ -311,10 +312,13 @@ export class IngestionEngine {
     const { bytes, sourceHash, documentId, fingerprint, parseResult } = outcome;
     const filename = ref.filename;
     throwIfCancelled();
-    const chunks = chunkBlocks({
+    const chunks = buildDocumentChunks({
       documentId,
       blocks: parseResult.blocks,
+      tables: parseResult.tables,
+      cells: parseResult.cells,
       documentTitle: parseResult.title,
+      imageAssets: parseResult.imageAssets,
     });
     this.options.artifacts.saveSource(documentId, filename, bytes);
     const document = buildDocument({ documentId, ref, sourceHash, fingerprint, parseResult });
@@ -343,6 +347,7 @@ export class IngestionEngine {
           name: this.options.vectorStore.name,
           collection: this.options.vectorStore.collection,
         },
+        projections: PROJECTION_CONFIG,
       });
       await this.cleanupOldChunks(documentId, commit.oldChunks, new Map());
       emit({ type: "file", path: ref.path, status: "skipped", documentId });
@@ -394,6 +399,8 @@ export class IngestionEngine {
               embeddingDimension: dimension,
               requirePositiveDimension: true,
               chunkingHash: getChunkingHash(),
+              projectionVersion: PROJECTION_VERSION,
+              projections: PROJECTION_CONFIG,
               vectorStore: {
                 name: this.options.vectorStore.name,
                 collection: this.options.vectorStore.collection,
@@ -472,6 +479,7 @@ export class IngestionEngine {
           name: this.options.vectorStore.name,
           collection: this.options.vectorStore.collection,
         },
+        projections: PROJECTION_CONFIG,
       });
     } catch (error) {
       const seen = new Set<string>();
@@ -532,6 +540,8 @@ export class IngestionEngine {
       embeddingModel: this.options.embeddingModel,
       embeddingNormalize: this.options.embeddingNormalize,
       chunkingHash: getChunkingHash(),
+      projectionVersion: PROJECTION_VERSION,
+      projections: PROJECTION_CONFIG,
       vectorStore: {
         name: this.options.vectorStore.name,
         collection: this.options.vectorStore.collection,

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { PROJECTION_CONFIG } from "../../src/config/index.js";
 import {
   EmbeddingError,
   IndexNotReadyError,
@@ -59,7 +60,7 @@ function makeDocument(
     pageCount: 3,
     parserVersion: "mineru-2026",
     parserFingerprint: "fingerprint-1",
-    normalizerVersion: "slice1a-1",
+    normalizerVersion: "2",
     createdAt: "2026-12-24T00:00:00Z",
     metadata: {},
     ...overrides,
@@ -192,6 +193,7 @@ describe("RetrievalPipeline", () => {
       chunkingHash: "chunking-hash",
       embedding: { model: "embed-model", normalize: true, dimension: embedder.dimension },
       vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
+      projections: PROJECTION_CONFIG,
     });
   }
 
@@ -261,7 +263,7 @@ describe("RetrievalPipeline", () => {
       "indexVersion",
       "query",
     ]);
-    expect(result.contractVersion).toBe("1");
+    expect(result.contractVersion).toBe("2");
     expect(result.query).toBe("alpha");
     expect(result.indexVersion).toBe(manifest.indexVersion);
     expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([
@@ -580,27 +582,27 @@ describe("RetrievalPipeline", () => {
     });
     const tableChunk = makeChunk(mixedDoc.id, 1, "Alpha table chunk.", {
       embeddingText: "alpha",
-      chunkType: "table" as unknown as Chunk["chunkType"],
+      chunkType: "table_row" as unknown as Chunk["chunkType"],
     });
     await commitDoc(mixedDoc, [textChunk, tableChunk]);
     vectorStore.resetCalls();
     embedder.resetCalls();
 
     const onlyTable = await pipeline.search("alpha", {
-      filters: { chunkTypes: ["table"] },
+      filters: { chunkTypes: ["table_row"] },
     });
     expect(onlyTable.hits.map((hit) => hit.citation.chunkId)).toEqual([tableChunk.id]);
-    expect(onlyTable.hits[0]?.chunkType).toBe("table");
-    expect(vectorStore.calls.search[0]?.filters).toEqual({ chunkTypes: ["table"] });
+    expect(onlyTable.hits[0]?.chunkType).toBe("table_row");
+    expect(vectorStore.calls.search[0]?.filters).toEqual({ chunkTypes: ["table_row"] });
 
     vectorStore.resetCalls();
     embedder.resetCalls();
     const withoutTable = await pipeline.search("alpha", {
-      filters: { excludeChunkTypes: ["table"] },
+      filters: { excludeChunkTypes: ["table_row"] },
     });
     expect(withoutTable.hits.map((hit) => hit.citation.chunkId)).not.toContain(tableChunk.id);
     expect(withoutTable.hits.map((hit) => hit.citation.chunkId)).toContain(textChunk.id);
-    expect(vectorStore.calls.search[0]?.filters).toEqual({ excludeChunkTypes: ["table"] });
+    expect(vectorStore.calls.search[0]?.filters).toEqual({ excludeChunkTypes: ["table_row"] });
   });
 
   it("returns empty hits/context with indexVersion when filters match nothing, without embedding", async () => {
@@ -612,7 +614,7 @@ describe("RetrievalPipeline", () => {
       filters: { documentIds: ["doc-missing"] },
     });
     expect(result).toEqual({
-      contractVersion: "1",
+      contractVersion: "2",
       query: "alpha",
       indexVersion: manifest.indexVersion,
       hits: [],

@@ -43,7 +43,10 @@ function cloneChunk(chunk: RetrievedChunk, text: string, truncated: boolean): Re
     tableIds: [...chunk.tableIds],
     cellIds: [...chunk.cellIds],
     headerPath: [...chunk.headerPath],
-    scores: { channels: { ...chunk.scores.channels } },
+    scores:
+      chunk.scores.rerank === undefined
+        ? { channels: { ...chunk.scores.channels } }
+        : { channels: { ...chunk.scores.channels }, rerank: chunk.scores.rerank },
     metadata: truncated ? { ...chunk.metadata, truncated: true } : { ...chunk.metadata },
   };
 }

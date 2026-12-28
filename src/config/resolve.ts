@@ -1,202 +1,18 @@
-import { z } from "zod";
-import { ConfigError } from "./errors.js";
-import type { VectorStore } from "./indexing/vectorstores/types.js";
-import type { Parser } from "./ingestion/parsers/types.js";
-import type { LanguageCode } from "./resources.js";
-
-export interface EmbeddingConfigInput {
-  endpoint: string;
-  model: string;
-  apiKey?: string;
-  apiKeyEnv?: string;
-  batchSize?: number;
-  timeoutMs?: number;
-  normalize?: boolean;
-  maxInputChars?: number;
-}
-
-export interface MineruConfigInput {
-  baseUrl: string;
-  tier?: "flash" | "basic" | "standard" | "advanced";
-  ocrMode?: "auto" | "txt" | "ocr";
-  pageRange?: string;
-  outputFormats?: string[];
-  pollIntervalMs?: number;
-  timeoutMs?: number;
-  requestTimeoutMs?: number;
-  version?: string;
-}
-
-export interface QdrantConfigInput {
-  url: string;
-  collection?: string;
-  apiKey?: string;
-  apiKeyEnv?: string;
-  timeoutMs?: number;
-}
-
-export interface RagConfig {
-  dataDir: string;
-  language?: LanguageCode;
-  embedding: EmbeddingConfigInput;
-  mineru?: MineruConfigInput;
-  qdrant?: QdrantConfigInput;
-  retrieval?: { topK?: number; maxContextChars?: number };
-  ingest?: { parseConcurrency?: number; upsertBatchSize?: number };
-}
-
-export interface RagDependencies {
-  parser?: Parser;
-  vectorStore?: VectorStore;
-}
-
-export interface ResolvedEmbeddingConfig {
-  endpoint: string;
-  model: string;
-  apiKey?: string;
-  batchSize: number;
-  timeoutMs: number;
-  normalize: boolean;
-  maxInputChars: number;
-}
-
-export interface ResolvedMineruConfig {
-  baseUrl: string;
-  tier: "flash" | "basic" | "standard" | "advanced";
-  ocrMode: "auto" | "txt" | "ocr";
-  pageRange: string;
-  outputFormats: string[];
-  pollIntervalMs: number;
-  timeoutMs: number;
-  requestTimeoutMs: number;
-  version: string;
-}
-
-export interface ResolvedQdrantConfig {
-  url: string;
-  collection: string;
-  apiKey?: string;
-  timeoutMs: number;
-}
-
-export interface ResolvedQueueConfig {
-  attempts: number;
-  backoffDelayMs: number;
-  lockDurationMs: number;
-  stalledIntervalMs: number;
-  maxStalledCount: number;
-  keepCompleted: number;
-  keepFailed: number;
-  pollIntervalMs: number;
-  cancelPollIntervalMs: number;
-}
-
-export interface ResolvedConfig {
-  dataDir: string;
-  language: LanguageCode;
-  embedding: ResolvedEmbeddingConfig;
-  parser: Parser | null;
-  mineru: ResolvedMineruConfig | null;
-  vectorStore: VectorStore | null;
-  qdrant: ResolvedQdrantConfig | null;
-  retrieval: { topK: number; maxContextChars: number };
-  ingest: { parseConcurrency: number; upsertBatchSize: number };
-  queue: ResolvedQueueConfig;
-}
-
-const DEFAULT_QUEUE_CONFIG: Readonly<ResolvedQueueConfig> = {
-  attempts: 3,
-  backoffDelayMs: 1000,
-  lockDurationMs: 30_000,
-  stalledIntervalMs: 30_000,
-  maxStalledCount: 1,
-  keepCompleted: 1000,
-  keepFailed: 1000,
-  pollIntervalMs: 500,
-  cancelPollIntervalMs: 500,
-};
-
-function resolveQueueConfig(overrides: Partial<ResolvedQueueConfig> = {}): ResolvedQueueConfig {
-  return { ...DEFAULT_QUEUE_CONFIG, ...overrides };
-}
-
-const SecretFields = {
-  apiKey: z.string().min(1).optional(),
-  apiKeyEnv: z.string().min(1).optional(),
-};
-
-const EmbeddingSchema = z
-  .object({
-    endpoint: z.string().trim().min(1),
-    model: z.string().trim().min(1),
-    ...SecretFields,
-    batchSize: z.number().int().min(1).default(8),
-    timeoutMs: z.number().int().min(1).default(120_000),
-    normalize: z.boolean().default(true),
-    maxInputChars: z.number().int().min(1).default(12_000),
-  })
-  .strict();
-
-const MineruSchema = z
-  .object({
-    baseUrl: z.string().trim().min(1),
-    tier: z.enum(["flash", "basic", "standard", "advanced"]).default("standard"),
-    ocrMode: z.enum(["auto", "txt", "ocr"]).default("auto"),
-    pageRange: z.string().default(""),
-    outputFormats: z
-      .array(z.string().min(1))
-      .min(1)
-      .default(["markdown", "structured_content", "middle_json"]),
-    pollIntervalMs: z.number().int().min(0).default(2_000),
-    timeoutMs: z.number().int().min(1).default(1_800_000),
-    requestTimeoutMs: z.number().int().min(1).default(120_000),
-    version: z.string().min(1).default("auto"),
-  })
-  .strict();
-
-const QdrantSchema = z
-  .object({
-    url: z.string().trim().min(1),
-    collection: z.string().trim().min(1).default("ayaka_chunks"),
-    ...SecretFields,
-    timeoutMs: z.number().int().min(1).default(30_000),
-  })
-  .strict();
-
-const RetrievalSchema = z
-  .object({
-    topK: z.number().int().min(1).max(100).default(10),
-    maxContextChars: z.number().int().min(1).default(14_000),
-  })
-  .strict();
-
-const IngestSchema = z
-  .object({
-    parseConcurrency: z.number().int().min(1).default(2),
-    upsertBatchSize: z.number().int().min(1).default(256),
-  })
-  .strict();
-
-const RawConfigSchema = z
-  .object({
-    dataDir: z.string().trim().min(1),
-    language: z.enum(["en", "zh"]).default("en"),
-    embedding: EmbeddingSchema,
-    mineru: MineruSchema.optional(),
-    qdrant: QdrantSchema.optional(),
-    retrieval: RetrievalSchema.optional(),
-    ingest: IngestSchema.optional(),
-  })
-  .strict();
-
-function formatIssues(error: z.ZodError): string {
-  return error.issues
-    .map((issue) => {
-      const field = issue.path.length > 0 ? issue.path.join(".") : "(root)";
-      return `${field}: ${issue.message}`;
-    })
-    .join("; ");
-}
+import { ConfigError } from "../errors.js";
+import type { VectorStore } from "../indexing/vectorstores/types.js";
+import type { Parser } from "../ingestion/parsers/types.js";
+import { INGEST_DEFAULTS, RETRIEVAL_DEFAULTS, resolveQueueConfig } from "./defaults.js";
+import { formatIssues, RawConfigSchema } from "./schemas.js";
+import type {
+  RagConfig,
+  RagDependencies,
+  ResolvedConfig,
+  ResolvedEmbeddingConfig,
+  ResolvedMineruConfig,
+  ResolvedQdrantConfig,
+  ResolvedQueueConfig,
+  ResolvedRerankConfig,
+} from "./types.js";
 
 function resolveSecret(
   apiKey: string | undefined,
@@ -222,26 +38,30 @@ function resolveSecret(
   return apiKey;
 }
 
-function validateEmbeddingEndpoint(value: string): string {
+function validateHttpEndpoint(value: string, label: string): string {
   let parsed: URL;
   try {
     parsed = new URL(value);
   } catch (error) {
     throw new ConfigError(
-      `embedding.endpoint must be a valid http(s) URL (received ${JSON.stringify(value)})`,
+      `${label} must be a valid http(s) URL (received ${JSON.stringify(value)})`,
       { code: "invalid_config", cause: error },
     );
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new ConfigError(
-      `embedding.endpoint must use http or https protocol (received ${JSON.stringify(parsed.protocol)})`,
+      `${label} must use http or https protocol (received ${JSON.stringify(parsed.protocol)})`,
       { code: "invalid_config" },
     );
   }
   if (parsed.hostname.length === 0) {
-    throw new ConfigError("embedding.endpoint must include a hostname", { code: "invalid_config" });
+    throw new ConfigError(`${label} must include a hostname`, { code: "invalid_config" });
   }
   return value;
+}
+
+function validateEmbeddingEndpoint(value: string): string {
+  return validateHttpEndpoint(value, "embedding.endpoint");
 }
 
 function isParser(value: unknown): value is Parser {
@@ -376,6 +196,27 @@ export function resolveConfig(
     };
   }
 
+  let rerank: ResolvedRerankConfig | null = null;
+  if (raw.rerank !== undefined) {
+    const rerankApiKey = resolveSecret(raw.rerank.apiKey, raw.rerank.apiKeyEnv, env, "rerank");
+    const endpoint = validateHttpEndpoint(raw.rerank.endpoint, "rerank.endpoint");
+    rerank = {
+      endpoint,
+      ...(rerankApiKey === undefined ? {} : { apiKey: rerankApiKey }),
+      timeoutMs: raw.rerank.timeoutMs,
+      maxCandidates: raw.rerank.maxCandidates,
+      maxTextChars: raw.rerank.maxTextChars,
+    };
+  }
+  const requestedRerank = raw.retrieval?.rerank;
+  if (requestedRerank === true && rerank === null) {
+    throw new ConfigError(
+      "retrieval.rerank=true requires a rerank configuration with a valid endpoint",
+      { code: "invalid_config" },
+    );
+  }
+  const rerankEnabled = rerank !== null && (requestedRerank ?? true);
+
   return {
     dataDir: raw.dataDir,
     language: raw.language,
@@ -384,8 +225,13 @@ export function resolveConfig(
     mineru,
     vectorStore,
     qdrant,
-    retrieval: raw.retrieval ?? { topK: 10, maxContextChars: 14_000 },
-    ingest: raw.ingest ?? { parseConcurrency: 2, upsertBatchSize: 256 },
+    rerank,
+    retrieval: {
+      topK: raw.retrieval?.topK ?? RETRIEVAL_DEFAULTS.topK,
+      maxContextChars: raw.retrieval?.maxContextChars ?? RETRIEVAL_DEFAULTS.maxContextChars,
+      rerank: rerankEnabled,
+    },
+    ingest: raw.ingest ?? { ...INGEST_DEFAULTS },
     queue: resolveQueueConfig(queueOverrides),
   };
 }

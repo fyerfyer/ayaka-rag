@@ -1,5 +1,5 @@
 import pRetry from "p-retry";
-import type { ResolvedEmbeddingConfig } from "../config.js";
+import type { ResolvedEmbeddingConfig } from "../config/index.js";
 import { EmbeddingError } from "../errors.js";
 import { clipText, redactSecrets } from "../logging.js";
 

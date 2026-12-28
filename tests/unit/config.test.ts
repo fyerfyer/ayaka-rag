@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { type RagConfig, type RagDependencies, resolveConfig } from "../../src/config.js";
+import { type RagConfig, type RagDependencies, resolveConfig } from "../../src/config/index.js";
 import { ConfigError } from "../../src/errors.js";
 import type { VectorStore } from "../../src/indexing/vectorstores/types.js";
 import type { Parser } from "../../src/ingestion/parsers/types.js";
@@ -66,7 +66,8 @@ describe("resolveConfig", () => {
       collection: "ayaka_chunks",
       timeoutMs: 30_000,
     });
-    expect(resolved.retrieval).toEqual({ topK: 10, maxContextChars: 14_000 });
+    expect(resolved.rerank).toBeNull();
+    expect(resolved.retrieval).toEqual({ topK: 10, maxContextChars: 14_000, rerank: false });
     expect(resolved.ingest).toEqual({ parseConcurrency: 2, upsertBatchSize: 256 });
   });
 
@@ -233,6 +234,95 @@ describe("resolveConfig", () => {
     both.embedding.apiKey = "direct";
     both.embedding.apiKeyEnv = "AYAKA_TEST_KEY";
     expect(() => resolveConfig(both, { AYAKA_TEST_KEY: "secret" })).toThrow(ConfigError);
+  });
+
+  it("resolves rerank config, defaults, secret resolution, and retrieval.rerank gating", () => {
+    const resolved = resolveConfig(
+      { ...baseConfig(), rerank: { endpoint: "http://rerank.test/rerank" } },
+      {},
+    );
+    expect(resolved.rerank).toEqual({
+      endpoint: "http://rerank.test/rerank",
+      timeoutMs: 5000,
+      maxCandidates: 30,
+      maxTextChars: 4000,
+    });
+    expect(resolved.retrieval.rerank).toBe(true);
+
+    const explicit = resolveConfig(
+      {
+        ...baseConfig(),
+        rerank: {
+          endpoint: "https://rerank.test/rerank",
+          apiKey: "k",
+          timeoutMs: 100,
+          maxCandidates: 5,
+          maxTextChars: 50,
+        },
+        retrieval: { topK: 3, maxContextChars: 100, rerank: false },
+      },
+      {},
+    );
+    expect(explicit.rerank).toMatchObject({
+      endpoint: "https://rerank.test/rerank",
+      apiKey: "k",
+      timeoutMs: 100,
+      maxCandidates: 5,
+      maxTextChars: 50,
+    });
+    expect(explicit.retrieval).toEqual({ topK: 3, maxContextChars: 100, rerank: false });
+
+    const withEnv = resolveConfig(
+      {
+        ...baseConfig(),
+        rerank: { endpoint: "http://rerank.test/rerank", apiKeyEnv: "AYAKA_RERANK_KEY" },
+      },
+      { AYAKA_RERANK_KEY: "env-key" },
+    );
+    expect(withEnv.rerank?.apiKey).toBe("env-key");
+
+    for (const endpoint of ["not a url", "ftp://rerank.test/rerank", "file:///tmp/rerank"]) {
+      expect(() => resolveConfig({ ...baseConfig(), rerank: { endpoint } }, {})).toThrow(
+        ConfigError,
+      );
+    }
+    for (const rerank of [
+      { endpoint: "http://rerank.test/rerank", apiKey: "a", apiKeyEnv: "AYAKA_RERANK_KEY" },
+      { endpoint: "http://rerank.test/rerank", timeoutMs: 0 },
+      { endpoint: "http://rerank.test/rerank", maxCandidates: 0 },
+      { endpoint: "http://rerank.test/rerank", maxCandidates: 101 },
+      { endpoint: "http://rerank.test/rerank", maxTextChars: 0 },
+      { endpoint: "http://rerank.test/rerank", unknown: true },
+    ]) {
+      expect(() =>
+        resolveConfig({ ...baseConfig(), rerank } as unknown as RagConfig, {
+          AYAKA_RERANK_KEY: "env",
+        }),
+      ).toThrow(ConfigError);
+    }
+    try {
+      resolveConfig(
+        {
+          ...baseConfig(),
+          rerank: { endpoint: "http://rerank.test/rerank", apiKeyEnv: "AYAKA_RERANK_KEY" },
+        },
+        {},
+      );
+      throw new Error("expected ConfigError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as ConfigError).code).toBe("missing_secret");
+    }
+    try {
+      resolveConfig({ ...baseConfig(), retrieval: { rerank: true } }, {});
+      throw new Error("expected ConfigError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as ConfigError).code).toBe("invalid_config");
+    }
+    expect(
+      resolveConfig({ ...baseConfig(), retrieval: { rerank: false } }, {}).retrieval.rerank,
+    ).toBe(false);
   });
 
   it("rejects invalid values with actionable ConfigError", () => {

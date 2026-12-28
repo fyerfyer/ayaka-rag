@@ -1,0 +1,381 @@
+import { describe, expect, it } from "vitest";
+import { PROJECTION_CONFIG, PROJECTION_VERSION } from "../../src/config/index.js";
+import { buildDocumentChunks } from "../../src/indexing/chunking.js";
+import { buildTableProjectionChunks } from "../../src/indexing/table-projections.js";
+import {
+  type Block,
+  makeBlockId,
+  makeChunkContentHash,
+  makeChunkId,
+  makeTableId,
+  type Table,
+  type TableCell,
+} from "../../src/models.js";
+
+const documentId = "doc-0123456789abcdef";
+const tableId = makeTableId(documentId, 1, 0);
+const tableBlockId = makeBlockId(documentId, 1, 0);
+
+function makeTable(overrides: Partial<Table> = {}): Table {
+  return {
+    id: tableId,
+    blockId: tableBlockId,
+    documentId,
+    pageIndex: 1,
+    bbox: [0, 0, 100, 100],
+    caption: "Financial summary",
+    footnotes: ["All figures in USD millions."],
+    nRows: 3,
+    nCols: 3,
+    headerRows: 1,
+    headerCols: 1,
+    html: "<table></table>",
+    markdown: "| Metric | FY2024 | FY2025 |",
+    unit: "",
+    scale: 1,
+    ...overrides,
+  };
+}
+
+function makeCell(
+  rowIndex: number,
+  colIndex: number,
+  text: string,
+  overrides: Partial<TableCell> = {},
+): TableCell {
+  return {
+    id: `${tableId}-r${String(rowIndex).padStart(4, "0")}c${String(colIndex).padStart(4, "0")}`,
+    tableId,
+    documentId,
+    rowIndex,
+    colIndex,
+    rowSpan: 1,
+    colSpan: 1,
+    text,
+    isHeader: rowIndex === 0 || colIndex === 0,
+    rowHeaderPath: rowIndex > 0 && colIndex > 0 ? ["Metric"] : [],
+    colHeaderPath: rowIndex > 0 && colIndex > 0 ? [colIndex === 1 ? "FY2024" : "FY2025"] : [],
+    normalizedText: "",
+    numberValue: null,
+    unit: "",
+    scale: 1,
+    ...overrides,
+  };
+}
+
+function makeTableBlock(overrides: Partial<Block> = {}): Block {
+  return {
+    id: tableBlockId,
+    documentId,
+    pageIndex: 1,
+    orderIndex: 0,
+    type: "table",
+    text: "Metric | FY2024 | FY2025\nRevenue | $1,000 | 25%",
+    sectionPath: ["Quarterly Review", "Financial Highlights"],
+    bbox: null,
+    level: null,
+    metadata: {},
+    ...overrides,
+  };
+}
+
+function standardTableInput() {
+  const cells: TableCell[] = [
+    makeCell(0, 0, "Metric", {
+      rowHeaderPath: [],
+      colHeaderPath: [],
+      isHeader: true,
+    }),
+    makeCell(0, 1, "FY2024", {
+      rowHeaderPath: ["Metric"],
+      colHeaderPath: [],
+      isHeader: true,
+    }),
+    makeCell(0, 2, "FY2025", {
+      rowHeaderPath: ["Metric"],
+      colHeaderPath: [],
+      isHeader: true,
+    }),
+    makeCell(1, 0, "Revenue", {
+      isHeader: true,
+      rowHeaderPath: [],
+      colHeaderPath: ["Metric"],
+    }),
+    makeCell(1, 1, "$1,000", {
+      isHeader: false,
+      rowHeaderPath: ["Revenue"],
+      colHeaderPath: ["FY2024"],
+    }),
+    makeCell(1, 2, "25%", {
+      isHeader: false,
+      rowHeaderPath: ["Revenue"],
+      colHeaderPath: ["FY2025"],
+    }),
+  ];
+  return {
+    documentTitle: "Quarterly Review",
+    blocks: [makeTableBlock()],
+    tables: [makeTable()],
+    cells,
+    config: PROJECTION_CONFIG.table,
+  };
+}
+
+describe("table projections", () => {
+  it("exposes fixed projection configuration and version", () => {
+    expect(PROJECTION_VERSION).toBe("1");
+    expect(PROJECTION_CONFIG).toEqual({
+      version: "1",
+      table: {
+        strategy: "schema_row_cell",
+        schemaMaxChars: 2400,
+        rowMaxChars: 1200,
+        cellMaxChars: 600,
+        maxRowsPerTable: 500,
+        maxCellsPerTable: 2000,
+      },
+      multimodal: {
+        strategy: "inline_neighbor",
+        fallbackChunkType: "image",
+        maxBoundImagesPerChunk: 2,
+        maxBindingChars: 600,
+      },
+    });
+  });
+
+  it("projects schema, row, and cell chunks using raw text and structural header paths", () => {
+    const drafts = buildTableProjectionChunks(standardTableInput());
+    expect(drafts.map((draft) => draft.chunkType)).toEqual([
+      "table_schema",
+      "table_row",
+      "table_cell",
+      "table_cell",
+    ]);
+    const schema = drafts[0];
+    const row = drafts[1];
+    const cell = drafts[2];
+    if (!schema || !row || !cell) throw new Error("expected drafts");
+
+    expect(schema.text).toContain("Quarterly Review");
+    expect(schema.text).toContain("Financial summary");
+    expect(schema.text).toContain("columns: FY2024 | FY2025");
+    expect(schema.text).not.toContain("columns: Revenue");
+    expect(schema.text).toContain("rows:");
+    expect(schema.text).toContain("Revenue");
+    expect(schema.text).toContain("notes: All figures in USD millions.");
+    expect(schema).toMatchObject({
+      tableId,
+      rowIndex: null,
+      unit: "",
+      blockIds: [tableBlockId],
+      pageStart: 1,
+      pageEnd: 1,
+      sectionPath: ["Quarterly Review", "Financial Highlights"],
+      metadata: { projection: "table_schema", tableId },
+    });
+    expect(schema.cellIds).toContain(`${tableId}-r0000c0000`);
+    expect(schema.cellIds).toContain(`${tableId}-r0001c0000`);
+    expect(schema.headerPath).toContain("FY2024");
+
+    expect(row.text).toContain("Financial summary");
+    expect(row.text).toContain("Revenue");
+    expect(row.text).toContain("FY2024: $1,000");
+    expect(row.text).toContain("FY2025: 25%");
+    expect(row).toMatchObject({
+      tableId,
+      rowIndex: 1,
+      cellIds: [`${tableId}-r0001c0000`, `${tableId}-r0001c0001`, `${tableId}-r0001c0002`],
+      headerPath: ["FY2024", "FY2025"],
+      unit: "",
+      metadata: { projection: "table_row", tableId, rowIndex: 1 },
+    });
+
+    expect(cell.text).toBe("Quarterly Review | Financial summary | Revenue | FY2024 | $1,000");
+    expect(cell).toMatchObject({
+      tableId,
+      rowIndex: 1,
+      cellIds: [`${tableId}-r0001c0001`],
+      headerPath: ["Revenue", "FY2024"],
+      unit: "",
+      metadata: { projection: "table_cell", tableId, rowIndex: 1, colIndex: 1 },
+    });
+    expect(cell.metadata).not.toHaveProperty("numberValue");
+    expect(cell.metadata).not.toHaveProperty("unit");
+    expect(cell.metadata).not.toHaveProperty("scale");
+  });
+
+  it("keeps row header paths for columns whose data cell is empty", () => {
+    const input = standardTableInput();
+    const cells = input.cells.map((cell) => {
+      if (cell.rowIndex === 1 && cell.colIndex === 1) {
+        return { ...cell, text: "" };
+      }
+      return cell;
+    });
+    input.cells = cells;
+    const drafts = buildTableProjectionChunks(input);
+    const row = drafts.find((draft) => draft.chunkType === "table_row");
+    expect(row?.headerPath).toEqual(["FY2024", "FY2025"]);
+    expect(row?.text).not.toContain("FY2024:");
+    expect(row?.text).toContain("FY2025: 25%");
+  });
+
+  it("truncates schema, row, and cell text to fixed budgets with metadata flags", () => {
+    const long = "x".repeat(5000);
+    const input = standardTableInput();
+    const shortCells = input.cells.filter((cell) => !(cell.rowIndex === 1 && cell.colIndex === 1));
+    shortCells.push(
+      makeCell(1, 1, long, {
+        isHeader: false,
+        rowHeaderPath: ["Revenue"],
+        colHeaderPath: ["FY2024"],
+      }),
+    );
+    input.tables = [makeTable({ caption: long, footnotes: [long] })];
+    input.cells = shortCells;
+    const drafts = buildTableProjectionChunks(input);
+    const schema = drafts.find((draft) => draft.chunkType === "table_schema");
+    const row = drafts.find((draft) => draft.chunkType === "table_row");
+    const cell = drafts.find((draft) => draft.chunkType === "table_cell");
+    if (!schema || !row || !cell) throw new Error("expected drafts");
+    expect(schema.text.length).toBeLessThanOrEqual(2400);
+    expect(schema.metadata.truncated).toBe(true);
+    expect(row.text.length).toBeLessThanOrEqual(1200);
+    expect(row.metadata.truncated).toBe(true);
+    expect(cell.text.length).toBeLessThanOrEqual(600);
+    expect(cell.metadata.truncated).toBe(true);
+  });
+
+  it("applies deterministic row and cell caps for oversized tables", () => {
+    const rows = 505;
+    const cols = 5;
+    const cells: TableCell[] = [];
+    for (let r = 0; r < rows; r += 1) {
+      for (let c = 0; c < cols; c += 1) {
+        cells.push(
+          makeCell(r, c, `cell-${r}-${c}`, {
+            isHeader: r === 0 || c === 0,
+            rowHeaderPath: r > 0 && c > 0 ? [`Row${r}`] : [],
+            colHeaderPath: r > 0 && c > 0 ? [`Col${c}`] : [],
+          }),
+        );
+      }
+    }
+    const drafts = buildTableProjectionChunks({
+      documentTitle: "Big",
+      blocks: [makeTableBlock({ pageIndex: 1 })],
+      tables: [
+        makeTable({
+          nRows: rows,
+          nCols: cols,
+          caption: "Big table",
+          footnotes: [],
+          headerCols: 1,
+          headerRows: 1,
+        }),
+      ],
+      cells,
+      config: PROJECTION_CONFIG.table,
+    });
+    const rowDrafts = drafts.filter((draft) => draft.chunkType === "table_row");
+    const cellDrafts = drafts.filter((draft) => draft.chunkType === "table_cell");
+    expect(rowDrafts).toHaveLength(500);
+    expect(rowDrafts[0]?.rowIndex).toBe(1);
+    expect(rowDrafts.at(-1)?.rowIndex).toBe(500);
+    expect(cellDrafts).toHaveLength(2000);
+    expect(cellDrafts[0]?.metadata).toMatchObject({ rowIndex: 1, colIndex: 1 });
+    expect(cellDrafts.at(-1)?.metadata).toMatchObject({ rowIndex: 500, colIndex: 4 });
+  });
+
+  it("handles empty tables and header-only tables deterministically", () => {
+    const emptyCells = [
+      makeCell(0, 0, "", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+    ];
+    expect(
+      buildTableProjectionChunks({
+        documentTitle: "Empty",
+        blocks: [makeTableBlock()],
+        tables: [makeTable({ caption: "", footnotes: [] })],
+        cells: emptyCells,
+        config: PROJECTION_CONFIG.table,
+      }),
+    ).toEqual([]);
+
+    const headerOnly = buildTableProjectionChunks({
+      documentTitle: "Header Only",
+      blocks: [makeTableBlock()],
+      tables: [makeTable({ caption: "Cap", footnotes: [] })],
+      cells: [makeCell(0, 0, "Metric", { isHeader: true })],
+      config: PROJECTION_CONFIG.table,
+    });
+    expect(headerOnly.map((draft) => draft.chunkType)).toEqual(["table_schema"]);
+    expect(headerOnly[0]?.text).toContain("Cap");
+  });
+
+  it("orchestrates text, table, and final chunk ids/hashes via buildDocumentChunks", () => {
+    const input = standardTableInput();
+    const chunks = buildDocumentChunks({
+      documentId,
+      blocks: [
+        makeTableBlock(),
+        {
+          id: makeBlockId(documentId, 1, 1),
+          documentId,
+          pageIndex: 1,
+          orderIndex: 1,
+          type: "text",
+          text: "Revenue grew. Body text.",
+          sectionPath: ["Quarterly Review", "Financial Highlights"],
+          bbox: null,
+          level: null,
+          metadata: {},
+        },
+      ],
+      tables: input.tables,
+      cells: input.cells,
+      documentTitle: "Quarterly Review",
+    });
+    expect(chunks.map((chunk) => chunk.chunkType)).toEqual([
+      "text",
+      "table_schema",
+      "table_row",
+      "table_cell",
+      "table_cell",
+    ]);
+    expect(chunks.map((chunk) => chunk.chunkIndex)).toEqual([0, 1, 2, 3, 4]);
+    expect(chunks.map((chunk) => chunk.id)).toEqual(
+      [0, 1, 2, 3, 4].map((index) => makeChunkId(documentId, index)),
+    );
+    expect(chunks[0]?.embeddingText).toBe(
+      "Quarterly Review | Quarterly Review | Financial Highlights\nRevenue grew. Body text.",
+    );
+    expect(chunks[1]?.embeddingText).toContain("Quarterly Review | Financial summary");
+    expect(chunks[1]?.contentHash).toBe(makeChunkContentHash(chunks[1]?.text ?? ""));
+    expect(chunks[2]?.embeddingText).toContain(
+      "Quarterly Review | Quarterly Review | Financial Highlights",
+    );
+    expect(
+      buildDocumentChunks({
+        documentId,
+        blocks: [
+          makeTableBlock(),
+          {
+            id: makeBlockId(documentId, 1, 1),
+            documentId,
+            pageIndex: 1,
+            orderIndex: 1,
+            type: "text",
+            text: "Revenue grew. Body text.",
+            sectionPath: ["Quarterly Review", "Financial Highlights"],
+            bbox: null,
+            level: null,
+            metadata: {},
+          },
+        ],
+        tables: input.tables,
+        cells: input.cells,
+        documentTitle: "Quarterly Review",
+      }),
+    ).toEqual(chunks);
+  });
+});

@@ -7,6 +7,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isProjectionObject(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.version !== "string") return false;
+  const table = value.table;
+  const multimodal = value.multimodal;
+  if (
+    !isRecord(table) ||
+    typeof table.strategy !== "string" ||
+    !isFiniteNumber(table.schemaMaxChars) ||
+    !isFiniteNumber(table.rowMaxChars) ||
+    !isFiniteNumber(table.cellMaxChars) ||
+    !isFiniteNumber(table.maxRowsPerTable) ||
+    !isFiniteNumber(table.maxCellsPerTable)
+  ) {
+    return false;
+  }
+  return (
+    isRecord(multimodal) &&
+    typeof multimodal.strategy === "string" &&
+    typeof multimodal.fallbackChunkType === "string" &&
+    isFiniteNumber(multimodal.maxBoundImagesPerChunk) &&
+    isFiniteNumber(multimodal.maxBindingChars)
+  );
+}
+
 function parseManifestJson(raw: string): IndexManifest {
   const parsed = parseJsonColumn<unknown>(raw, "index_manifest.manifest_json");
   if (
@@ -25,6 +53,11 @@ function parseManifestJson(raw: string): IndexManifest {
     !isRecord(parsed.counts)
   ) {
     throw new StorageError("Invalid index manifest JSON", { code: "schema_mismatch" });
+  }
+  if (parsed.projections !== undefined && !isProjectionObject(parsed.projections)) {
+    throw new StorageError("Invalid index manifest projections metadata", {
+      code: "schema_mismatch",
+    });
   }
   return parsed as unknown as IndexManifest;
 }

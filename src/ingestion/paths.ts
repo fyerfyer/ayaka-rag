@@ -2,7 +2,7 @@ import { InvalidArgumentError } from "../errors.js";
 
 /**
  * Validates a path input shared by the ingestion engine and the queue submit path.
- * Keeps the original Slice 1a rules and error messages.
+ * Keeps the original path validation rules and error messages.
  */
 export function validateInputPaths(input: unknown): string[] {
   let raw: unknown = input;

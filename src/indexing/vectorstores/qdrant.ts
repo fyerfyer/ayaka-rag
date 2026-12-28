@@ -1,6 +1,6 @@
 import { QdrantClient } from "@qdrant/js-client-rest";
 import { v5 as uuidv5 } from "uuid";
-import type { ResolvedQdrantConfig } from "../../config.js";
+import type { ResolvedQdrantConfig } from "../../config/index.js";
 import { VectorStoreError } from "../../errors.js";
 import { clipText, redactSecrets } from "../../logging.js";
 import type {

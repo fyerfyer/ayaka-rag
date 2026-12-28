@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import type { ResolvedMineruConfig } from "../../src/config.js";
+import type { ResolvedMineruConfig } from "../../src/config/index.js";
 import { ParserError } from "../../src/errors.js";
 import {
   MinerUAdapter,

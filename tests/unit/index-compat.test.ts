@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PROJECTION_CONFIG, PROJECTION_VERSION } from "../../src/config/index.js";
 import { IndexNotReadyError } from "../../src/errors.js";
 import type { IndexManifest } from "../../src/models.js";
 import { assertIndexCompatible, indexCompatibilityIssues } from "../../src/storage/index-compat.js";
@@ -21,6 +22,7 @@ function manifest(overrides: Partial<IndexManifest> = {}): IndexManifest {
       b: 0.75,
     },
     counts: { documents: 1, chunks: 2 },
+    projections: PROJECTION_CONFIG,
     builtAt: "2026-12-25T00:00:00Z",
     ...overrides,
   };
@@ -31,6 +33,8 @@ const matchingInput = {
   embeddingNormalize: true,
   embeddingDimension: 4,
   chunkingHash: "chunking-hash",
+  projectionVersion: PROJECTION_VERSION,
+  projections: PROJECTION_CONFIG,
   vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
 };
 

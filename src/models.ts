@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
-export const CONTRACT_VERSION = "1" as const;
-export const NORMALIZER_VERSION = "slice1a-1";
+export const CONTRACT_VERSION = "2" as const;
+export const NORMALIZER_VERSION = "2";
 
 export interface Document {
   id: string;
@@ -80,6 +80,8 @@ export interface ImageAsset {
   data: Uint8Array;
 }
 
+export type ChunkType = "text" | "table_row" | "table_cell" | "table_schema" | "image";
+
 export interface Chunk {
   id: string;
   documentId: string;
@@ -90,13 +92,13 @@ export interface Chunk {
   pageEnd: number;
   sectionPath: string[];
   blockIds: string[];
-  chunkType: "text";
+  chunkType: ChunkType;
   contentHash: string;
-  tableId: null;
-  cellIds: [];
-  rowIndex: null;
-  headerPath: [];
-  unit: "";
+  tableId: string | null;
+  cellIds: string[];
+  rowIndex: number | null;
+  headerPath: string[];
+  unit: string;
   metadata: Record<string, unknown>;
 }
 
@@ -110,11 +112,13 @@ export interface RetrievedChunk {
   text: string;
   sectionPath: string[];
   chunkType: string;
+  tableId?: string | null;
   tableIds: string[];
+  rowIndex?: number | null;
   cellIds: string[];
   headerPath: string[];
   unit: string;
-  scores: { channels: Record<string, number> };
+  scores: { channels: Record<string, number>; rerank?: number };
   metadata: { chunkIndex: number; truncated?: boolean; [key: string]: unknown };
 }
 
@@ -134,6 +138,21 @@ export interface CitationLocator {
   cellIds?: string[];
 }
 
+export interface MediaReference {
+  figureId: string;
+  blockId: string;
+  page: number;
+  kind: "image";
+  assetName?: string;
+  mimeType?: string;
+}
+
+export interface EvidenceRelation {
+  kind: "neighbor_chunk" | "neighbor_table_row";
+  anchorChunkId: string;
+  anchorRank: number;
+}
+
 export interface Citation {
   id: string;
   documentId: string;
@@ -141,10 +160,12 @@ export interface Citation {
   title: string;
   source: CitationSource;
   locator: CitationLocator;
+  media?: MediaReference[];
 }
 
 export interface EvidenceScores {
   fused?: number;
+  rerank?: number;
   channels?: Record<string, number>;
 }
 
@@ -154,6 +175,7 @@ export interface EvidenceItem {
   chunkType: string;
   rank: number;
   scores?: EvidenceScores;
+  relation?: EvidenceRelation;
 }
 
 export interface SearchResult {
@@ -162,6 +184,24 @@ export interface SearchResult {
   indexVersion: string;
   hits: EvidenceItem[];
   context: EvidenceItem[];
+}
+
+export type SearchTraceStage =
+  | "index_check"
+  | "embed"
+  | "lexical"
+  | "dense"
+  | "fusion"
+  | "rerank"
+  | "context";
+
+export interface SearchTraceEvent {
+  stage: SearchTraceStage;
+  durationMs: number;
+  status: "ok" | "skipped" | "error";
+  code?: string;
+  retries?: number;
+  candidates?: number;
 }
 
 export interface SearchFilters {
@@ -175,6 +215,8 @@ export interface SearchOptions {
   topK?: number;
   maxContextChars?: number;
   filters?: SearchFilters;
+  rerank?: boolean;
+  onTrace?: (event: SearchTraceEvent) => void;
 }
 
 export interface AddDocumentsOptions {
@@ -281,6 +323,24 @@ export interface KBCounts {
   chunks: number;
 }
 
+export interface IndexProjectionInfo {
+  version: string;
+  table: {
+    strategy: "schema_row_cell";
+    schemaMaxChars: number;
+    rowMaxChars: number;
+    cellMaxChars: number;
+    maxRowsPerTable: number;
+    maxCellsPerTable: number;
+  };
+  multimodal: {
+    strategy: "inline_neighbor";
+    fallbackChunkType: "image";
+    maxBoundImagesPerChunk: number;
+    maxBindingChars: number;
+  };
+}
+
 export interface IndexManifest {
   manifestVersion: 1;
   indexVersion: string;
@@ -293,6 +353,7 @@ export interface IndexManifest {
   vectorStore: { name: string; collection: string | null };
   lexical: { backend: "fts5_word_bm25"; tokenizer: "porter unicode61"; k1: 1.2; b: 0.75 };
   counts: { documents: number; chunks: number };
+  projections?: IndexProjectionInfo;
   builtAt: string;
 }
 
@@ -350,6 +411,11 @@ export function makeBlockId(documentId: string, pageIndex: number, orderIndex: n
 export function makeTableId(documentId: string, pageIndex: number, orderIndex: number): string {
   const suffix = documentSuffix(documentId);
   return `t-${suffix}-${String(pageIndex).padStart(4, "0")}-${String(orderIndex).padStart(4, "0")}`;
+}
+
+export function makeFigureId(documentId: string, pageIndex: number, orderIndex: number): string {
+  const suffix = documentSuffix(documentId);
+  return `fig-${suffix}-${String(pageIndex).padStart(4, "0")}-${String(orderIndex).padStart(4, "0")}`;
 }
 
 export function makeTableCellId(tableId: string, rowIndex: number, colIndex: number): string {

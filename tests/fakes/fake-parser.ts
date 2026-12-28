@@ -7,6 +7,7 @@ import type {
   ParserSource,
   SourceRef,
 } from "../../src/ingestion/parsers/types.js";
+import { NORMALIZER_VERSION } from "../../src/models.js";
 
 export interface FakeParserCall {
   source: ParserSource;
@@ -36,7 +37,7 @@ function defaultResult(source: ParserSource, name: string): ParseResult {
     imageAssets: [],
     parserVersion: `${name}-1`,
     parserFingerprint: "fake-parser-fingerprint",
-    normalizerVersion: "slice1a-1",
+    normalizerVersion: NORMALIZER_VERSION,
   };
 }
 

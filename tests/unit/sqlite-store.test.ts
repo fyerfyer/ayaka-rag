@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { PROJECTION_CONFIG } from "../../src/config/index.js";
 import { IndexNotReadyError, StorageError } from "../../src/errors.js";
 import {
   type Block,
@@ -33,7 +34,7 @@ function makeDoc(id: string, overrides: Partial<Document> = {}): Document {
     pageCount: 2,
     parserVersion: "mineru-2026",
     parserFingerprint: "fingerprint-1",
-    normalizerVersion: "slice1a-1",
+    normalizerVersion: "2",
     createdAt: "2026-12-24T00:00:00Z",
     metadata: { tags: ["a", "b"], nested: { z: 1, a: 2 } },
     ...overrides,
@@ -173,6 +174,7 @@ function makeInput(
     chunkingHash: "chunking-hash-v1",
     embedding: { model: "embed-model", normalize: true, dimension: 4 },
     vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
+    projections: PROJECTION_CONFIG,
     ...overrides,
   };
 }
@@ -207,7 +209,7 @@ describe("openDatabase", () => {
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it("creates parent directories, WAL pragmas, and the Slice 1a schema", () => {
+  it("creates parent directories, WAL pragmas, and the v1 schema", () => {
     expect(existsSync(dbPath)).toBe(true);
     expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
     expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
@@ -415,7 +417,7 @@ describe("openDatabase", () => {
     const c2 = makeChunk(doc1.id, 1, "c2", {
       pageStart: 2,
       pageEnd: 4,
-      chunkType: "table" as unknown as Chunk["chunkType"],
+      chunkType: "table_row" as unknown as Chunk["chunkType"],
     });
     const c3 = makeChunk(doc2.id, 0, "c3", { pageStart: 0, pageEnd: 0 });
     const c4 = makeChunk(doc2.id, 1, "c4", {
@@ -426,7 +428,7 @@ describe("openDatabase", () => {
     const c5 = makeChunk(doc3.id, 0, "c5", {
       pageStart: 1,
       pageEnd: 2,
-      chunkType: "table" as unknown as Chunk["chunkType"],
+      chunkType: "table_row" as unknown as Chunk["chunkType"],
     });
     commitDoc(store, doc1, [c1, c2]);
     commitDoc(store, doc2, [c3, c4]);
@@ -443,13 +445,13 @@ describe("openDatabase", () => {
     expect(ids({ pages: [4] })).toEqual([c2.id, c4.id].sort());
     expect(ids({ pages: [6] })).toEqual([]);
     expect(ids({ pages: [0, 4] })).toEqual([c1.id, c2.id, c3.id, c4.id].sort());
-    expect(ids({ chunkTypes: ["table"] })).toEqual([c2.id, c5.id].sort());
+    expect(ids({ chunkTypes: ["table_row"] })).toEqual([c2.id, c5.id].sort());
     expect(ids({ chunkTypes: [] })).toEqual([]);
-    expect(ids({ excludeChunkTypes: ["table"] })).toEqual([c1.id, c3.id, c4.id].sort());
-    expect(ids({ excludeChunkTypes: ["image", "table"] })).toEqual([c1.id, c3.id].sort());
+    expect(ids({ excludeChunkTypes: ["table_row"] })).toEqual([c1.id, c3.id, c4.id].sort());
+    expect(ids({ excludeChunkTypes: ["image", "table_row"] })).toEqual([c1.id, c3.id].sort());
     expect(ids({ excludeChunkTypes: [] })).toEqual([c1.id, c2.id, c3.id, c4.id, c5.id].sort());
-    expect(ids({ documentIds: [doc1.id], pages: [4], chunkTypes: ["table"] })).toEqual([c2.id]);
-    expect(ids({ documentIds: [doc1.id], excludeChunkTypes: ["table"] })).toEqual([c1.id]);
+    expect(ids({ documentIds: [doc1.id], pages: [4], chunkTypes: ["table_row"] })).toEqual([c2.id]);
+    expect(ids({ documentIds: [doc1.id], excludeChunkTypes: ["table_row"] })).toEqual([c1.id]);
   });
 
   it("computes deterministic corpus, chunk, and dense text hashes", () => {

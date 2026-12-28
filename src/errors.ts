@@ -75,6 +75,19 @@ export class VectorStoreError extends AyakaRagError {
   }
 }
 
+export class RerankError extends AyakaRagError {
+  readonly retryable: boolean;
+  readonly status?: number;
+  readonly attempts?: number;
+
+  constructor(message: string, options: RetryableErrorOptions & { attempts?: number } = {}) {
+    super(message, { code: options.code ?? "rerank_error", cause: options.cause });
+    this.retryable = options.retryable ?? false;
+    this.status = options.status;
+    this.attempts = options.attempts;
+  }
+}
+
 export class JobError extends AyakaRagError {
   readonly retryable: boolean;
   readonly jobId?: string;

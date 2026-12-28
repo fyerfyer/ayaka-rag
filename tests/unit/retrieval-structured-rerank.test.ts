@@ -1,0 +1,838 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PROJECTION_CONFIG, PROJECTION_VERSION } from "../../src/config/index.js";
+import {
+  IndexNotReadyError,
+  InvalidArgumentError,
+  RerankError,
+  StorageError,
+} from "../../src/errors.js";
+import { getChunkingHash } from "../../src/indexing/chunking.js";
+import { LexicalIndex } from "../../src/indexing/lexical.js";
+import { buildVectorRecords } from "../../src/ingestion/document.js";
+import {
+  type Chunk,
+  type ChunkType,
+  type Document,
+  type EvidenceRelation,
+  type MediaReference,
+  makeChunkContentHash,
+  makeChunkId,
+  sha256Hex,
+} from "../../src/models.js";
+import { RetrievalPipeline, type RetrievalPipelineOptions } from "../../src/retrieval/pipeline.js";
+import { RerankClient } from "../../src/retrieval/rerank.js";
+import { EvidenceStore } from "../../src/storage/evidence-store.js";
+import { type Db, openDatabase } from "../../src/storage/sqlite.js";
+import { FakeEmbedder } from "../fakes/fake-embedder.js";
+import { FakeRerankServer } from "../fakes/fake-rerank-server.js";
+import { FakeVectorStore } from "../fakes/fake-vector-store.js";
+
+function keywordVector(text: string): number[] {
+  const lower = text.toLowerCase();
+  if (lower.includes("alpha")) return [1, 0, 0, 0];
+  if (lower.includes("beta")) return [0, 1, 0, 0];
+  if (lower.includes("gamma")) return [0, 0, 1, 0];
+  return [0, 0, 0, 1];
+}
+
+function makeDocument(documentId: string, title = "Document Title"): Document {
+  return {
+    id: documentId,
+    sourcePath: `/private/${documentId}.pdf`,
+    sourceHash: sha256Hex(`source-${documentId}`),
+    filename: `${documentId}.pdf`,
+    title,
+    pageCount: 3,
+    parserVersion: "parser-1",
+    parserFingerprint: "fp-1",
+    normalizerVersion: "2",
+    createdAt: "2026-12-27T00:00:00Z",
+    metadata: {},
+  };
+}
+
+function makeChunk(
+  documentId: string,
+  chunkIndex: number,
+  text: string,
+  overrides: Partial<Chunk> = {},
+): Chunk {
+  return {
+    id: makeChunkId(documentId, chunkIndex),
+    documentId,
+    chunkIndex,
+    text,
+    embeddingText: text,
+    pageStart: 1,
+    pageEnd: 1,
+    sectionPath: ["Section"],
+    blockIds: [`b-${chunkIndex}`],
+    chunkType: "text",
+    contentHash: makeChunkContentHash(text),
+    tableId: null,
+    cellIds: [],
+    rowIndex: null,
+    headerPath: [],
+    unit: "",
+    metadata: {},
+    ...overrides,
+  };
+}
+
+describe("structured retrieval, rerank, neighbor context, and tracing", () => {
+  let db: Db;
+  let store: EvidenceStore;
+  let vectorStore: FakeVectorStore;
+  let embedder: FakeEmbedder;
+  let lexical: LexicalIndex;
+
+  beforeEach(() => {
+    db = openDatabase(":memory:");
+    store = new EvidenceStore(db);
+    vectorStore = new FakeVectorStore({ name: "fake-vector", collection: "fake_chunks" });
+    embedder = new FakeEmbedder({ dimension: 4, response: (texts) => texts.map(keywordVector) });
+    lexical = new LexicalIndex(db, { stopwords: new Set(["the"]) });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (db.open) db.close();
+  });
+
+  async function commitDoc(document: Document, chunks: Chunk[]): Promise<void> {
+    const vectors = await embedder.embed(chunks.map((chunk) => chunk.embeddingText));
+    const records = buildVectorRecords(document.id, chunks, vectors);
+    if (records.length > 0) await vectorStore.upsert(records);
+    store.commitDocument({
+      document,
+      pages: [],
+      blocks: [],
+      tables: [],
+      cells: [],
+      chunks,
+      chunking: { strategy: "section_max", maxChars: 1800, maxEmbeddingChars: 12000 },
+      chunkingHash: getChunkingHash(),
+      embedding: { model: "embed-model", normalize: true, dimension: 4 },
+      vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
+      projections: PROJECTION_CONFIG,
+    });
+  }
+
+  function makePipeline(overrides: Partial<RetrievalPipelineOptions> = {}): RetrievalPipeline {
+    return new RetrievalPipeline({
+      store,
+      lexical,
+      vectorStore,
+      embedder,
+      embeddingModel: "embed-model",
+      embeddingNormalize: true,
+      chunkingHash: getChunkingHash(),
+      defaultTopK: 5,
+      defaultMaxContextChars: 14_000,
+      ...overrides,
+    });
+  }
+
+  function makeRerankClient(
+    url: string,
+    overrides: Partial<ConstructorParameters<typeof RerankClient>[0]> = {},
+  ): RerankClient {
+    return new RerankClient({
+      endpoint: `${url}/rerank`,
+      timeoutMs: 2_000,
+      maxCandidates: 30,
+      maxTextChars: 4_000,
+      ...overrides,
+    });
+  }
+
+  it("retrieves table chunks with canonical citation locators and applies chunk type filters", async () => {
+    const document = makeDocument("doc-table00000001", "Table Doc");
+    const tableId = "t-fixture";
+    const tableChunk = makeChunk(document.id, 0, "alpha row one value", {
+      chunkType: "table_row",
+      tableId,
+      rowIndex: 1,
+      cellIds: ["cell-1"],
+      headerPath: ["Values > FY2024"],
+      pageStart: 2,
+      pageEnd: 2,
+      sectionPath: ["Table Section"],
+      blockIds: ["b-table"],
+    });
+    const cellChunk = makeChunk(document.id, 1, "alpha cell one value", {
+      chunkType: "table_cell",
+      tableId,
+      rowIndex: 1,
+      cellIds: ["cell-1"],
+      headerPath: ["Revenue", "FY2024"],
+      pageStart: 2,
+      pageEnd: 2,
+      sectionPath: ["Table Section"],
+      blockIds: ["b-table"],
+    });
+    const schemaChunk = makeChunk(document.id, 2, "alpha schema caption", {
+      chunkType: "table_schema",
+      tableId,
+      rowIndex: null,
+      cellIds: ["cell-1"],
+      headerPath: ["FY2024"],
+      pageStart: 2,
+      pageEnd: 2,
+      sectionPath: ["Table Section"],
+      blockIds: ["b-table"],
+    });
+    await commitDoc(document, [tableChunk, cellChunk, schemaChunk]);
+    const pipeline = makePipeline();
+
+    const result = await pipeline.search("alpha", { topK: 5 });
+    expect(result.hits.map((hit) => hit.chunkType).sort()).toEqual([
+      "table_cell",
+      "table_row",
+      "table_schema",
+    ]);
+    const rowHit = result.hits.find((hit) => hit.citation.chunkId === tableChunk.id);
+    expect(rowHit?.citation.locator).toMatchObject({
+      tableId,
+      rowIndex: 1,
+      cellIds: ["cell-1"],
+      pages: [2],
+      blockIds: ["b-table"],
+    });
+    const schemaHit = result.hits.find((hit) => hit.citation.chunkId === schemaChunk.id);
+    expect(schemaHit?.citation.locator).toMatchObject({ tableId, cellIds: ["cell-1"] });
+    expect(schemaHit?.citation.locator).not.toHaveProperty("rowIndex");
+
+    vectorStore.resetCalls();
+    embedder.resetCalls();
+    const filtered = await pipeline.search("alpha", {
+      filters: { chunkTypes: ["table_row"], excludeChunkTypes: ["table_cell"] },
+    });
+    expect(filtered.hits.map((hit) => hit.citation.chunkId)).toEqual([tableChunk.id]);
+    expect(filtered.hits[0]?.chunkType).toBe("table_row");
+    expect(vectorStore.calls.search[0]?.filters).toEqual({
+      chunkTypes: ["table_row"],
+      excludeChunkTypes: ["table_cell"],
+    });
+  });
+
+  it("maps validated media metadata to citations only when present", async () => {
+    const document = makeDocument("doc-media00000001", "Media Doc");
+    const media: MediaReference = {
+      figureId: "fig-01234567-0001-0001",
+      blockId: "b-image",
+      page: 1,
+      kind: "image",
+      assetName: "b-image.png",
+      mimeType: "image/png",
+    };
+    const boundChunk = makeChunk(document.id, 0, "alpha body with caption", {
+      blockIds: ["b-text", "b-image"],
+      metadata: {
+        binding: "inline_neighbor",
+        linkedFigureIds: [media.figureId],
+        media: [media],
+      },
+    });
+    const plainChunk = makeChunk(document.id, 1, "beta plain text");
+    await commitDoc(document, [boundChunk, plainChunk]);
+    const pipeline = makePipeline();
+
+    const mediaResult = await pipeline.search("alpha", { topK: 2 });
+    const mediaHit = mediaResult.hits.find((hit) => hit.citation.chunkId === boundChunk.id);
+    expect(mediaHit?.citation.media).toEqual([media]);
+
+    const plainResult = await pipeline.search("beta", { topK: 2 });
+    const plainHit = plainResult.hits.find((hit) => hit.citation.chunkId === plainChunk.id);
+    expect(plainHit?.citation).not.toHaveProperty("media");
+    expect(mediaHit?.citation).toHaveProperty("media");
+  });
+
+  it("fails fast on corrupt media metadata during search", async () => {
+    const document = makeDocument("doc-corrupt000001");
+    const chunk = makeChunk(document.id, 0, "alpha text", {
+      metadata: { media: [{ figureId: "fig-1" }] },
+    });
+    db.prepare(
+      "INSERT INTO documents (id, source_path, source_hash, filename, title, page_count, parser_version, parser_fingerprint, normalizer_version, created_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      document.id,
+      document.sourcePath,
+      document.sourceHash,
+      document.filename,
+      document.title,
+      document.pageCount,
+      document.parserVersion,
+      document.parserFingerprint,
+      document.normalizerVersion,
+      document.createdAt,
+      "{}",
+    );
+    await commitDoc(document, [chunk]);
+    await expect(makePipeline().search("alpha")).rejects.toBeInstanceOf(StorageError);
+  });
+
+  it("adds canonical neighbor chunks to context without changing hits, respecting rank/relation/budget/filters", async () => {
+    const document = makeDocument("doc-neighbor000001");
+    const chunks = [
+      makeChunk(document.id, 0, "alpha middle chunk", {
+        sectionPath: ["Main"],
+        blockIds: ["b-1"],
+        metadata: {},
+      }),
+      makeChunk(document.id, 1, "context neighbor before", {
+        sectionPath: ["Main"],
+        blockIds: ["b-0"],
+        metadata: {},
+      }),
+      makeChunk(document.id, 2, "context neighbor after", {
+        sectionPath: ["Main"],
+        blockIds: ["b-2"],
+        metadata: {},
+      }),
+    ];
+    // Use explicit chunk indices matching content order: middle is index 1.
+    const before = chunks[1] as Chunk;
+    const middle = chunks[0] as Chunk;
+    const after = chunks[2] as Chunk;
+    const ordered = [
+      { ...before, chunkIndex: 0, id: makeChunkId(document.id, 0) },
+      { ...middle, chunkIndex: 1, id: makeChunkId(document.id, 1) },
+      { ...after, chunkIndex: 2, id: makeChunkId(document.id, 2) },
+    ];
+    await commitDoc(document, ordered);
+    const pipeline = makePipeline();
+
+    const result = await pipeline.search("alpha", { topK: 1 });
+    expect(result.hits).toHaveLength(1);
+    expect(result.hits[0]?.citation.chunkId).toBe(makeChunkId(document.id, 1));
+    expect(result.hits[0]?.relation).toBeUndefined();
+    expect(result.context.map((item) => item.citation.chunkId)).toEqual([
+      makeChunkId(document.id, 1),
+      makeChunkId(document.id, 0),
+      makeChunkId(document.id, 2),
+    ]);
+    const neighbor = result.context[1];
+    expect(neighbor?.rank).toBe(1);
+    expect(neighbor?.relation).toEqual({
+      kind: "neighbor_chunk",
+      anchorChunkId: makeChunkId(document.id, 1),
+      anchorRank: 1,
+    });
+    expect(neighbor?.scores).toEqual({ channels: {} });
+    expect(result.context[2]?.relation).toEqual({
+      kind: "neighbor_chunk",
+      anchorChunkId: makeChunkId(document.id, 1),
+      anchorRank: 1,
+    });
+
+    // Filter excluding neighbor pages prevents expansion.
+    db.prepare("UPDATE chunks SET page_start = 2, page_end = 2 WHERE id IN (?, ?)").run(
+      ordered[0]?.id,
+      ordered[2]?.id,
+    );
+    const pageFiltered = await pipeline.search("alpha", {
+      topK: 1,
+      filters: { pages: [1] },
+    });
+    expect(pageFiltered.hits).toHaveLength(1);
+    expect(pageFiltered.context.map((item) => item.citation.chunkId)).toEqual([
+      makeChunkId(document.id, 1),
+    ]);
+
+    // Budget full leaves no room for neighbors.
+    const tight = await pipeline.search("alpha", {
+      topK: 1,
+      maxContextChars: result.hits[0]?.content.length ?? 0,
+    });
+    expect(tight.context).toHaveLength(1);
+    expect(tight.context[0]?.relation).toBeUndefined();
+  });
+
+  it("adds adjacent table_row neighbors with neighbor_table_row relation", async () => {
+    const document = makeDocument("doc-tableneighbor1");
+    const tableId = "t-rows";
+    const row1 = makeChunk(document.id, 0, "row one text", {
+      chunkType: "table_row",
+      tableId,
+      rowIndex: 1,
+      cellIds: ["c1"],
+      headerPath: ["H"],
+    });
+    const row2 = makeChunk(document.id, 1, "alpha row two", {
+      chunkType: "table_row",
+      tableId,
+      rowIndex: 2,
+      cellIds: ["c2"],
+      headerPath: ["H"],
+    });
+    const row3 = makeChunk(document.id, 2, "row three text", {
+      chunkType: "table_row",
+      tableId,
+      rowIndex: 3,
+      cellIds: ["c3"],
+      headerPath: ["H"],
+    });
+    const otherTable = makeChunk(document.id, 3, "row two other table", {
+      chunkType: "table_row",
+      tableId: "t-other",
+      rowIndex: 2,
+      cellIds: ["c4"],
+      headerPath: ["H"],
+    });
+    await commitDoc(document, [row1, row2, row3, otherTable]);
+
+    const result = await makePipeline().search("alpha", { topK: 1 });
+    expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([row2.id]);
+    const contextIds = result.context.map((item) => item.citation.chunkId);
+    expect(contextIds).toEqual([row2.id, row1.id, row3.id]);
+    const neighbors = result.context.filter((item) => item.relation !== undefined);
+    expect(neighbors).toHaveLength(2);
+    for (const item of neighbors) {
+      expect(item.relation?.kind).toBe("neighbor_table_row");
+      expect(item.relation?.anchorChunkId).toBe(row2.id);
+      expect(item.rank).toBe(1);
+      expect(item.chunkType).toBe("table_row");
+      expect(item.citation.locator.tableId).toBe(tableId);
+      expect(item.citation.locator.rowIndex).not.toBeNull();
+    }
+    expect(contextIds).not.toContain(otherTable.id);
+  });
+
+  it("caps neighbors at four total", async () => {
+    const docs = [
+      makeDocument("doc-cap000010000001"),
+      makeDocument("doc-cap000020000002"),
+      makeDocument("doc-cap000030000003"),
+    ];
+    for (const [docIndex, document] of docs.entries()) {
+      const chunks: Chunk[] = [];
+      for (let index = 0; index < 3; index += 1) {
+        chunks.push(
+          makeChunk(
+            document.id,
+            index,
+            index === 1 ? `alpha anchor ${docIndex}` : `neighbor text ${docIndex}-${index}`,
+            { sectionPath: ["S"], blockIds: [`b-${docIndex}-${index}`] },
+          ),
+        );
+      }
+      await commitDoc(document, chunks);
+    }
+    const result = await makePipeline().search("alpha", { topK: 3 });
+    expect(result.hits).toHaveLength(3);
+    const neighbors = result.context.filter((item) => item.relation !== undefined);
+    expect(neighbors).toHaveLength(4);
+    for (const neighbor of neighbors) {
+      expect(neighbor.relation?.kind).toBe("neighbor_chunk");
+    }
+  });
+
+  it("skips empty and duplicate neighbor chunks", async () => {
+    const document = makeDocument("doc-emptynb0000001");
+    const anchor = makeChunk(document.id, 1, "alpha anchor", { blockIds: ["b-anchor"] });
+    const empty = makeChunk(document.id, 0, "   ", { blockIds: ["b-empty"] });
+    const duplicateText = makeChunk(document.id, 2, "alpha anchor", { blockIds: ["b-dup"] });
+    await commitDoc(document, [empty, anchor, duplicateText]);
+
+    const result = await makePipeline().search("alpha", { topK: 1 });
+    expect(result.hits).toHaveLength(1);
+    expect(result.context).toHaveLength(1);
+    expect(result.context[0]?.citation.chunkId).toBe(anchor.id);
+  });
+
+  it("reranks candidates through the TEI endpoint, preserving fused scores and trace events", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-rerank0000001", "Rerank Doc");
+      const chunks = [
+        makeChunk(document.id, 0, "alpha first", { sectionPath: ["One"] }),
+        makeChunk(document.id, 1, "alpha second", { sectionPath: ["Two"] }),
+        makeChunk(document.id, 2, "alpha third", { sectionPath: ["Three"] }),
+      ];
+      await commitDoc(document, chunks);
+      server.scoreForText = (text) => {
+        if (text.includes("alpha third")) return 0.9;
+        if (text.includes("alpha second")) return 0.5;
+        return 0.1;
+      };
+      const client = makeRerankClient(url, {
+        maxCandidates: 2,
+        maxTextChars: 40,
+        apiKey: "rk-secret-token",
+      });
+      const events: Array<Record<string, unknown>> = [];
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      const result = await pipeline.search("alpha", {
+        topK: 2,
+        onTrace: (event) => events.push({ ...event }),
+      });
+
+      expect(server.requests).toHaveLength(1);
+      const request = server.requests[0];
+      expect(request?.path).toBe("/rerank");
+      expect(request?.headers.authorization).toBe("Bearer rk-secret-token");
+      expect(request?.body).toMatchObject({ query: "alpha", truncate: true });
+      const requestBody = request?.body as { texts?: string[] } | undefined;
+      const texts = requestBody?.texts ?? [];
+      expect(texts).toHaveLength(2);
+      for (const text of texts) {
+        expect(text.length).toBeLessThanOrEqual(40);
+        expect(text).toContain("Rerank Doc");
+      }
+      expect(result.hits[0]?.citation.chunkId).toBe(chunks[1]?.id);
+      expect(result.hits[0]?.scores?.rerank).toBe(0.5);
+      expect(result.hits[0]?.scores?.fused).toBeGreaterThan(0);
+      expect(result.hits[0]?.scores?.channels?.dense).toBeDefined();
+      expect(result.hits[1]?.citation.chunkId).toBe(chunks[0]?.id);
+      expect(result.hits[1]?.scores?.rerank).toBe(0.1);
+
+      const stages = events.map((event) => event.stage);
+      expect(stages).toEqual(
+        expect.arrayContaining([
+          "index_check",
+          "embed",
+          "lexical",
+          "dense",
+          "fusion",
+          "rerank",
+          "context",
+        ]),
+      );
+      for (const event of events) {
+        expect(event.durationMs).toBeGreaterThanOrEqual(0);
+        expect(["ok", "skipped", "error"]).toContain(event.status);
+        expect(
+          Object.keys(event).every((key) =>
+            ["stage", "durationMs", "status", "code", "retries", "candidates"].includes(key),
+          ),
+        ).toBe(true);
+      }
+      const rerankEvent = events.find((event) => event.stage === "rerank");
+      expect(rerankEvent).toMatchObject({
+        stage: "rerank",
+        status: "ok",
+        candidates: 2,
+        retries: 0,
+      });
+      const serializedEvents = JSON.stringify(events);
+      expect(serializedEvents).not.toContain("Rerank Doc");
+      expect(serializedEvents).not.toContain("alpha");
+      expect(serializedEvents).not.toContain("rk-secret-token");
+      expect(serializedEvents).not.toContain(url);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("respects rerank resolution flags and validates options", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-rerankflags001");
+      await commitDoc(document, [makeChunk(document.id, 0, "alpha chunk")]);
+      const client = makeRerankClient(url);
+
+      const unconfigured = makePipeline();
+      await expect(unconfigured.search("alpha", { rerank: true })).rejects.toMatchObject({
+        name: "InvalidArgumentError",
+        code: "rerank_not_configured",
+      });
+      expect(server.requests).toHaveLength(0);
+
+      const disabledByConfig = makePipeline({ rerankClient: client, rerankEnabled: false });
+      await expect(disabledByConfig.search("alpha", { rerank: true })).rejects.toMatchObject({
+        name: "InvalidArgumentError",
+        code: "rerank_disabled",
+      });
+      const skippedEvents: Array<Record<string, unknown>> = [];
+      const disabledResult = await disabledByConfig.search("alpha", {
+        onTrace: (event) => skippedEvents.push({ ...event }),
+      });
+      expect(disabledResult.hits).toHaveLength(1);
+      expect(server.requests).toHaveLength(0);
+      expect(skippedEvents.find((event) => event.stage === "rerank")).toMatchObject({
+        status: "skipped",
+        code: "disabled",
+      });
+
+      const enabled = makePipeline({ rerankClient: client, rerankEnabled: true });
+      const perSearchDisabledEvents: Array<Record<string, unknown>> = [];
+      const perSearchDisabled = await enabled.search("alpha", {
+        rerank: false,
+        onTrace: (event) => perSearchDisabledEvents.push({ ...event }),
+      });
+      expect(perSearchDisabled.hits[0]?.scores?.rerank).toBeUndefined();
+      expect(server.requests).toHaveLength(0);
+      expect(perSearchDisabledEvents.find((event) => event.stage === "rerank")).toMatchObject({
+        status: "skipped",
+        code: "disabled",
+      });
+
+      for (const invalid of [
+        { rerank: "yes" as unknown as boolean },
+        { rerank: null as unknown as boolean },
+        { onTrace: "nope" as unknown as () => void },
+        { onTrace: null as unknown as () => void },
+      ]) {
+        await expect(enabled.search("alpha", invalid)).rejects.toBeInstanceOf(InvalidArgumentError);
+      }
+      expect(server.requests).toHaveLength(0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("skips rerank when candidates are empty and traces the skip", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-rerankempty001");
+      await commitDoc(document, [makeChunk(document.id, 0, "alpha chunk")]);
+      const client = makeRerankClient(url);
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+      const events: Array<Record<string, unknown>> = [];
+      const result = await pipeline.search("alpha", {
+        filters: { documentIds: ["doc-missing"] },
+        onTrace: (event) => events.push({ ...event }),
+      });
+      expect(result.hits).toEqual([]);
+      expect(result.context).toEqual([]);
+      expect(server.requests).toHaveLength(0);
+      expect(events.find((event) => event.stage === "rerank")).toMatchObject({
+        status: "skipped",
+        code: "no_candidates",
+      });
+      expect(events.find((event) => event.stage === "embed")?.status).toBe("skipped");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("fails fast with RerankError after bounded retries and emits an error trace before throwing", async () => {
+    const server = new FakeRerankServer({
+      handler: () => ({ status: 503, json: { error: "upstream unavailable" } }),
+    });
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-rerankfail0001");
+      await commitDoc(document, [makeChunk(document.id, 0, "alpha chunk")]);
+      const client = makeRerankClient(url);
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+      const events: Array<Record<string, unknown>> = [];
+      let caught: unknown;
+      try {
+        await pipeline.search("alpha", { onTrace: (event) => events.push({ ...event }) });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(RerankError);
+      const rerankError = caught as RerankError;
+      expect(rerankError.code).toBe("http_error");
+      expect(rerankError.retryable).toBe(true);
+      expect(rerankError.status).toBe(503);
+      expect(rerankError.attempts).toBe(3);
+      expect(server.requests).toHaveLength(3);
+      const errorEvent = events.find((event) => event.stage === "rerank");
+      expect(errorEvent).toMatchObject({
+        stage: "rerank",
+        status: "error",
+        code: "http_error",
+        retries: 2,
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("does not retry invalid rerank responses and throws RerankError", async () => {
+    const server = new FakeRerankServer({
+      handler: () => ({
+        status: 200,
+        json: [
+          { index: 0, score: 0.5 },
+          { index: 0, score: 0.6 },
+        ],
+      }),
+    });
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-rerankinvalid1");
+      await commitDoc(document, [
+        makeChunk(document.id, 0, "alpha one"),
+        makeChunk(document.id, 1, "alpha two"),
+      ]);
+      const client = makeRerankClient(url);
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+      const events: Array<Record<string, unknown>> = [];
+      const error = await pipeline
+        .search("alpha", { onTrace: (event) => events.push({ ...event }) })
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RerankError);
+      expect((error as RerankError).code).toBe("invalid_response");
+      expect((error as RerankError).retryable).toBe(false);
+      expect((error as RerankError).attempts).toBe(1);
+      expect(server.requests).toHaveLength(1);
+      expect(events.find((event) => event.stage === "rerank")).toMatchObject({
+        status: "error",
+        code: "invalid_response",
+        retries: 0,
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("isolates onTrace callback exceptions and logs a sanitized single-line warning", async () => {
+    const document = makeDocument("doc-tracecallback01", "Secret Doc Title");
+    await commitDoc(document, [makeChunk(document.id, 0, "alpha body text")]);
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const pipeline = makePipeline();
+    const result = await pipeline.search("alpha", {
+      onTrace: () => {
+        throw new Error("callback boom");
+      },
+    });
+    expect(result.hits).toHaveLength(1);
+    expect(stderrSpy).toHaveBeenCalled();
+    const logged = stderrSpy.mock.calls.map((call) => String(call[0])).join("");
+    expect(logged).toContain("[ayaka-rag retrieval]");
+    expect(logged).toContain("callback boom");
+    expect(logged).not.toContain("Secret Doc Title");
+    expect(logged).not.toContain("alpha");
+    for (const line of logged.trim().split("\n")) {
+      expect(line.length).toBeLessThanOrEqual(500);
+    }
+  });
+
+  it("isolates rejected async onTrace callbacks without unhandled rejections", async () => {
+    const document = makeDocument("doc-traceasync001", "Secret Doc Title");
+    await commitDoc(document, [makeChunk(document.id, 0, "alpha body text")]);
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const pipeline = makePipeline();
+      const result = await pipeline.search("alpha", {
+        onTrace: async () => {
+          throw new Error("async callback boom");
+        },
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(result.hits).toHaveLength(1);
+      expect(unhandled).toEqual([]);
+      const logged = stderrSpy.mock.calls.map((call) => String(call[0])).join("");
+      expect(logged).toContain("[ayaka-rag retrieval]");
+      expect(logged).toContain("async callback boom");
+      for (const line of logged.trim().split("\n")) {
+        expect(line.length).toBeLessThanOrEqual(500);
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("includes canonical neighbors at default topK=10 within the context chunk budget", async () => {
+    const document = makeDocument("doc-neighbordefault1");
+    const chunks = Array.from({ length: 11 }, (_, index) =>
+      makeChunk(document.id, index, `alpha chunk ${index}`, {
+        embeddingText: "alpha",
+      }),
+    );
+    await commitDoc(document, chunks);
+    const result = await makePipeline({ defaultTopK: 10 }).search("alpha");
+    expect(result.hits).toHaveLength(10);
+    expect(result.context.length).toBeGreaterThan(10);
+    const neighbor = result.context.find((item) => item.relation !== undefined);
+    expect(neighbor?.relation?.kind).toBe("neighbor_chunk");
+    expect(neighbor?.rank).toBe(10);
+  });
+
+  it("validates projection compatibility on search and flags stale manifests", async () => {
+    const document = makeDocument("doc-stale000000001");
+    await commitDoc(document, [makeChunk(document.id, 0, "alpha body")]);
+    const pipeline = makePipeline();
+    const ok = await pipeline.search("alpha");
+    expect(ok.contractVersion).toBe("2");
+    expect(ok).not.toHaveProperty("trace");
+    expect(ok).not.toHaveProperty("rerankFallback");
+
+    const row = db.prepare("SELECT manifest_json FROM index_manifest WHERE id = 1").get() as {
+      manifest_json: string;
+    };
+    const manifest = JSON.parse(row.manifest_json) as Record<string, unknown>;
+    delete manifest.projections;
+    db.prepare("UPDATE index_manifest SET manifest_json = ? WHERE id = 1").run(
+      JSON.stringify(manifest),
+    );
+    const events: Array<Record<string, unknown>> = [];
+    await expect(
+      pipeline.search("alpha", { onTrace: (event) => events.push({ ...event }) }),
+    ).rejects.toBeInstanceOf(IndexNotReadyError);
+    const indexError = events.find((event) => event.stage === "index_check");
+    expect(indexError).toMatchObject({ status: "error", code: "index_stale" });
+    expect(PROJECTION_VERSION).toBe("1");
+  });
+
+  it("does not measure time when onTrace is absent and emits skipped stages for empty filters", async () => {
+    const document = makeDocument("doc-emptyfilters01");
+    await commitDoc(document, [makeChunk(document.id, 0, "alpha body")]);
+    const pipeline = makePipeline();
+    const result = await pipeline.search("alpha", {
+      filters: { documentIds: ["missing"] },
+    });
+    expect(result).toEqual({
+      contractVersion: "2",
+      query: "alpha",
+      indexVersion: store.getManifest()?.indexVersion,
+      hits: [],
+      context: [],
+    });
+
+    const events: Array<Record<string, unknown>> = [];
+    await pipeline.search("alpha", {
+      filters: { documentIds: ["missing"] },
+      onTrace: (event) => events.push({ ...event }),
+    });
+    expect(events.map((event) => [event.stage, event.status])).toEqual([
+      ["index_check", "ok"],
+      ["embed", "skipped"],
+      ["lexical", "skipped"],
+      ["dense", "skipped"],
+      ["fusion", "skipped"],
+      ["rerank", "skipped"],
+      ["context", "skipped"],
+    ]);
+    expect(events.find((event) => event.stage === "rerank")?.code).toBe("not_configured");
+  });
+
+  it("exposes table/image chunk types in evidence items and respects types", async () => {
+    const document = makeDocument("doc-types000000001");
+    const imageChunk = makeChunk(document.id, 0, "alpha figure caption", {
+      chunkType: "image" as ChunkType,
+      metadata: {
+        binding: "fallback_image",
+        linkedFigureIds: ["fig-1"],
+        media: [{ figureId: "fig-1", blockId: "b-img", page: 1, kind: "image" }],
+      },
+    });
+    const textChunk = makeChunk(document.id, 1, "alpha plain text");
+    await commitDoc(document, [imageChunk, textChunk]);
+    const result = await makePipeline().search("alpha", { filters: { chunkTypes: ["image"] } });
+    expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([imageChunk.id]);
+    expect(result.hits[0]?.chunkType).toBe("image");
+    expect(result.hits[0]?.citation.media?.[0]?.figureId).toBe("fig-1");
+
+    const relation: EvidenceRelation = {
+      kind: "neighbor_chunk",
+      anchorChunkId: "a",
+      anchorRank: 1,
+    };
+    expect(relation.kind).toBe("neighbor_chunk");
+  });
+});

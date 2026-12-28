@@ -1,6 +1,12 @@
 import { IndexNotReadyError } from "../errors.js";
-import type { IndexManifest } from "../models.js";
-import { LEXICAL_BACKEND, LEXICAL_BM25_B, LEXICAL_BM25_K1, LEXICAL_TOKENIZER } from "./sqlite.js";
+import type { IndexManifest, IndexProjectionInfo } from "../models.js";
+import {
+  canonicalJson,
+  LEXICAL_BACKEND,
+  LEXICAL_BM25_B,
+  LEXICAL_BM25_K1,
+  LEXICAL_TOKENIZER,
+} from "./sqlite.js";
 
 interface IndexCompatibilityInput {
   embeddingModel: string;
@@ -8,6 +14,8 @@ interface IndexCompatibilityInput {
   embeddingDimension?: number;
   requirePositiveDimension?: boolean;
   chunkingHash: string;
+  projectionVersion: string;
+  projections?: IndexProjectionInfo;
   vectorStore: { name: string; collection: string | null };
 }
 
@@ -60,6 +68,25 @@ export function indexCompatibilityIssues(
     issues.push({
       code: "index_stale",
       message: `chunking hash ${input.chunkingHash} does not match manifest chunking hash ${manifest.chunkingHash}`,
+    });
+  }
+  if (manifest.projections === undefined) {
+    issues.push({
+      code: "index_stale",
+      message: "manifest projections metadata is missing; re-ingest documents to rebuild the index",
+    });
+  } else if (manifest.projections.version !== input.projectionVersion) {
+    issues.push({
+      code: "index_stale",
+      message: `projection version ${input.projectionVersion} does not match manifest projection version ${manifest.projections.version}`,
+    });
+  } else if (
+    input.projections !== undefined &&
+    canonicalJson(manifest.projections) !== canonicalJson(input.projections)
+  ) {
+    issues.push({
+      code: "index_stale",
+      message: "manifest projections configuration does not match this runtime",
     });
   }
   if (

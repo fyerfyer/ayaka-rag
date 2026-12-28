@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ResolvedQdrantConfig } from "../../src/config.js";
+import type { ResolvedQdrantConfig } from "../../src/config/index.js";
 import { VectorStoreError } from "../../src/errors.js";
 import {
   type QdrantClientLike,

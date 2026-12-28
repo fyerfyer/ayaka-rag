@@ -271,7 +271,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
       "indexVersion",
       "query",
     ]);
-    expect(primary.contractVersion).toBe("1");
+    expect(primary.contractVersion).toBe("2");
     expect(primary.query).toBe("harvested");
     expect(primary.indexVersion).toBe(report.indexVersion);
     expect(primary.hits.length).toBeGreaterThan(0);
@@ -389,7 +389,9 @@ describe("fake end-to-end ingestion and retrieval", () => {
     expect(excludedType.hits).toEqual([]);
     expect(excludedType.context).toEqual([]);
     expect(excludedType.indexVersion).toBe(report.indexVersion);
-    const tableType = await instance.search("harvested", { filters: { chunkTypes: ["table"] } });
+    const tableType = await instance.search("harvested", {
+      filters: { chunkTypes: ["table_row"] },
+    });
     expect(tableType.hits).toEqual([]);
 
     // Repeat add of the same directory skips without parsing or embedding.

@@ -1,20 +1,27 @@
+import { CHUNKING_CONFIG, PROJECTION_CONFIG } from "../config/index.js";
 import {
   type Block,
   type Chunk,
+  type ImageAsset,
   makeChunkContentHash,
   makeChunkId,
   stableHashWithLength,
+  type Table,
+  type TableCell,
 } from "../models.js";
 import { canonicalJson } from "../storage/sqlite.js";
-
-export const CHUNKING_CONFIG = {
-  strategy: "section_max",
-  maxChars: 1800,
-  maxEmbeddingChars: 12000,
-} as const;
+import { bindImages } from "./multimodal.js";
+import {
+  buildTableProjectionChunks,
+  type ChunkDraft,
+  type TableProjectionConfig,
+} from "./table-projections.js";
 
 export function getChunkingHash(): string {
-  return stableHashWithLength(32, canonicalJson(CHUNKING_CONFIG));
+  return stableHashWithLength(
+    32,
+    canonicalJson({ text: CHUNKING_CONFIG, projections: PROJECTION_CONFIG }),
+  );
 }
 
 interface ChunkBlocksInput {
@@ -76,6 +83,17 @@ function splitTextBySentence(text: string, maxChars: number): string[] {
   return packed.map((chunkText) => chunkText.trim()).filter((chunkText) => chunkText.length > 0);
 }
 
+function makeEmbeddingText(
+  documentTitle: string | undefined,
+  sectionPath: readonly string[],
+  text: string,
+  maxEmbeddingChars: number,
+): string {
+  const context = [documentTitle ?? "", ...sectionPath].filter(Boolean).join(" | ");
+  const fullEmbeddingText = context ? `${context}\n${text}` : text;
+  return fullEmbeddingText.slice(0, maxEmbeddingChars);
+}
+
 export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
   const maxChars = input.maxChars ?? CHUNKING_CONFIG.maxChars;
   const maxEmbeddingChars = input.maxEmbeddingChars ?? CHUNKING_CONFIG.maxEmbeddingChars;
@@ -104,9 +122,12 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
       pageEnd = Math.max(pageEnd, block.pageIndex);
     }
 
-    const context = [input.documentTitle ?? "", ...sectionPath].filter(Boolean).join(" | ");
-    const fullEmbeddingText = context ? `${context}\n${text}` : text;
-    const embeddingText = fullEmbeddingText.slice(0, maxEmbeddingChars);
+    const embeddingText = makeEmbeddingText(
+      input.documentTitle,
+      sectionPath,
+      text,
+      maxEmbeddingChars,
+    );
     const chunkIndex = chunks.length;
 
     chunks.push({
@@ -174,5 +195,101 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
   }
 
   flush();
+  return chunks;
+}
+
+export interface BuildDocumentChunksInput {
+  documentId: string;
+  blocks: Block[];
+  tables: Table[];
+  cells: TableCell[];
+  documentTitle?: string;
+  imageAssets?: readonly ImageAsset[];
+  maxChars?: number;
+  maxEmbeddingChars?: number;
+}
+
+function finalizeChunk(
+  documentId: string,
+  chunkIndex: number,
+  draft: ChunkDraft,
+  documentTitle: string | undefined,
+  maxEmbeddingChars: number,
+): Chunk {
+  const sectionPath = [...draft.sectionPath];
+  return {
+    id: makeChunkId(documentId, chunkIndex),
+    documentId,
+    chunkIndex,
+    text: draft.text,
+    embeddingText: makeEmbeddingText(documentTitle, sectionPath, draft.text, maxEmbeddingChars),
+    pageStart: draft.pageStart,
+    pageEnd: draft.pageEnd,
+    sectionPath,
+    blockIds: [...draft.blockIds],
+    chunkType: draft.chunkType,
+    contentHash: makeChunkContentHash(draft.text),
+    tableId: draft.tableId,
+    cellIds: [...draft.cellIds],
+    rowIndex: draft.rowIndex,
+    headerPath: [...draft.headerPath],
+    unit: draft.unit,
+    metadata: draft.metadata,
+  };
+}
+
+export function buildDocumentChunks(input: BuildDocumentChunksInput): Chunk[] {
+  const maxChars = input.maxChars ?? CHUNKING_CONFIG.maxChars;
+  const maxEmbeddingChars = input.maxEmbeddingChars ?? CHUNKING_CONFIG.maxEmbeddingChars;
+  const textChunks = chunkBlocks({
+    documentId: input.documentId,
+    blocks: input.blocks,
+    ...(input.documentTitle === undefined ? {} : { documentTitle: input.documentTitle }),
+    maxChars,
+    maxEmbeddingChars,
+  });
+  const { textChunks: boundTextChunks, fallbackChunks } = bindImages({
+    documentId: input.documentId,
+    blocks: input.blocks,
+    textChunks,
+    ...(input.imageAssets === undefined ? {} : { imageAssets: input.imageAssets }),
+    config: PROJECTION_CONFIG.multimodal,
+    maxChunkChars: CHUNKING_CONFIG.maxChars,
+  });
+  const tableChunks = buildTableProjectionChunks({
+    ...(input.documentTitle === undefined ? {} : { documentTitle: input.documentTitle }),
+    blocks: input.blocks,
+    tables: input.tables,
+    cells: input.cells,
+    config: PROJECTION_CONFIG.table as TableProjectionConfig,
+  });
+
+  const drafts: ChunkDraft[] = [
+    ...boundTextChunks.map(
+      (chunk): ChunkDraft => ({
+        chunkType: chunk.chunkType,
+        text: chunk.text,
+        pageStart: chunk.pageStart,
+        pageEnd: chunk.pageEnd,
+        sectionPath: chunk.sectionPath,
+        blockIds: chunk.blockIds,
+        tableId: chunk.tableId,
+        cellIds: chunk.cellIds,
+        rowIndex: chunk.rowIndex,
+        headerPath: chunk.headerPath,
+        unit: chunk.unit,
+        metadata: chunk.metadata,
+      }),
+    ),
+    ...tableChunks,
+    ...fallbackChunks,
+  ];
+
+  const chunks: Chunk[] = [];
+  for (const draft of drafts) {
+    chunks.push(
+      finalizeChunk(input.documentId, chunks.length, draft, input.documentTitle, maxEmbeddingChars),
+    );
+  }
   return chunks;
 }

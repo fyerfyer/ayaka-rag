@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ResolvedEmbeddingConfig } from "../../src/config.js";
+import type { ResolvedEmbeddingConfig } from "../../src/config/index.js";
 import { EmbeddingError } from "../../src/errors.js";
 import { EmbeddingClient } from "../../src/indexing/embeddings.js";
 

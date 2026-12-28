@@ -6,7 +6,7 @@ import {
   normalizeParsed,
 } from "../../src/ingestion/normalizer/index.js";
 import { parseHtmlTable, parseMarkdownTable } from "../../src/ingestion/tables.js";
-import { makeBlockId, makeTableCellId, makeTableId } from "../../src/models.js";
+import { makeBlockId, makeFigureId, makeTableCellId, makeTableId } from "../../src/models.js";
 
 const fixtureUrl = (name: string) => new URL(`../fixtures/${name}`, import.meta.url);
 
@@ -54,7 +54,7 @@ describe("normalizeParsed", () => {
       baseInput(structuredContent, { auxiliaryPayload: aux, genericTitlePrefixes: [] }),
     );
 
-    expect(NORMALIZER_VERSION).toBe("slice1a-1");
+    expect(NORMALIZER_VERSION).toBe("2");
     expect(doc.title).toBe("Quarterly Review");
     expect(doc.metadata).toEqual({ schema: "docvortex.middle", schemaVersion: "2.0" });
     expect(doc.pages).toEqual([
@@ -179,12 +179,25 @@ describe("normalizeParsed", () => {
     );
 
     expect(doc.cells).toHaveLength(9);
+    const expectedHeaderPaths: Record<string, { row: string[]; col: string[] }> = {
+      "0:0": { row: [], col: [] },
+      "0:1": { row: ["Metric"], col: ["FY2024"] },
+      "1:1": { row: ["Metric"], col: ["Values"] },
+      "1:2": { row: ["Metric"], col: ["Values"] },
+      "2:0": { row: [], col: ["Metric"] },
+      "2:1": { row: ["Revenue"], col: ["Values", "FY2024"] },
+      "2:2": { row: ["Revenue"], col: ["Values", "FY2025"] },
+      "3:0": { row: [], col: ["Metric"] },
+      "3:1": { row: ["Margin"], col: ["Values", "FY2024"] },
+    };
     for (const cell of doc.cells) {
       expect(cell.tableId).toBe(table.id);
       expect(cell.documentId).toBe(documentId);
       expect(cell.id).toBe(makeTableCellId(table.id, cell.rowIndex, cell.colIndex));
-      expect(cell.rowHeaderPath).toEqual([]);
-      expect(cell.colHeaderPath).toEqual([]);
+      const expected = expectedHeaderPaths[`${cell.rowIndex}:${cell.colIndex}`];
+      expect(expected).toBeDefined();
+      expect(cell.rowHeaderPath).toEqual(expected?.row);
+      expect(cell.colHeaderPath).toEqual(expected?.col);
       expect(cell.normalizedText).toBe("");
       expect(cell.numberValue).toBeNull();
       expect(cell.unit).toBe("");
@@ -221,6 +234,7 @@ describe("normalizeParsed", () => {
     expect(imageBlock?.text).toBe("Revenue chart");
     if (!imageBlock) throw new Error("expected image block");
     expect(imageBlock.metadata.original_type).toBe("chart");
+    expect(imageBlock.metadata.figureId).toBe(makeFigureId(documentId, 1, 6));
     expect(doc.imageAssets).toHaveLength(1);
     const asset = doc.imageAssets[0];
     expect(asset).toBeDefined();
@@ -445,8 +459,10 @@ describe("normalizeParsed", () => {
     expect(doc.blocks[7]?.text).toBe("42");
     expect(doc.blocks[8]?.level).toBe(1);
     expect(doc.blocks[12]?.text).toBe("Figure caption");
+    expect(doc.blocks[12]?.metadata.figureId).toBe(makeFigureId(documentId, 1, 12));
     expect(doc.blocks[13]?.text).toBe("desc\ncap");
     expect(doc.blocks[13]?.metadata.original_type).toBe("figure");
+    expect(doc.blocks[13]?.metadata.figureId).toBe(makeFigureId(documentId, 1, 13));
     expect(doc.blocks[17]?.text).toBe("7");
     expect(doc.blocks[20]?.text).toBe("0");
     expect(doc.blocks[20]?.bbox).toBeNull();
@@ -619,6 +635,43 @@ describe("normalizeParsed", () => {
     expect(emptyBase64Block?.metadata.image_asset).toBeUndefined();
     expect(pathOnlyBlock?.metadata.image_asset).toBeUndefined();
     expect(doc.blocks).toHaveLength(8);
+  });
+
+  it("keeps raw table cell text and placeholder numeric fields without cleaning", () => {
+    const html = `<table>
+      <tr><th>Metric</th><th>Value</th><th>Change</th></tr>
+      <tr><td>Revenue</td><td>$1,000</td><td>25%</td></tr>
+      <tr><td>Margin</td><td>(2.5)</td><td>1.2M</td></tr>
+      <tr><td>Note</td><td>N/A</td><td></td></tr>
+    </table>`;
+    const payload = {
+      pages: [
+        {
+          page_idx: 0,
+          blocks: [{ type: "table", content: "", table_caption: ["Raw values"], html }],
+        },
+      ],
+    };
+    const doc = normalizeParsed(baseInput(payload));
+    expect(doc.tables).toHaveLength(1);
+    expect(doc.tables[0]?.unit).toBe("");
+    expect(doc.tables[0]?.scale).toBe(1);
+    const rawTexts = doc.cells.map((cell) => cell.text);
+    for (const raw of ["$1,000", "25%", "(2.5)", "N/A", "1.2M"]) {
+      expect(rawTexts).toContain(raw);
+    }
+    for (const cell of doc.cells) {
+      expect(cell.normalizedText).toBe("");
+      expect(cell.numberValue).toBeNull();
+      expect(cell.unit).toBe("");
+      expect(cell.scale).toBe(1);
+    }
+    const revenueHeader = doc.cells.find((cell) => cell.text === "Revenue");
+    expect(revenueHeader?.isHeader).toBe(false);
+    const thousandCell = doc.cells.find((cell) => cell.text === "$1,000");
+    expect(thousandCell?.isHeader).toBe(false);
+    expect(thousandCell?.rowHeaderPath).toEqual([]);
+    expect(thousandCell?.colHeaderPath).toEqual(["Value"]);
   });
 
   it("requires non-empty pages and exposes direct table parsers", () => {

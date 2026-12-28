@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import os from "node:os";
-import type { ResolvedQueueConfig } from "../config.js";
+import type { ResolvedQueueConfig } from "../config/index.js";
 import { AyakaRagError, JobError } from "../errors.js";
 import { errorMessage, type LogSink, sanitizeErrorMessage, writeDefaultLog } from "../logging.js";
 import type {

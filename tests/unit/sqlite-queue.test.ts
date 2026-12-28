@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Rag } from "../../src/client.js";
-import type { RagConfig, ResolvedQueueConfig } from "../../src/config.js";
+import type { RagConfig, ResolvedQueueConfig } from "../../src/config/index.js";
 import {
   AyakaRagError,
   JobError,

@@ -68,11 +68,11 @@ export function buildVectorRecords(
         chunkIndex: chunk.chunkIndex,
         sectionPath: [...chunk.sectionPath],
         blockIds: [...chunk.blockIds],
-        tableId: null,
-        rowIndex: null,
-        cellIds: [],
-        headerPath: [],
-        unit: "",
+        tableId: chunk.tableId,
+        rowIndex: chunk.rowIndex,
+        cellIds: [...chunk.cellIds],
+        headerPath: [...chunk.headerPath],
+        unit: chunk.unit,
       },
     };
   });

@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { PROJECTION_CONFIG } from "../../src/config/index.js";
 import { LexicalIndex, rebuildLexicalProjection } from "../../src/indexing/lexical.js";
 import {
   type Chunk,
@@ -57,7 +58,7 @@ function commitDoc(
     pageCount: 1,
     parserVersion: "mineru-2026",
     parserFingerprint: "fingerprint-1",
-    normalizerVersion: "slice1a-1",
+    normalizerVersion: "2",
     createdAt: "2026-12-24T00:00:00Z",
     metadata: {},
   };
@@ -72,6 +73,7 @@ function commitDoc(
     chunkingHash: "chunking-hash",
     embedding: { model: "embed-model", normalize: true, dimension: 4 },
     vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
+    projections: PROJECTION_CONFIG,
   };
   store.commitDocument(input);
 }
@@ -231,7 +233,7 @@ describe("LexicalIndex", () => {
       chunks.push(makeChunk(docId, index, "needle"));
     }
     const target = makeChunk(docId, 259, `needle ${filler}`, {
-      chunkType: "table" as unknown as Chunk["chunkType"],
+      chunkType: "table_row" as unknown as Chunk["chunkType"],
     });
     chunks.push(target);
     commitDoc(store, docId, chunks);
@@ -252,7 +254,7 @@ describe("LexicalIndex", () => {
     expect(unfiltered).toHaveLength(10);
     expect(unfiltered.map((hit) => hit.chunkId)).not.toContain(target.id);
 
-    expect(hitIds(index.search("needle", 10, { chunkType: "table" }))).toEqual([target.id]);
+    expect(hitIds(index.search("needle", 10, { chunkType: "table_row" }))).toEqual([target.id]);
     const textHits = index.search("needle", 10, { chunkType: "text" });
     expect(textHits).toHaveLength(10);
     expect(textHits.map((hit) => hit.chunkId)).not.toContain(target.id);

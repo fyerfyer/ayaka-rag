@@ -104,6 +104,115 @@ function parseMetadata(raw: string, label: string): Record<string, unknown> {
   return value;
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+const VALID_CHUNK_TYPES = new Set(["text", "table_row", "table_cell", "table_schema", "image"]);
+
+function assertValidProjectionMetadata(metadata: Record<string, unknown>, label: string): void {
+  if (!isNonEmptyString(metadata.tableId)) {
+    throw new StorageError(`Invalid projection tableId in ${label}`, {
+      code: "schema_mismatch",
+    });
+  }
+  const projection = metadata.projection;
+  if (projection === "table_schema") {
+    if (metadata.rowIndex !== undefined && metadata.rowIndex !== null) {
+      throw new StorageError(`Invalid projection rowIndex in ${label}`, {
+        code: "schema_mismatch",
+      });
+    }
+  } else if (
+    typeof metadata.rowIndex !== "number" ||
+    !Number.isInteger(metadata.rowIndex) ||
+    metadata.rowIndex < 0
+  ) {
+    throw new StorageError(`Invalid projection rowIndex in ${label}`, {
+      code: "schema_mismatch",
+    });
+  }
+  if (projection === "table_cell") {
+    if (
+      typeof metadata.colIndex !== "number" ||
+      !Number.isInteger(metadata.colIndex) ||
+      metadata.colIndex < 0
+    ) {
+      throw new StorageError(`Invalid projection colIndex in ${label}`, {
+        code: "schema_mismatch",
+      });
+    }
+  } else if (metadata.colIndex !== undefined) {
+    throw new StorageError(`Invalid projection colIndex in ${label}`, {
+      code: "schema_mismatch",
+    });
+  }
+  if (metadata.truncated !== undefined && typeof metadata.truncated !== "boolean") {
+    throw new StorageError(`Invalid projection truncated flag in ${label}`, {
+      code: "schema_mismatch",
+    });
+  }
+}
+
+function validateChunkMetadata(metadata: Record<string, unknown>, label: string): void {
+  if (metadata.media !== undefined) {
+    const media = metadata.media;
+    if (!Array.isArray(media) || media.length === 0) {
+      throw new StorageError(`Invalid media metadata in ${label}`, { code: "schema_mismatch" });
+    }
+    for (const entry of media) {
+      if (
+        !isRecord(entry) ||
+        !isNonEmptyString(entry.figureId) ||
+        !isNonEmptyString(entry.blockId) ||
+        typeof entry.page !== "number" ||
+        !Number.isInteger(entry.page) ||
+        entry.page < 1 ||
+        entry.kind !== "image" ||
+        (entry.assetName !== undefined && typeof entry.assetName !== "string") ||
+        (entry.mimeType !== undefined && typeof entry.mimeType !== "string")
+      ) {
+        throw new StorageError(`Invalid media metadata in ${label}`, { code: "schema_mismatch" });
+      }
+    }
+  }
+  if (metadata.linkedFigureIds !== undefined) {
+    const linked = metadata.linkedFigureIds;
+    if (!Array.isArray(linked) || linked.some((item) => !isNonEmptyString(item))) {
+      throw new StorageError(`Invalid linkedFigureIds metadata in ${label}`, {
+        code: "schema_mismatch",
+      });
+    }
+  }
+  if (metadata.projection !== undefined) {
+    const projection = metadata.projection;
+    if (
+      projection !== "table_schema" &&
+      projection !== "table_row" &&
+      projection !== "table_cell"
+    ) {
+      throw new StorageError(`Invalid projection metadata in ${label}`, {
+        code: "schema_mismatch",
+      });
+    }
+    assertValidProjectionMetadata(metadata, label);
+  }
+  if (
+    metadata.binding !== undefined &&
+    metadata.binding !== "inline_neighbor" &&
+    metadata.binding !== "fallback_image"
+  ) {
+    throw new StorageError(`Invalid binding metadata in ${label}`, {
+      code: "schema_mismatch",
+    });
+  }
+  if (metadata.truncatedBinding !== undefined && typeof metadata.truncatedBinding !== "boolean") {
+    throw new StorageError(`Invalid truncatedBinding metadata in ${label}`, {
+      code: "schema_mismatch",
+    });
+  }
+}
+
 function parseStringArray(raw: string, label: string): string[] {
   const value = parseJsonColumn<unknown>(raw, label);
   if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
@@ -208,6 +317,13 @@ export function mapTableCellRow(row: TableCellRow): TableCell {
 }
 
 export function mapChunkRow(row: ChunkRow): Chunk {
+  if (!VALID_CHUNK_TYPES.has(row.chunk_type)) {
+    throw new StorageError(`Invalid chunk_type in chunks for ${row.id}`, {
+      code: "schema_mismatch",
+    });
+  }
+  const metadata = parseMetadata(row.metadata_json, `chunks.metadata_json for ${row.id}`);
+  validateChunkMetadata(metadata, `chunks.metadata_json for ${row.id}`);
   return {
     id: row.id,
     documentId: row.document_id,
@@ -220,17 +336,11 @@ export function mapChunkRow(row: ChunkRow): Chunk {
     blockIds: parseStringArray(row.block_ids, `chunks.block_ids for ${row.id}`),
     chunkType: row.chunk_type as Chunk["chunkType"],
     contentHash: row.content_hash,
-    tableId: row.table_id as Chunk["tableId"],
-    cellIds: parseStringArray(
-      row.cell_ids,
-      `chunks.cell_ids for ${row.id}`,
-    ) as unknown as Chunk["cellIds"],
-    rowIndex: row.row_index as Chunk["rowIndex"],
-    headerPath: parseStringArray(
-      row.header_path,
-      `chunks.header_path for ${row.id}`,
-    ) as unknown as Chunk["headerPath"],
-    unit: row.unit as Chunk["unit"],
-    metadata: parseMetadata(row.metadata_json, `chunks.metadata_json for ${row.id}`),
+    tableId: row.table_id,
+    cellIds: parseStringArray(row.cell_ids, `chunks.cell_ids for ${row.id}`),
+    rowIndex: row.row_index,
+    headerPath: parseStringArray(row.header_path, `chunks.header_path for ${row.id}`),
+    unit: row.unit,
+    metadata,
   };
 }

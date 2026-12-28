@@ -5,6 +5,7 @@ import type {
   Chunk,
   Document,
   IndexManifest,
+  IndexProjectionInfo,
   KBCounts,
   Page,
   SearchFilters,
@@ -52,6 +53,7 @@ export interface CommitDocumentInput {
   chunkingHash: string;
   embedding: IndexManifest["embedding"];
   vectorStore: IndexManifest["vectorStore"];
+  projections: IndexProjectionInfo;
 }
 
 interface OldChunkRef {
@@ -239,6 +241,44 @@ export class EvidenceStore {
     });
   }
 
+  getAdjacentChunks(documentId: string, chunkIndex: number, window = 1): Chunk[] {
+    return this.wrap(() => {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM chunks
+           WHERE document_id = ?
+             AND chunk_index BETWEEN ? AND ?
+             AND chunk_index != ?
+           ORDER BY ABS(chunk_index - ?) ASC, chunk_index ASC, id ASC`,
+        )
+        .all(
+          documentId,
+          chunkIndex - window,
+          chunkIndex + window,
+          chunkIndex,
+          chunkIndex,
+        ) as ChunkRow[];
+      return row.map(mapChunkRow);
+    });
+  }
+
+  getTableRowChunks(tableId: string, rowIndex: number, window = 1): Chunk[] {
+    return this.wrap(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM chunks
+           WHERE chunk_type = 'table_row'
+             AND table_id = ?
+             AND row_index IS NOT NULL
+             AND row_index BETWEEN ? AND ?
+             AND row_index != ?
+           ORDER BY ABS(row_index - ?) ASC, row_index ASC, id ASC`,
+        )
+        .all(tableId, rowIndex - window, rowIndex + window, rowIndex, rowIndex) as ChunkRow[];
+      return rows.map(mapChunkRow);
+    });
+  }
+
   filterChunkIds(filters: SearchFilters): Set<string> {
     return this.wrap(() => {
       const clauses: string[] = [];
@@ -351,6 +391,8 @@ export class EvidenceStore {
           embeddingDimension:
             existingManifest.counts.chunks > 0 ? input.embedding.dimension : undefined,
           chunkingHash: input.chunkingHash,
+          projectionVersion: input.projections.version,
+          projections: input.projections,
           vectorStore: input.vectorStore,
         });
       }
@@ -418,6 +460,7 @@ export class EvidenceStore {
           b: LEXICAL_BM25_B,
         },
         counts: { documents: counts.documents, chunks: counts.chunks },
+        projections: input.projections,
         builtAt: utcNow(),
       };
       writeManifest(this.db, manifest);

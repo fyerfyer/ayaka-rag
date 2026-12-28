@@ -1,11 +1,13 @@
 import path from "node:path";
 import {
+  PROJECTION_CONFIG,
+  PROJECTION_VERSION,
   type RagConfig,
   type RagDependencies,
   type ResolvedConfig,
   type ResolvedQueueConfig,
   resolveConfig,
-} from "./config.js";
+} from "./config/index.js";
 import { AyakaRagError, ConfigError } from "./errors.js";
 import { getChunkingHash } from "./indexing/chunking.js";
 import { EmbeddingClient } from "./indexing/embeddings.js";
@@ -22,6 +24,7 @@ import { JobHandle } from "./queue/job-handle.js";
 import { SqliteQueueBackend } from "./queue/sqlite-backend.js";
 import { loadLanguageResource } from "./resources.js";
 import { RetrievalPipeline } from "./retrieval/pipeline.js";
+import { RerankClient } from "./retrieval/rerank.js";
 import { ArtifactStore } from "./storage/artifacts.js";
 import { EvidenceStore } from "./storage/evidence-store.js";
 import { assertIndexCompatible, indexCompatibilityIssues } from "./storage/index-compat.js";
@@ -36,6 +39,7 @@ interface RagRuntime {
   parser: Parser;
   vectorStore: VectorStore;
   embedder: EmbeddingClient;
+  rerank: RerankClient | null;
   lexical: LexicalIndex;
   engine: IngestionEngine;
   pipeline: RetrievalPipeline;
@@ -66,6 +70,7 @@ export class Rag {
     let createdParser: Parser | null = null;
     let createdVectorStore: VectorStore | null = null;
     let embedder: EmbeddingClient | null = null;
+    let rerank: RerankClient | null = null;
     try {
       db = openDatabase(path.join(resolved.dataDir, "ayaka.sqlite3"));
       const store = new EvidenceStore(db);
@@ -100,6 +105,7 @@ export class Rag {
       }
 
       embedder = new EmbeddingClient(resolved.embedding);
+      rerank = resolved.rerank === null ? null : new RerankClient(resolved.rerank);
       const lexical = new LexicalIndex(db, { stopwords: language.stopwords });
       const chunkingHash = getChunkingHash();
       const engine = new IngestionEngine({
@@ -124,6 +130,8 @@ export class Rag {
         chunkingHash,
         defaultTopK: resolved.retrieval.topK,
         defaultMaxContextChars: resolved.retrieval.maxContextChars,
+        rerankClient: rerank,
+        rerankEnabled: resolved.retrieval.rerank,
       });
       const queue = new SqliteQueueBackend({ db, queueConfig: resolved.queue, engine });
 
@@ -135,6 +143,7 @@ export class Rag {
         parser,
         vectorStore,
         embedder,
+        rerank,
         lexical,
         engine,
         pipeline,
@@ -152,9 +161,11 @@ export class Rag {
       const ownedParser = createdParser;
       const ownedVectorStore = createdVectorStore;
       const createdEmbedder = embedder;
+      const createdRerank = rerank;
       if (ownedParser !== null) await attempt(() => ownedParser.close());
       if (ownedVectorStore !== null) await attempt(() => ownedVectorStore.close());
       if (createdEmbedder !== null) await attempt(() => createdEmbedder.close());
+      if (createdRerank !== null) await attempt(() => createdRerank.close());
       await attempt(() => {
         if (db?.open) db.close();
       });
@@ -186,6 +197,8 @@ export class Rag {
       embeddingModel: this.deps.resolved.embedding.model,
       embeddingNormalize: this.deps.resolved.embedding.normalize,
       chunkingHash: getChunkingHash(),
+      projectionVersion: PROJECTION_VERSION,
+      projections: PROJECTION_CONFIG,
       vectorStore: {
         name: this.deps.vectorStore.name,
         collection: this.deps.vectorStore.collection,
@@ -237,6 +250,8 @@ export class Rag {
           embeddingNormalize: resolved.embedding.normalize,
           requirePositiveDimension: counts.chunks > 0,
           chunkingHash: getChunkingHash(),
+          projectionVersion: PROJECTION_VERSION,
+          projections: PROJECTION_CONFIG,
           vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
         })) {
           issues.push(issue.message);
@@ -312,7 +327,7 @@ export class Rag {
   }
 
   private async performClose(): Promise<void> {
-    const { queue, parser, vectorStore, embedder, db, instanceLock } = this.deps;
+    const { queue, parser, vectorStore, embedder, rerank, db, instanceLock } = this.deps;
     let firstError: unknown;
     const attempt = async (action: () => Promise<void> | void): Promise<void> => {
       try {
@@ -325,6 +340,9 @@ export class Rag {
     await attempt(() => parser.close());
     await attempt(() => vectorStore.close());
     await attempt(() => embedder.close());
+    await attempt(async () => {
+      if (rerank !== null) await rerank.close();
+    });
     await attempt(() => {
       if (db.open) db.close();
     });

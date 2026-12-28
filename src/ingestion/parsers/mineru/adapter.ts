@@ -1,6 +1,6 @@
 import path from "node:path";
 import pRetry from "p-retry";
-import type { ResolvedMineruConfig } from "../../../config.js";
+import type { ResolvedMineruConfig } from "../../../config/index.js";
 import { InvalidArgumentError, ParserError } from "../../../errors.js";
 import { clipText } from "../../../logging.js";
 import { NORMALIZER_VERSION, stableHash } from "../../../models.js";

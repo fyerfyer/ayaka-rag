@@ -3,12 +3,14 @@ import {
   type Block,
   type ImageAsset,
   makeBlockId,
+  makeFigureId,
   makeTableCellId,
   makeTableId,
   type Page,
   type Table,
   type TableCell,
 } from "../../models.js";
+import { computeTableCellHeaderPaths } from "../tables.js";
 import { extractImageAsset } from "./images.js";
 import { gridToText, resolveTable } from "./tables.js";
 import {
@@ -136,7 +138,14 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
             unit: "",
             scale: 1,
           };
+          const headerPaths = new Map(
+            computeTableCellHeaderPaths(grid).map((info) => [
+              `${info.rowIndex}:${info.colIndex}`,
+              info,
+            ]),
+          );
           for (const cell of grid.cells) {
+            const headerInfo = headerPaths.get(`${cell.rowIndex}:${cell.colIndex}`);
             cells.push({
               id: makeTableCellId(tableId, cell.rowIndex, cell.colIndex),
               tableId,
@@ -146,9 +155,9 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
               rowSpan: cell.rowSpan,
               colSpan: cell.colSpan,
               text: cell.text,
-              isHeader: cell.isHeader,
-              rowHeaderPath: [],
-              colHeaderPath: [],
+              isHeader: headerInfo?.isHeader ?? cell.isHeader,
+              rowHeaderPath: headerInfo ? [...headerInfo.rowHeaderPath] : [],
+              colHeaderPath: headerInfo ? [...headerInfo.colHeaderPath] : [],
               normalizedText: "",
               numberValue: null,
               unit: "",
@@ -181,7 +190,10 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
         const image = extractImageAsset(rawBlock);
         if (!text && !image) continue;
 
-        const metadata: Record<string, unknown> = { original_type: originalType };
+        const metadata: Record<string, unknown> = {
+          original_type: originalType,
+          figureId: makeFigureId(input.documentId, pageIndex, keptOrder),
+        };
         if (notes.footnotes.length > 0) {
           metadata.footnotes = notes.footnotes;
         }

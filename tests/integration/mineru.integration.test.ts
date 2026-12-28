@@ -6,7 +6,7 @@ import { MinerUAdapter } from "../../src/ingestion/parsers/mineru/index.js";
 import { makeDocumentId, sha256Hex } from "../../src/models.js";
 
 const enabled = process.env.AYAKA_INTEGRATION === "1";
-const baseUrl = process.env.AYAKA_MINERU_URL ?? "http://127.0.0.1:8002";
+const baseUrl = process.env.AYAKA_MINERU_URL ?? "http://127.0.0.1:8003";
 const fixturePath = path.resolve(import.meta.dirname, "../fixtures/mineru/tiny.pdf");
 
 describe.skipIf(!enabled)("MinerU integration", () => {

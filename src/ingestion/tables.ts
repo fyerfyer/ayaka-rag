@@ -189,6 +189,62 @@ function markdownCellText(cell: unknown): string {
   return "";
 }
 
+export interface TableCellHeaderPaths {
+  rowIndex: number;
+  colIndex: number;
+  isHeader: boolean;
+  rowHeaderPath: string[];
+  colHeaderPath: string[];
+}
+
+function appendUniquePath(path: string[], seen: Set<string>, value: string, ownText: string): void {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === ownText || seen.has(trimmed)) return;
+  seen.add(trimmed);
+  path.push(trimmed);
+}
+
+export function computeTableCellHeaderPaths(grid: ParsedTableGrid): TableCellHeaderPaths[] {
+  const coverage: Array<Array<ParsedTableGridCell | null>> = Array.from(
+    { length: grid.nRows },
+    () => Array.from({ length: grid.nCols }, () => null),
+  );
+  for (const cell of grid.cells) {
+    for (let r = cell.rowIndex; r < cell.rowIndex + cell.rowSpan; r += 1) {
+      const coverageRow = coverage[r];
+      if (!coverageRow) continue;
+      for (let c = cell.colIndex; c < cell.colIndex + cell.colSpan; c += 1) {
+        if (c < grid.nCols) coverageRow[c] = cell;
+      }
+    }
+  }
+
+  return grid.cells.map((cell) => {
+    const ownText = cell.text.trim();
+    const colHeaderPath: string[] = [];
+    const seenCol = new Set<string>();
+    for (let r = 0; r < grid.headerRows; r += 1) {
+      const covering = coverage[r]?.[cell.colIndex] ?? null;
+      if (covering === null) continue;
+      appendUniquePath(colHeaderPath, seenCol, covering.text, ownText);
+    }
+    const rowHeaderPath: string[] = [];
+    const seenRow = new Set<string>();
+    for (let c = 0; c < grid.headerCols; c += 1) {
+      const covering = coverage[cell.rowIndex]?.[c] ?? null;
+      if (covering === null) continue;
+      appendUniquePath(rowHeaderPath, seenRow, covering.text, ownText);
+    }
+    return {
+      rowIndex: cell.rowIndex,
+      colIndex: cell.colIndex,
+      isHeader: cell.isHeader || cell.rowIndex < grid.headerRows || cell.colIndex < grid.headerCols,
+      rowHeaderPath,
+      colHeaderPath,
+    };
+  });
+}
+
 export function parseMarkdownTable(markdown: string): ParsedTableGrid | null {
   const tokens: unknown[] = marked.lexer(markdown);
   const table = findTableToken(tokens);

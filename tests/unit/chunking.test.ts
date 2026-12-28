@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { CHUNKING_CONFIG, chunkBlocks } from "../../src/indexing/chunking.js";
+import { CHUNKING_CONFIG } from "../../src/config/index.js";
+import { chunkBlocks } from "../../src/indexing/chunking.js";
 import { type Block, makeChunkContentHash, makeChunkId } from "../../src/models.js";
 
 const documentId = "doc-0123456789abcdef";

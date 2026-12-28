@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Rag } from "../../src/client.js";
-import { type RagConfig, resolveConfig } from "../../src/config.js";
+import { type RagConfig, resolveConfig } from "../../src/config/index.js";
 import { AyakaRagError, ConfigError, InvalidArgumentError } from "../../src/errors.js";
 import type { VectorStore } from "../../src/indexing/vectorstores/types.js";
 import type { Parser } from "../../src/ingestion/parsers/types.js";

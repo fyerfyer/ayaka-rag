@@ -1,18 +1,32 @@
-import { EmbeddingError, IndexNotReadyError, InvalidArgumentError } from "../errors.js";
+import { PROJECTION_CONFIG, PROJECTION_VERSION, RETRIEVAL_POLICY } from "../config/index.js";
+import {
+  EmbeddingError,
+  IndexNotReadyError,
+  InvalidArgumentError,
+  RerankError,
+  StorageError,
+} from "../errors.js";
 import type { LexicalIndex } from "../indexing/lexical.js";
 import type { VectorQuery, VectorStore } from "../indexing/vectorstores/types.js";
+import { clipText, sanitizeErrorMessage, writeDefaultLog } from "../logging.js";
 import {
+  type Chunk,
   type Citation,
   type CitationLocator,
   type CitationSource,
   CONTRACT_VERSION,
   type Document,
   type EvidenceItem,
+  type EvidenceRelation,
+  type EvidenceScores,
   type IndexManifest,
+  type MediaReference,
   type RetrievedChunk,
   type SearchFilters,
   type SearchOptions,
   type SearchResult,
+  type SearchTraceEvent,
+  type SearchTraceStage,
   sha256Hex,
 } from "../models.js";
 import { analyzeQuery } from "../query/rules.js";
@@ -20,6 +34,7 @@ import type { EvidenceStore } from "../storage/evidence-store.js";
 import { assertIndexCompatible } from "../storage/index-compat.js";
 import { buildContext } from "./context.js";
 import { type FusedHit, type RankedItem, reciprocalRankFusion } from "./fusion.js";
+import type { RerankClient } from "./rerank.js";
 
 interface RetrievalEmbedder {
   embed(texts: string[], options?: { signal?: AbortSignal }): Promise<number[][]>;
@@ -35,12 +50,21 @@ export interface RetrievalPipelineOptions {
   chunkingHash: string;
   defaultTopK: number;
   defaultMaxContextChars: number;
+  rerankClient?: RerankClient | null;
+  rerankEnabled?: boolean;
 }
 
 interface ValidatedSearchOptions {
   topK: number;
   maxContextChars: number;
   filters: SearchFilters | undefined;
+  rerank: boolean | undefined;
+  onTrace: ((event: SearchTraceEvent) => void) | undefined;
+}
+
+interface RerankResolution {
+  enabled: boolean;
+  skipCode: "not_configured" | "disabled" | "no_candidates";
 }
 
 const KNOWN_FILTER_KEYS = new Set(["documentIds", "pages", "chunkTypes", "excludeChunkTypes"]);
@@ -105,8 +129,20 @@ function validateSearchOptions(
   if (!Number.isInteger(maxContextChars) || maxContextChars < 1) {
     throw new InvalidArgumentError("maxContextChars must be a positive integer");
   }
+  if (options?.rerank !== undefined && typeof options.rerank !== "boolean") {
+    throw new InvalidArgumentError("rerank must be a boolean");
+  }
+  if (options?.onTrace !== undefined && typeof options.onTrace !== "function") {
+    throw new InvalidArgumentError("onTrace must be a function");
+  }
   const filters = validateFilters(options?.filters);
-  return { topK, maxContextChars, filters };
+  return {
+    topK,
+    maxContextChars,
+    filters,
+    rerank: options?.rerank,
+    onTrace: options?.onTrace,
+  };
 }
 
 function validateEmbeddingResponse(rows: unknown, expectedDimension: number): number[] {
@@ -148,7 +184,69 @@ function pageRange(pageStart: number, pageEnd: number): number[] {
   return pages;
 }
 
-function toEvidenceItem(chunk: RetrievedChunk, document: Document): EvidenceItem {
+function errorCode(error: unknown): string {
+  if (
+    error instanceof Error &&
+    "code" in error &&
+    typeof (error as { code?: unknown }).code === "string"
+  ) {
+    return (error as { code: string }).code;
+  }
+  return "error";
+}
+
+function mediaFromMetadata(metadata: Record<string, unknown>): MediaReference[] | undefined {
+  if (metadata.media === undefined) return undefined;
+  const raw = metadata.media;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new StorageError("Invalid chunk media metadata", { code: "schema_mismatch" });
+  }
+  const media: MediaReference[] = [];
+  for (const entry of raw) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.figureId !== "string" ||
+      entry.figureId.length === 0 ||
+      typeof entry.blockId !== "string" ||
+      entry.blockId.length === 0 ||
+      typeof entry.page !== "number" ||
+      !Number.isInteger(entry.page) ||
+      entry.page < 1 ||
+      entry.kind !== "image" ||
+      (entry.assetName !== undefined && typeof entry.assetName !== "string") ||
+      (entry.mimeType !== undefined && typeof entry.mimeType !== "string")
+    ) {
+      throw new StorageError("Invalid chunk media metadata", { code: "schema_mismatch" });
+    }
+    const reference: MediaReference = {
+      figureId: entry.figureId,
+      blockId: entry.blockId,
+      page: entry.page,
+      kind: "image",
+    };
+    if (typeof entry.assetName === "string") reference.assetName = entry.assetName;
+    if (typeof entry.mimeType === "string") reference.mimeType = entry.mimeType;
+    media.push(reference);
+  }
+  return media;
+}
+
+function relationFromChunk(chunk: RetrievedChunk): EvidenceRelation | undefined {
+  const metadata = chunk.metadata;
+  if (metadata.expansion !== "neighbor") return undefined;
+  const kind = metadata.neighborKind;
+  if (kind !== "neighbor_chunk" && kind !== "neighbor_table_row") return undefined;
+  const anchorChunkId = metadata.anchorChunkId;
+  const anchorRank = metadata.anchorRank;
+  if (typeof anchorChunkId !== "string" || typeof anchorRank !== "number") return undefined;
+  return { kind, anchorChunkId, anchorRank };
+}
+
+function toEvidenceItem(
+  chunk: RetrievedChunk,
+  document: Document,
+  relation?: EvidenceRelation,
+): EvidenceItem {
   const source: CitationSource = {
     uri: document.sourcePath,
     filename: document.filename,
@@ -162,6 +260,16 @@ function toEvidenceItem(chunk: RetrievedChunk, document: Document): EvidenceItem
     sectionPath: [...chunk.sectionPath],
     blockIds: [...chunk.blockIds],
   };
+  if (typeof chunk.tableId === "string" && chunk.tableId.length > 0) {
+    locator.tableId = chunk.tableId;
+  }
+  if (typeof chunk.rowIndex === "number") {
+    locator.rowIndex = chunk.rowIndex;
+  }
+  if (chunk.cellIds.length > 0) {
+    locator.cellIds = [...chunk.cellIds];
+  }
+  const media = mediaFromMetadata(chunk.metadata);
   const citation: Citation = {
     id: chunk.chunkId,
     documentId: chunk.documentId,
@@ -170,16 +278,23 @@ function toEvidenceItem(chunk: RetrievedChunk, document: Document): EvidenceItem
     source,
     locator,
   };
-  return {
+  if (media !== undefined) citation.media = media;
+  const scores: EvidenceScores = { channels: { ...chunk.scores.channels } };
+  if (relation === undefined) {
+    scores.fused = chunk.score;
+  }
+  if (chunk.scores.rerank !== undefined) {
+    scores.rerank = chunk.scores.rerank;
+  }
+  const item: EvidenceItem = {
     citation,
     content: chunk.text,
     chunkType: chunk.chunkType,
     rank: chunk.rank,
-    scores: {
-      fused: chunk.score,
-      channels: { ...chunk.scores.channels },
-    },
+    scores,
   };
+  if (relation !== undefined) item.relation = relation;
+  return item;
 }
 
 export class RetrievalPipeline {
@@ -197,15 +312,68 @@ export class RetrievalPipeline {
     if (trimmed.length === 0) {
       throw new InvalidArgumentError("query must not be empty");
     }
-    const { topK, maxContextChars, filters } = validateSearchOptions(
+    const { topK, maxContextChars, filters, rerank, onTrace } = validateSearchOptions(
       options,
       this.options.defaultTopK,
       this.options.defaultMaxContextChars,
     );
+    const rerankResolution = this.resolveRerank(rerank);
 
-    const manifest = await this.validateIndexReady();
+    const startTrace = (): number => (onTrace === undefined ? 0 : performance.now());
+    const reportTraceCallbackError = (error: unknown): void => {
+      writeDefaultLog({
+        level: "warn",
+        scope: "retrieval",
+        message: clipText(`Search onTrace callback failed: ${sanitizeErrorMessage(error)}`, 450),
+      });
+    };
+    const emitTrace = (
+      stage: SearchTraceStage,
+      status: SearchTraceEvent["status"],
+      startedAt: number,
+      extra: { code?: string; retries?: number; candidates?: number } = {},
+    ): void => {
+      if (onTrace === undefined) return;
+      const event: SearchTraceEvent = {
+        stage,
+        durationMs: Math.max(0, performance.now() - startedAt),
+        status,
+      };
+      if (extra.code !== undefined) event.code = extra.code;
+      if (extra.retries !== undefined) event.retries = extra.retries;
+      if (extra.candidates !== undefined) event.candidates = extra.candidates;
+      try {
+        const result = (onTrace as (event: SearchTraceEvent) => unknown)(event);
+        if (
+          result !== null &&
+          result !== undefined &&
+          typeof (result as { then?: unknown }).then === "function"
+        ) {
+          void Promise.resolve(result).catch(reportTraceCallbackError);
+        }
+      } catch (error) {
+        reportTraceCallbackError(error);
+      }
+    };
+
+    const indexStart = startTrace();
+    let manifest: IndexManifest;
+    try {
+      manifest = await this.validateIndexReady();
+    } catch (error) {
+      emitTrace("index_check", "error", indexStart, { code: errorCode(error) });
+      throw error;
+    }
+    emitTrace("index_check", "ok", indexStart);
+
     const allowedIds = filters !== undefined ? this.options.store.filterChunkIds(filters) : null;
     if (allowedIds !== null && allowedIds.size === 0) {
+      emitTrace("embed", "skipped", startTrace(), { code: "empty_filters" });
+      emitTrace("lexical", "skipped", startTrace(), { code: "empty_filters" });
+      emitTrace("dense", "skipped", startTrace(), { code: "empty_filters" });
+      emitTrace("fusion", "skipped", startTrace(), { code: "empty_filters" });
+      emitTrace("rerank", "skipped", startTrace(), { code: rerankResolution.skipCode });
+      emitTrace("context", "skipped", startTrace(), { code: "empty_filters" });
       return {
         contractVersion: CONTRACT_VERSION,
         query: trimmed,
@@ -216,83 +384,338 @@ export class RetrievalPipeline {
     }
 
     const plan = analyzeQuery(trimmed);
-    const channelTopK = Math.max(40, topK);
+    const rerankClient = this.options.rerankClient ?? null;
+    const channelTopK =
+      rerankResolution.enabled && rerankClient !== null
+        ? Math.max(RETRIEVAL_POLICY.channelTopKFloor, topK, rerankClient.maxCandidates)
+        : Math.max(RETRIEVAL_POLICY.channelTopKFloor, topK);
     // Start the embedding network request before doing independent local lexical work.
+    const embedStart = startTrace();
     const embeddingPromise = this.options.embedder.embed([trimmed]);
     // Local synchronous work below may throw before awaiting; mark the promise as handled so a
     // later rejection cannot surface as an unhandled rejection.
     embeddingPromise.catch(() => {});
-    const lexicalHits: RankedItem[] = this.options.lexical.search(trimmed, channelTopK, {
-      allowedIds: allowedIds ?? undefined,
-    });
-    const exactHits: RankedItem[] =
-      plan.useExactChannel && plan.exactTerms.length > 0
-        ? this.searchExact(plan.exactTerms, allowedIds)
-        : [];
-    const embeddingRows = await embeddingPromise;
-    const queryVector = validateEmbeddingResponse(embeddingRows, manifest.embedding.dimension);
+    const lexicalStart = startTrace();
+    let lexicalHits: RankedItem[];
+    let exactHits: RankedItem[];
+    try {
+      lexicalHits = this.options.lexical.search(trimmed, channelTopK, {
+        allowedIds: allowedIds ?? undefined,
+      });
+      exactHits =
+        plan.useExactChannel && plan.exactTerms.length > 0
+          ? this.searchExact(plan.exactTerms, allowedIds)
+          : [];
+      emitTrace("lexical", "ok", lexicalStart, { candidates: lexicalHits.length });
+    } catch (error) {
+      emitTrace("lexical", "error", lexicalStart, { code: errorCode(error) });
+      throw error;
+    }
+
+    let queryVector: number[];
+    try {
+      const embeddingRows = await embeddingPromise;
+      queryVector = validateEmbeddingResponse(embeddingRows, manifest.embedding.dimension);
+    } catch (error) {
+      emitTrace("embed", "error", embedStart, { code: errorCode(error) });
+      throw error;
+    }
+    emitTrace("embed", "ok", embedStart);
 
     const denseQuery: VectorQuery = { vector: queryVector, topK: channelTopK };
     if (filters !== undefined) {
       denseQuery.filters = filters;
     }
-    const rawDenseHits = await this.options.vectorStore.search(denseQuery);
-    const denseChunks = new Map(
-      this.options.store
-        .getChunksByIds(rawDenseHits.map((hit) => hit.chunkId))
-        .map((chunk) => [chunk.id, chunk]),
-    );
-    const denseHits: RankedItem[] = [];
-    for (const hit of rawDenseHits) {
-      const chunk = denseChunks.get(hit.chunkId);
-      if (chunk === undefined) {
-        throw new IndexNotReadyError(
-          `Vector hit ${hit.chunkId} is missing from the canonical store; rebuild the index`,
-          { code: "index_stale" },
-        );
+    const denseStart = startTrace();
+    let denseHits: RankedItem[];
+    try {
+      const rawDenseHits = await this.options.vectorStore.search(denseQuery);
+      const denseChunks = new Map(
+        this.options.store
+          .getChunksByIds(rawDenseHits.map((hit) => hit.chunkId))
+          .map((chunk) => [chunk.id, chunk]),
+      );
+      denseHits = [];
+      for (const hit of rawDenseHits) {
+        const chunk = denseChunks.get(hit.chunkId);
+        if (chunk === undefined) {
+          throw new IndexNotReadyError(
+            `Vector hit ${hit.chunkId} is missing from the canonical store; rebuild the index`,
+            { code: "index_stale" },
+          );
+        }
+        if (hit.vectorHash !== sha256Hex(chunk.embeddingText)) {
+          // Stale/orphan point from a failed upsert/commit/cleanup; canonical evidence wins.
+          continue;
+        }
+        denseHits.push({ chunkId: hit.chunkId, score: hit.score });
       }
-      if (hit.vectorHash !== sha256Hex(chunk.embeddingText)) {
-        // Stale/orphan point from a failed upsert/commit/cleanup; canonical evidence wins.
-        continue;
-      }
-      denseHits.push({ chunkId: hit.chunkId, score: hit.score });
+      emitTrace("dense", "ok", denseStart, { candidates: denseHits.length });
+    } catch (error) {
+      emitTrace("dense", "error", denseStart, { code: errorCode(error) });
+      throw error;
     }
 
-    const lists: Record<string, RankedItem[]> = {};
-    if (denseHits.length > 0) lists.dense = denseHits;
-    if (lexicalHits.length > 0) lists.lexical = lexicalHits;
-    if (exactHits.length > 0) lists.exact_lexical = exactHits;
-    const fused = reciprocalRankFusion(lists, {
-      k: 60,
-      weights: { dense: 1.0, lexical: 1.0, exact_lexical: 1.2 },
-    });
-
+    const fusionStart = startTrace();
     const documentCache = new Map<string, Document>();
-    const retrieved = this.materialize(fused.slice(0, Math.max(30, topK)), documentCache);
-    const hitsRetrieved = retrieved.slice(0, topK);
-    const contextRetrieved = buildContext(hitsRetrieved, {
-      maxChunks: 10,
-      maxChars: maxContextChars,
-    }).context;
+    let candidates: RetrievedChunk[];
+    try {
+      const lists: Record<string, RankedItem[]> = {};
+      if (denseHits.length > 0) lists.dense = denseHits;
+      if (lexicalHits.length > 0) lists.lexical = lexicalHits;
+      if (exactHits.length > 0) lists.exact_lexical = exactHits;
+      const fused = reciprocalRankFusion(lists, {
+        k: RETRIEVAL_POLICY.rrfK,
+        weights: RETRIEVAL_POLICY.rrfWeights,
+      });
+      const candidateDepth =
+        rerankResolution.enabled && rerankClient !== null
+          ? Math.max(RETRIEVAL_POLICY.candidateDepthFloor, topK, rerankClient.maxCandidates)
+          : Math.max(RETRIEVAL_POLICY.candidateDepthFloor, topK);
+      candidates = this.materialize(fused.slice(0, candidateDepth), documentCache);
+      emitTrace("fusion", "ok", fusionStart, { candidates: fused.length });
+    } catch (error) {
+      emitTrace("fusion", "error", fusionStart, { code: errorCode(error) });
+      throw error;
+    }
 
-    const mapItem = (chunk: RetrievedChunk): EvidenceItem => {
-      const document = documentCache.get(chunk.documentId);
-      if (document === undefined) {
-        throw new IndexNotReadyError(
-          `Chunk ${chunk.chunkId} references missing document ${chunk.documentId}; rebuild the index`,
-          { code: "index_stale" },
+    let orderedCandidates = candidates;
+    if (rerankResolution.enabled && rerankClient !== null) {
+      if (candidates.length === 0) {
+        emitTrace("rerank", "skipped", startTrace(), { code: "no_candidates" });
+      } else {
+        const rerankStart = startTrace();
+        const pool = candidates.slice(0, rerankClient.maxCandidates);
+        const texts = pool.map((candidate) => {
+          const document = documentCache.get(candidate.documentId);
+          if (document === undefined) {
+            throw new IndexNotReadyError(
+              `Chunk ${candidate.chunkId} references missing document ${candidate.documentId}; rebuild the index`,
+              { code: "index_stale" },
+            );
+          }
+          return [document.title, ...candidate.sectionPath, candidate.text]
+            .filter(Boolean)
+            .join("\n")
+            .slice(0, rerankClient.maxTextChars);
+        });
+        try {
+          const result = await rerankClient.rerank(trimmed, texts);
+          const seen = new Set<number>();
+          const reorderedPool: RetrievedChunk[] = [];
+          for (const hit of result.hits) {
+            if (
+              !Number.isInteger(hit.index) ||
+              hit.index < 0 ||
+              hit.index >= pool.length ||
+              seen.has(hit.index)
+            ) {
+              throw new RerankError("Rerank client returned an invalid candidate index", {
+                code: "invalid_response",
+                retryable: false,
+                attempts: result.attempts,
+              });
+            }
+            seen.add(hit.index);
+            const candidate = pool[hit.index];
+            if (candidate === undefined) continue;
+            candidate.scores.rerank = hit.score;
+            reorderedPool.push(candidate);
+          }
+          if (reorderedPool.length !== pool.length) {
+            throw new RerankError("Rerank client did not return every candidate", {
+              code: "invalid_response",
+              retryable: false,
+              attempts: result.attempts,
+            });
+          }
+          orderedCandidates = [...reorderedPool, ...candidates.slice(pool.length)];
+          emitTrace("rerank", "ok", rerankStart, {
+            candidates: pool.length,
+            retries: Math.max(0, result.attempts - 1),
+          });
+        } catch (error) {
+          const rerankError =
+            error instanceof RerankError
+              ? error
+              : new RerankError(clipText(`Rerank failed: ${sanitizeErrorMessage(error)}`, 450), {
+                  code: "network_error",
+                  retryable: false,
+                  attempts: 1,
+                  cause: error,
+                });
+          emitTrace("rerank", "error", rerankStart, {
+            code: rerankError.code,
+            retries: Math.max(0, (rerankError.attempts ?? 1) - 1),
+          });
+          throw rerankError;
+        }
+      }
+    } else {
+      emitTrace("rerank", "skipped", startTrace(), { code: rerankResolution.skipCode });
+    }
+
+    const contextStart = startTrace();
+    try {
+      const ranked = orderedCandidates.map((candidate, index) => ({
+        ...candidate,
+        rank: index + 1,
+      }));
+      const hitsRetrieved = ranked.slice(0, topK);
+      const baseContext = buildContext(hitsRetrieved, {
+        maxChunks: RETRIEVAL_POLICY.contextMaxChunks,
+        maxChars: maxContextChars,
+      }).context;
+      const neighbors = this.collectNeighbors(
+        baseContext,
+        allowedIds,
+        new Set(hitsRetrieved.map((hit) => hit.chunkId)),
+      );
+      const contextRetrieved = buildContext([...hitsRetrieved, ...neighbors], {
+        maxChunks: RETRIEVAL_POLICY.contextMaxChunks,
+        maxChars: maxContextChars,
+      }).context;
+
+      const getDocument = (documentId: string): Document => {
+        const cached = documentCache.get(documentId);
+        if (cached !== undefined) return cached;
+        const document = this.options.store.getDocument(documentId);
+        if (document === null) {
+          throw new IndexNotReadyError(
+            `Document ${documentId} is missing from the canonical store; rebuild the index`,
+            { code: "index_stale" },
+          );
+        }
+        documentCache.set(documentId, document);
+        return document;
+      };
+      const hits = hitsRetrieved.map((chunk) =>
+        toEvidenceItem(chunk, getDocument(chunk.documentId)),
+      );
+      const context = contextRetrieved.map((chunk) =>
+        toEvidenceItem(chunk, getDocument(chunk.documentId), relationFromChunk(chunk)),
+      );
+      emitTrace("context", "ok", contextStart, { candidates: context.length });
+      return {
+        contractVersion: CONTRACT_VERSION,
+        query: trimmed,
+        indexVersion: manifest.indexVersion,
+        hits,
+        context,
+      };
+    } catch (error) {
+      emitTrace("context", "error", contextStart, { code: errorCode(error) });
+      throw error;
+    }
+  }
+
+  private resolveRerank(requested: boolean | undefined): RerankResolution {
+    const client = this.options.rerankClient ?? null;
+    const globallyEnabled = client !== null && (this.options.rerankEnabled ?? true);
+    if (requested === true) {
+      if (client === null) {
+        throw new InvalidArgumentError(
+          "Rerank was requested but no rerank endpoint is configured",
+          { code: "rerank_not_configured" },
         );
       }
-      return toEvidenceItem(chunk, document);
-    };
+      if (!globallyEnabled) {
+        throw new InvalidArgumentError(
+          "Rerank was requested but reranking is disabled by configuration",
+          { code: "rerank_disabled" },
+        );
+      }
+      return { enabled: true, skipCode: "no_candidates" };
+    }
+    if (requested === false) {
+      return {
+        enabled: false,
+        skipCode: client === null ? "not_configured" : "disabled",
+      };
+    }
+    if (client === null) return { enabled: false, skipCode: "not_configured" };
+    if (!globallyEnabled) return { enabled: false, skipCode: "disabled" };
+    return { enabled: true, skipCode: "no_candidates" };
+  }
 
-    return {
-      contractVersion: CONTRACT_VERSION,
-      query: trimmed,
-      indexVersion: manifest.indexVersion,
-      hits: hitsRetrieved.map(mapItem),
-      context: contextRetrieved.map(mapItem),
-    };
+  private collectNeighbors(
+    anchors: RetrievedChunk[],
+    allowedIds: ReadonlySet<string> | null,
+    excludedIds: ReadonlySet<string>,
+  ): RetrievedChunk[] {
+    if (anchors.length === 0) return [];
+    const neighbors: RetrievedChunk[] = [];
+    const seen = new Set(excludedIds);
+    let total = 0;
+    for (const anchor of anchors) {
+      if (total >= RETRIEVAL_POLICY.neighborTotal) break;
+      const chunkIndex = anchor.metadata.chunkIndex;
+      const tableId = anchor.tableId ?? null;
+      const rowIndex = anchor.rowIndex ?? null;
+      let adjacent: Chunk[];
+      let kind: EvidenceRelation["kind"];
+      if (
+        anchor.chunkType === "table_row" &&
+        typeof tableId === "string" &&
+        tableId.length > 0 &&
+        typeof rowIndex === "number"
+      ) {
+        adjacent = this.options.store.getTableRowChunks(
+          tableId,
+          rowIndex,
+          RETRIEVAL_POLICY.neighborWindow,
+        );
+        kind = "neighbor_table_row";
+      } else {
+        adjacent = this.options.store.getAdjacentChunks(
+          anchor.documentId,
+          chunkIndex,
+          RETRIEVAL_POLICY.neighborWindow,
+        );
+        kind = "neighbor_chunk";
+      }
+      let perAnchor = 0;
+      for (const chunk of adjacent) {
+        if (
+          total >= RETRIEVAL_POLICY.neighborTotal ||
+          perAnchor >= RETRIEVAL_POLICY.neighborPerAnchor
+        )
+          break;
+        if (seen.has(chunk.id)) continue;
+        if (allowedIds !== null && !allowedIds.has(chunk.id)) continue;
+        if (chunk.text.trim().length === 0) continue;
+        seen.add(chunk.id);
+        neighbors.push({
+          rank: anchor.rank,
+          chunkId: chunk.id,
+          score: 0,
+          documentId: chunk.documentId,
+          pages: pageRange(chunk.pageStart, chunk.pageEnd),
+          blockIds: [...chunk.blockIds],
+          text: chunk.text,
+          sectionPath: [...chunk.sectionPath],
+          chunkType: chunk.chunkType,
+          tableId: chunk.tableId,
+          tableIds: chunk.tableId === null ? [] : [chunk.tableId],
+          rowIndex: chunk.rowIndex,
+          cellIds: [...chunk.cellIds],
+          headerPath: [...chunk.headerPath],
+          unit: chunk.unit,
+          scores: { channels: {} },
+          metadata: {
+            ...chunk.metadata,
+            chunkIndex: chunk.chunkIndex,
+            expansion: "neighbor",
+            neighborKind: kind,
+            anchorChunkId: anchor.chunkId,
+            anchorRank: anchor.rank,
+          },
+        });
+        perAnchor += 1;
+        total += 1;
+      }
+    }
+    return neighbors;
   }
 
   private async validateIndexReady(): Promise<IndexManifest> {
@@ -332,6 +755,8 @@ export class RetrievalPipeline {
       embeddingNormalize: this.options.embeddingNormalize,
       requirePositiveDimension: true,
       chunkingHash: this.options.chunkingHash,
+      projectionVersion: PROJECTION_VERSION,
+      projections: PROJECTION_CONFIG,
       vectorStore,
     });
     const projectionIssue = lexical.projectionIssue();
@@ -419,12 +844,14 @@ export class RetrievalPipeline {
         text: chunk.text,
         sectionPath: [...chunk.sectionPath],
         chunkType: chunk.chunkType,
-        tableIds: [],
-        cellIds: [...(chunk.cellIds as string[])],
-        headerPath: [...(chunk.headerPath as string[])],
+        tableId: chunk.tableId,
+        tableIds: chunk.tableId === null ? [] : [chunk.tableId],
+        rowIndex: chunk.rowIndex,
+        cellIds: [...chunk.cellIds],
+        headerPath: [...chunk.headerPath],
         unit: chunk.unit,
         scores: { channels: { ...fusedHit.stageScores } },
-        metadata: { chunkIndex: chunk.chunkIndex },
+        metadata: { ...chunk.metadata, chunkIndex: chunk.chunkIndex },
       });
     }
     return retrieved;

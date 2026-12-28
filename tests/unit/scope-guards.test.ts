@@ -29,7 +29,9 @@ describe("scope guards", () => {
       "buildIndex",
       "ask(",
       "preset",
-      "rerank",
+      "RerankClient",
+      "rerankFallback",
+      "projectionStats",
       "ResolvedConfig",
       "ResolvedEmbeddingConfig",
       "ResolvedMineruConfig",
@@ -65,10 +67,12 @@ describe("scope guards", () => {
       "ParserError",
       "Rag",
       "RagLockedError",
+      "RerankError",
       "StorageError",
       "VectorStoreError",
     ].sort();
     expect([...exported].sort()).toEqual(expectedExports);
+    expect(api.CONTRACT_VERSION).toBe("2");
     for (const forbiddenKey of [
       "asTool",
       "ask",
@@ -77,6 +81,7 @@ describe("scope guards", () => {
       "ToolSearchResult",
       "buildIndex",
       "rerank",
+      "RerankClient",
       "preset",
     ]) {
       expect(exported).not.toContain(forbiddenKey);
@@ -166,17 +171,22 @@ describe("scope guards", () => {
     ]) {
       expect(modelsSource).not.toContain(forbidden);
     }
-    const configSource = readFileSync(path.join(root, "src/config.ts"), "utf8");
-    for (const forbidden of [
-      "QueueConfigInput",
-      "RedisConfigInput",
-      "ResolvedRedisConfig",
-      "driver",
-      "queueName",
-      "redis",
-      "ingest.worker",
-    ]) {
-      expect(configSource).not.toContain(forbidden);
+    expect(existsSync(path.join(root, "src/config.ts"))).toBe(false);
+    for (const configFile of walk(path.join(root, "src/config"))) {
+      const configSource = readFileSync(configFile, "utf8");
+      for (const forbidden of [
+        "QueueConfigInput",
+        "RedisConfigInput",
+        "ResolvedRedisConfig",
+        "driver",
+        "queueName",
+        "redis",
+        "ingest.worker",
+      ]) {
+        expect(configSource, `${configFile} must not contain ${forbidden}`).not.toContain(
+          forbidden,
+        );
+      }
     }
   });
 
