@@ -1,0 +1,84 @@
+# 检索、过滤、取消与关闭行为
+
+`search(query, opts?)` 返回带 citation 的结构化 `SearchResult`（`CONTRACT_VERSION="3"` 不变）。当前 schema 为 v4（新增 `documents.user_metadata_json`）。
+
+## 1. SearchOptions
+
+```ts
+const result = await rag.search("what is the refund policy?", {
+  topK: 5,
+  maxContextChars: 14_000,
+  filters: {
+    documentIds: ["doc-abc"],
+    pages: [1, 2],
+    chunkTypes: ["text"],
+    metadata: { tenant: "acme", public: true },
+  },
+  rerank: true,
+  onTrace: (event) => console.log(event.stage, event.status),
+  signal: abortController.signal,
+});
+```
+
+- `topK` 为正整数（1..100）；`maxContextChars` 为正整数。
+- `filters` 支持 `documentIds` / `pages` / `chunkTypes` / `excludeChunkTypes` / `metadata`（严格校验，未知字段抛 `InvalidArgumentError`）。`chunkTypes` / `excludeChunkTypes` 类型为 `ChunkType[]`，仅允许 `text`、`table_row`、`table_cell`、`table_schema`、`image`，未知值抛 `InvalidArgumentError`。`metadata` 必须是**非空**扁平对象（与提交输入相同的 key/value 校验：key `^[A-Za-z0-9_.-]{1,64}$`、拒绝保留键、最多 32 keys，value string ≤1000 / finite number / boolean）；空对象 `{}`、嵌套对象/数组、非有限数字、非法 key 等均抛 `InvalidArgumentError`（在索引检查/网络/vector 调用前）。
+- `rerank` 逐查询覆盖全局 rerank 配置；`onTrace` 接收阶段事件（不含 query/正文/密钥/URL）。
+- `signal` 必须是 AbortSignal-like（`aborted` boolean 与 `addEventListener`/`removeEventListener` 函数），否则在索引检查与网络访问前抛 `InvalidArgumentError`。
+
+### Filters 语义与性能
+
+- `pages` 为任意页码与 chunk 页面区间 `[pageStart, pageEnd]` 重叠（闭区间）即匹配。
+- `metadata` 按每个 key/value 精确 AND 匹配文档 `Document.userMetadata`（支持 string/finite number/boolean；类型敏感，例如 `public: true` 不匹配 `"true"` 或 `1`，`flag: 1` 不匹配 `true`）；与 `documentIds`/`pages`/`chunkTypes`/`excludeChunkTypes` 组合为 AND。
+- 空数组语义为“匹配空集”：`documentIds: []`、`pages: []`、`chunkTypes: []` 会直接返回空 `hits`/`context`（保留 `onTrace` 的 `skipped` 事件与 `code: "empty_filters"`），不调用 embedding/vector search；`excludeChunkTypes: []` 是 no-op。
+- `metadata` 匹配不到任何文档（或与 `documentIds` 交集为空）时同样返回空 `hits`/`context`，不调用 embedding/vector search，并保留相同的 skipped trace 语义（`embed`/`lexical`/`dense`/`fusion`/`context` 为 `skipped` 且 `code: "empty_filters"`，`rerank` 为 skipped 原因码）。
+- 过滤不再在内存中物化全量 chunk ID：lexical（FTS5 OR 与 exact phrase）把条件（含 `metadata` 的 `documents.user_metadata_json` `json_extract` 子查询）下推到 SQL `WHERE`；dense 通道先由 SQLite 解析 metadata 匹配文档 ID，与 `filters.documentIds`（若有）取交集后，仅把有效 `documentIds` 与其他 filters 传给 vector store（Qdrant filter；不会把 metadata 对象传给 Qdrant）；neighbor 扩展用 canonical chunk 字段与 metadata 匹配文档 ID 集合重新校验 filters。metadata 匹配集合为空时直接早退，不调用 Qdrant。
+- 空 filters 对象 `{}` 等价于不过滤。
+
+## 2. 索引校验缓存
+
+- 首次 `search()`（或进程内首次遇到某个 `manifest.indexVersion`）执行完整深度校验：manifest、corpus/chunk/dense-text hashes、index 兼容性（embedding model/normalize/`maxInputChars`/`queryPrefix`/`documentPrefix`、chunking/projection/vectorStore；旧 manifest 缺新字段按默认 `maxInputChars=12000` 与空前缀解释）、lexical projection、manifest counts、vector store count。
+- 同一 `manifest.indexVersion` 的后续 `search()` 只做 O(1) manifest 读取，不重复全库 hash 扫描、COUNT 或 `vectorStore.count()` 网络调用。
+- 入库、同路径替换、`deleteDocuments()` 等变更都会写入新的 `manifest.indexVersion`，下一次 `search()` 自动重新深度校验；校验失败不会被缓存，下一次会重试。
+- `status()` 始终执行深度校验并读取 vector store count。索引是进程内单写者假设：如果绕过 SDK 直接篡改 SQLite 而不改变 manifest，`search()` 缓存不会察觉，需通过 `status()` 或重新 `Rag.open()` 暴露。
+
+## 3. 取消（AbortSignal）
+
+- `SearchOptions.signal` 透传到 query embedding HTTP 请求与 rerank HTTP 请求。
+- 预取消或请求在途 abort 时：
+  - embedding 阶段抛 `EmbeddingError`（`code: "aborted"`, `retryable: false`），`onTrace` 的 `embed` 阶段收到 `status: "error", code: "aborted"`；
+  - rerank 阶段抛 `RerankError`（`code: "aborted"`, `retryable: false`），`onTrace` 的 `rerank` 阶段收到 error 事件。
+- 已在嵌入启动前完成的本地 lexical/exact 查询可能仍会执行；dense Qdrant 请求本身不接收 signal（`VectorStore` SPI 无取消参数）；abort 不会修改或关闭索引。
+- 参数校验错误（如非法 `signal` 类型、空 query）仍先抛 `InvalidArgumentError`。
+
+## 4. 关闭与排空
+
+- `Rag.close()` 幂等；调用后立即拒绝新的 `search()`/其他 API（`AyakaRagError(code="closed")`），包括 close 正在等待期间的新调用。
+- close 先停止内部入库 worker、等待当前 active job 落盘，再等待所有在途 `search()`/`status()`/`deleteDocuments()`/`repairIndex()` 结束（各自的结果/错误仍返回给原调用方），之后才关闭 parser/vectorStore/embedder/rerank/SQLite 并释放 `.rag.lock`。
+- 因此 close 不会让在途 search 因底层 DB/adapter 已关闭而报错；但长时间挂起且未传 `signal` 的 search 会延长 close。需要快速关闭时，请先 abort 传入的 `AbortController` 或等待查询完成。
+- 库不提供 force 关闭或进程退出自动钩子；宿主应在 `SIGINT`/`SIGTERM` 时显式 `await rag.close()`。
+
+## 5. 向量修复
+
+若搜索因 Qdrant 孤儿点/缺失点报 `IndexNotReadyError(code="vector_count_mismatch")`，使用 `Rag.repairIndex()` 对账并修复向量投影；详见 [documents.md](documents.md)。
+
+## 6. Embedding 前缀、Rerank model 与公开面
+
+```ts
+const rag = await Rag.open({
+  dataDir: "./kb",
+  embedding: {
+    endpoint: "https://embedding.example.com/v1/embeddings",
+    model: "bge-m3",
+    queryPrefix: "query: ",
+    documentPrefix: "passage: ",
+    maxInputChars: 12_000,
+  },
+  rerank: { endpoint: "https://rerank.example.com/rerank", model: "bge-reranker-v2" },
+  // ...mineru/qdrant 或注入 deps
+});
+```
+
+- `embedding.queryPrefix` / `documentPrefix` 为可选字符串（默认 `""`，保留原样不 trim）。入库与 `repairIndex()` 使用 document 前缀，查询使用 query 前缀；请求 `input` 为 `prefix + 原文.slice(0, maxInputChars)`（先截断原文再拼 prefix，prefix 不计入 `maxInputChars`）。`EmbeddingClient.embed(texts)` 保留 document 语义。
+- `embedding.maxInputChars` / `queryPrefix` / `documentPrefix` 会记录在 `IndexManifest.embedding` 中并参与索引兼容检查；对已有索引修改任一配置后，`status()` 报 `not_ready`，`search()`/`submitDocuments()`/`repairIndex()` 显式抛 `IndexNotReadyError(code="index_stale")`，需重新入库（旧 manifest 缺字段按默认值解释）。
+- `rerank.model` 可选非空字符串；配置后 `/rerank` 请求体包含 `model`，否则保持 `{ query, texts, truncate: true }`。rerank model 不参与索引兼容性检查。
+- 公开面：`RetrievedChunk` / `IngestEvent` 不再从包入口导出；`JobHandle` 只能由 `submitDocuments()` 返回（直接 `new JobHandle(...)` 运行时抛 `InvalidArgumentError`）；`Rag.open(config, deps?)` 只接受两个参数，运行时第三参数被忽略。

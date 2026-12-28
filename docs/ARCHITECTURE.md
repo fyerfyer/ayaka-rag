@@ -9,18 +9,31 @@ It does **not** include an LLM, answer generation, tool wrappers, MCP/HTTP serve
 ```ts
 class Rag {
   static open(config: RagConfig, deps?: RagDependencies): Promise<Rag>;
-  submitDocuments(paths: string | string[], opts?: SubmitDocumentsOptions): Promise<JobHandle>;
+  submitDocuments(
+    inputs: SubmitDocumentInput | SubmitDocumentInput[],
+    opts?: SubmitDocumentsOptions,
+  ): Promise<JobHandle>;
+  listDocuments(): Promise<Document[]>;
+  getDocument(documentId: string): Promise<Document | null>;
+  deleteDocuments(targets: DeleteDocumentsTargets): Promise<DeleteDocumentsResult>;
+  getTable(tableId: string): Promise<{ table: Table; cells: TableCell[] } | null>;
+  getMedia(documentId: string, assetName: string): Promise<MediaAsset | null>;
+  repairIndex(): Promise<IndexRepairReport>;
   search(query: string, opts?: SearchOptions): Promise<SearchResult>;
   status(): Promise<KBStatus>;
   close(): Promise<void>;
 }
 ```
 
-- `Rag.open` performs local validation, acquires a per-`dataDir` instance lock, opens/migrates SQLite, and constructs adapters. It does not make network requests or start the internal worker.
-- `submitDocuments` validates paths/options, enqueues a persisted job, and returns a `JobHandle` (`id`, `snapshot`, `wait`, `cancel`, `retry`). The internal in-process worker starts lazily on the first submit.
-- `search` validates the index, runs lexical + dense retrieval (plus exact lexical matching for identifier-like queries), fuses results with weighted RRF, optionally reranks and expands neighboring context, and returns citations sourced from SQLite.
-- `status` reports readiness, counts, manifest, vector-store health, and configuration summary.
-- `close` is idempotent, waits for an active job to finish, closes owned resources, and releases the instance lock.
+- `Rag.open(config, deps?)` performs local validation, acquires a per-`dataDir` instance lock, opens/migrates SQLite (schema v4), and constructs adapters. It accepts only two parameters (any runtime third argument is ignored) and does not make network requests or start the internal worker.
+- `submitDocuments` accepts strings (file/directory paths), path objects `{ path, metadata? }`, or in-memory bytes objects `{ data: Uint8Array, filename, mimeType?, metadata? }` (mixed arrays allowed; empty array is a no-op job). Paths resolve to absolute logical `sourcePath`; bytes inputs stage atomically under `<dataDir>/cache/submissions/<uuid>/<sanitizedFilename>` with logical `sourcePath` `memory:<filename>`, and directory metadata is inherited by expanded files. It validates metadata/options strictly (fail fast `InvalidArgumentError`), enqueues a persisted job (job data v2 with a backward-compatible reader for legacy v1 path jobs), and returns a `JobHandle` (`id`, `snapshot`, `wait`, `cancel`, `retry`). `JobHandle` requires an internal construction token: calling `new JobHandle(...)` directly throws `InvalidArgumentError` at runtime and is not constructible from package types. The internal in-process worker starts lazily on the first submit; staged bytes are cleaned after ingested/skipped files and retained on failure/cancel for job retry. URL download is intentionally not provided (the host downloads bytes and passes them in).
+- `listDocuments` / `getDocument` expose canonical documents (sorted by `sourcePath`, `id`) including required `Document.userMetadata` (`Record<string, string | number | boolean>`, flat, persisted in `documents.user_metadata_json`); `Document.version` increments when a same-path document's content changes (old version chunks/vectors/artifacts are cleaned after the new version commits). Same-content re-submission at the same path skips unless `force`; metadata-only changes on the same path/content reparse/commit the same document ID while keeping `version` unchanged; same content at a different path keeps sourceHash dedupe semantics.
+- `deleteDocuments` accepts `{ documentIds?, paths? }` (paths resolved; unknown/missing targets reported in `missing`), holds the `.ingest.lock` write lock, removes SQLite rows/FTS rows/manifest updates, Qdrant points, and artifact directories, and returns `{ deleted, missing }`. Deleting the last chunked document removes the manifest; the store reports `empty` when no documents remain, or `not_ready` if only 0-chunk documents remain (`search` throws `IndexNotReadyError(index_missing)`). `paths` delete/re-ingest handle all legacy same-path documents.
+- `getTable` returns full canonical table metadata and cells; `getMedia` safely reads canonical image asset bytes/mime by `(documentId, assetName)` without exposing filesystem paths (empty strings/path separators/`..`/control chars throw `InvalidArgumentError`; missing returns `null`).
+- `repairIndex` reconciles vector projection with canonical chunks: validates manifest/chunks (`IndexNotReadyError(index_missing)` on empty), holds `.ingest.lock` (`IngestLockedError` on conflict), requires optional `VectorStore.listPointRefs()` (Qdrant pages via `scroll`; unsupported stores throw `VectorStoreError(operation_failed, retryable=false)`), deletes orphan points, re-embeds/upserts missing points per document in batches validated against manifest dimension, verifies final `count()`, and returns `IndexRepairReport`.
+- `search` validates the index (deep validation cached per `manifest.indexVersion`; `status` always deep-checks), pushes `filters` into lexical SQL, dense vector filters, and neighbor field checks (empty filter arrays match nothing; no full chunk-id materialization), runs lexical + dense retrieval (plus exact lexical matching for identifier-like queries), fuses results with weighted RRF, optionally reranks and expands neighboring context (same-section, same-projection-class boundaries; table rows use same-table row adjacency), and returns citations sourced from SQLite (with `source.version` and optional `truncated` evidence flag). `SearchFilters.chunkTypes`/`excludeChunkTypes` are typed as `ChunkType[]` and reject unknown chunk types at runtime with `InvalidArgumentError`. `SearchFilters.metadata` is a strictly validated non-empty flat metadata object matched as exact AND on every key/value; lexical/exact SQL adds `documents.user_metadata_json` `json_extract` predicates, dense search intersects the metadata-matched document IDs with `filters.documentIds` and passes the effective `documentIds` plus other filters to the vector store (never the metadata object), and neighbor expansion requires matched document IDs (empty matches short-circuit with skipped `empty_filters` trace). `SearchOptions.signal` cancels query embedding/rerank HTTP work (`EmbeddingError`/`RerankError` code `aborted`, trace error event). Query embeddings are requested via `EmbeddingClient.embedQuery` (with `queryPrefix`); ingestion/repair uses `embedDocuments` (with `documentPrefix`).
+- `status` reports readiness, counts, manifest, vector-store health, and configuration summary; it always performs deep index validation including vector-store count.
+- `close` is idempotent, marks the instance closed immediately (new calls including `search` reject with `AyakaRagError(closed)`), waits for an active job and in-flight searches to drain, closes owned resources, and releases the instance lock.
 
 ## Components
 
@@ -29,8 +42,8 @@ Host / Agent
    │  Rag API + structured SearchResult
    ▼
 ayaka-rag core (TypeScript SDK)
-   ├── Canonical evidence store (SQLite WAL, schema v2)
-   │     documents / pages / blocks / tables / table_cells / chunks / artifacts
+   ├── Canonical evidence store (SQLite WAL, schema v4)
+   │     documents(version, user_metadata_json) / pages / blocks / tables / table_cells / chunks / artifacts
    ├── Ingestion pipeline
    │     parser adapter (default MinerU HTTP) → normalization → chunking
    │     → table text projections + image caption binding → embedding → vector upsert
@@ -39,6 +52,9 @@ ayaka-rag core (TypeScript SDK)
    ├── Retrieval pipeline
    │     query rules → FTS5 BM25 + dense search → weighted RRF
    │     → optional TEI-style rerank → budgeted context + neighbor expansion
+   │     (cached index validation per manifest.indexVersion, SQL filter pushdown, signal cancellation)
+   ├── Index repair
+   │     canonical refs ↔ VectorStore.listPointRefs (Qdrant scroll) under .ingest.lock
    └── External adapters
          Parser (MinerU), VectorStore (Qdrant), Embedding HTTP, optional Rerank HTTP
 ```
@@ -47,9 +63,10 @@ ayaka-rag core (TypeScript SDK)
 
 - **SQLite** (`<dataDir>/ayaka.sqlite3`) is the single source of truth for canonical documents, pages, blocks, tables, cells, image assets, chunks, and manifest metadata.
 - **FTS5 word BM25** (`chunks_fts_word`, `porter unicode61` with CJK bigram projection) and **Qdrant dense vectors** are rebuildable projections.
-- `IndexManifest` records embedding model/normalize/dimension, vector store, lexical config, chunking hash, projection metadata, counts, and index version.
-- Searches verify corpus/chunk/dense hashes, projection metadata, lexical projection state, vector-store count, and embedding dimension. Missing or stale indexes fail with `IndexNotReadyError` (`index_missing` / `index_stale` / `projection_missing` / ...); searches never rebuild implicitly.
-- Vector point IDs are content-addressed by document/chunk/vector hash. Failed upserts/commits clean up newly written points while retaining previously committed evidence.
+- `IndexManifest` records embedding model/normalize/dimension plus effective `maxInputChars`/`queryPrefix`/`documentPrefix` (legacy manifests missing these fields are interpreted as `maxInputChars=12000` and empty prefixes), vector store, lexical config, chunking hash, projection metadata, counts, and index version. Changing any recorded embedding setting against an existing manifest fails with `IndexNotReadyError(index_stale)`.
+- The first search for a `manifest.indexVersion` verifies corpus/chunk/dense hashes, projection metadata, lexical projection state, manifest counts, vector-store count, and embedding dimension; subsequent searches on the same manifest version reuse that in-memory verification (O(1) manifest read) while ingestion/deletion/replacement writes a new `manifest.indexVersion`. `status()` always performs the deep verification. Missing or stale indexes fail with `IndexNotReadyError` (`index_missing` / `index_stale` / `projection_missing` / ...); searches never rebuild implicitly. Direct out-of-band SQLite tampering without a manifest version change is surfaced by `status()` or reopening, not by cached search.
+- Vector point IDs are content-addressed by document/chunk/vector hash. Failed upserts/commits clean up newly written points while retaining previously committed evidence. `VectorStore.listPointRefs?()` exposes an optional reconciliation SPI (Qdrant `scroll` pages with strict payload field validation); `repairIndex()` deletes orphan points and re-embeds/upserts missing points idempotently under `.ingest.lock`.
+- Document replacement and `deleteDocuments` commit canonical/FTS/manifest changes atomically in SQLite, then remove affected Qdrant points and artifact directories. Cleanup failures surface explicitly (`VectorStoreError(cleanup_failed)` / `StorageError(artifact_error)`); they are never silently swallowed.
 
 ## Chunking and retrieval projections
 
@@ -57,59 +74,65 @@ ayaka-rag core (TypeScript SDK)
 - Tables keep raw canonical cell text and structural header paths (expanded across merged headers). They are projected as `table_schema`, `table_row`, and `table_cell` text chunks with fixed character/row/cell budgets. No currency/number/unit/scale cleaning or table arithmetic is performed.
 - Images with caption/description text are bound into the nearest same-page, same-section text chunk (`inline_neighbor`, deterministic tie-break, bounded budget). Unbound images with text become standalone `image` chunks; textless images remain canonical assets only.
 - All chunk types share the same FTS5 + dense + RRF pipeline.
-- `SearchOptions.filters` supports document IDs, pages, chunk types, and excluded chunk types across channels.
+- `SearchOptions.filters` supports document IDs, pages, chunk types, excluded chunk types, and user metadata across channels. `metadata?: UserMetadata` must be a non-empty flat object (keys `^[A-Za-z0-9_.-]{1,64}$`, max 32 keys; string ≤1000 chars / finite number / boolean) matched as exact AND per key/value combined with all other filters; metadata queries matching zero documents short-circuit as empty results with skipped trace events. `chunkTypes`/`excludeChunkTypes` are `ChunkType[]` (`text`, `table_row`, `table_cell`, `table_schema`, `image`; unknown values throw `InvalidArgumentError`). Filters are pushed into FTS5 SQL `WHERE` (including metadata EXISTS predicates), Qdrant dense filters, and neighbor chunk field checks; empty arrays (`documentIds: []`, `pages: []`, `chunkTypes: []`) match nothing and short-circuit with skipped trace events, while `excludeChunkTypes: []` is a no-op.
+- Neighbor expansion stays within section and projection boundaries (text↔text, image↔image, table projections within the same table; `table_row` neighbors use same-table row adjacency) and re-applies `filters` (including metadata-matched document IDs) to each neighbor chunk.
 
 ## Public data contracts
 
-`CONTRACT_VERSION = "2"`.
+`CONTRACT_VERSION = "3"`.
 
 - `SearchResult { contractVersion, query, indexVersion, hits, context }`.
-- `EvidenceItem { citation, content, chunkType, rank, scores?, relation? }`; `scores` may contain `fused`, channel scores, and `rerank`.
+- `EvidenceItem { citation, content, chunkType, rank, scores?, relation?, truncated? }`; `scores` may contain `fused`, channel scores, and `rerank`; `truncated` is `true` when chunk projection, media binding, or context budget truncated the evidence.
 - `Citation { id, documentId, chunkId, title, source, locator, media? }`:
-  - `source`: URI, filename, content hash, parser version when available.
+  - `source`: URI, filename, content hash, parser version when available, and document `version`.
   - `locator`: pages, section path, block IDs, plus table ID/row index/cell IDs when applicable.
   - `media`: optional figure references (`figureId`, `blockId`, `page`, `kind`, `assetName?`, `mimeType?`).
+- `Document { id, version, sourcePath, sourceHash, filename, title, pageCount, parserVersion, parserFingerprint, normalizerVersion, createdAt, metadata, userMetadata }`; `MetadataValue = string | number | boolean`; `UserMetadata = Record<string, MetadataValue>`; `SubmitDocumentInput = string | { path, metadata? } | { data: Uint8Array, filename, mimeType?, metadata? }`. `Document.userMetadata` is required and defaults to `{}` for migrated v3 documents.
+- `MediaAsset { documentId, name, mimeType, data: Uint8Array }`; `DeleteDocumentsTargets { documentIds?: string[]; paths?: string[] }`; `DeleteDocumentsResult { deleted: Array<{ documentId, sourcePath, version }>, missing: Array<{ kind: "documentId" | "path", value }> }`.
+- `IndexRepairReport { expectedPoints, existingPoints, orphanPointsDeleted, missingPointsReembedded }`; `SearchOptions.signal?: AbortSignal`; `VectorStore.listPointRefs?(): Promise<VectorPointRef[]>` with `VectorPointRef { documentId, chunkId, vectorHash }`.
 - `context` contains budgeted evidence in hit order; canonical neighbor chunks/table rows may be appended with `relation { kind, anchorChunkId, anchorRank }` (hits themselves are unchanged).
 - `KBStatus` reports state, issues, counts, index version, vector-store status, manifest, and a configuration summary.
 
 ## Query pipeline
 
-1. Validate options and index readiness.
+1. Validate options/filters (including `signal` shape and non-empty valid `filters.metadata`) and index readiness (cached per `manifest.indexVersion`; failures are not cached). If `filters.metadata` is present, resolve matching document IDs first; if none match (or intersection with `filters.documentIds` is empty) return empty `hits`/`context` with skipped trace stages without embedding. If `filters` match no canonical chunks (`hasChunksMatchingFilters`, same SQL builder incl. metadata), return empty results with the same skipped trace stages.
 2. Analyze exact identifier queries with deterministic rules.
-3. Start query embedding while running lexical FTS5 (and exact phrase) search.
-4. Validate query vector dimension and query Qdrant dense with filters.
+3. Start query embedding while running lexical FTS5 (and exact phrase) search with filters pushed into SQL; both receive the cancellation signal on HTTP.
+4. Validate query vector dimension and query Qdrant dense with effective filters: metadata-matched documents become/intersect `documentIds`; other filters pass through unchanged and the metadata object is never sent to Qdrant.
 5. Fuse dense, lexical, and exact channels with RRF (`k = 60`, weights dense/lexical 1.0, exact 1.2).
 6. Optionally rerank top candidates with a TEI-style HTTP `/rerank` endpoint:
    - Configured by `RagConfig.rerank`; enabled by default unless `retrieval.rerank: false`.
-   - Per-query override via `SearchOptions.rerank`.
-   - Request body `{ query, texts, truncate: true }`; strict `{ index, score }[]` response validation; bounded retries.
-   - Runtime failures throw public `RerankError` (fail fast, no silent fallback).
-7. Build context within chunk/character budgets, appending canonical neighbor evidence when budget allows.
+   - Per-query override via `SearchOptions.rerank`; `signal` is passed to the rerank request.
+   - Request body `{ query, texts, truncate: true }`, or `{ model, query, texts, truncate: true }` when `rerank.model` is configured; strict `{ index, score }[]` response validation; bounded retries.
+   - Runtime failures and aborts throw public `RerankError` (fail fast, no silent fallback).
+7. Build context within chunk/character budgets, appending canonical neighbor evidence when budget allows and boundary/filter rules pass.
 8. Return `hits` (top K) and `context`.
+
+`SearchOptions.signal` aborts in-flight query embedding (`EmbeddingError` code `aborted`) or rerank (`RerankError` code `aborted`) and emits the corresponding error trace event; dense vector-store search itself has no cancellation parameter.
 
 `SearchOptions.onTrace` is an optional best-effort callback receiving minimal stage events (`index_check`, `embed`, `lexical`, `dense`, `fusion`, `rerank`, `context`). Events exclude query/document text, URLs, and secrets. Callback sync/async failures are isolated.
 
 ## Ingestion pipeline
 
-1. Discover paths (deterministic ordering, supported types, hidden-directory skipping).
-2. Parse in bounded waves (`ingest.parseConcurrency`); default parser is MinerU HTTP, or inject a custom `Parser`.
+1. Discover inputs (path/directory expansion with metadata inheritance, deterministic ordering, supported types, hidden-directory skipping, or staged bytes files read via `readPath` with logical `sourcePath` `memory:<filename>`).
+2. Parse in bounded waves (`ingest.parseConcurrency`); default parser is MinerU HTTP, or inject a custom `Parser`. Parser sources use the logical source path (`ref.path`) while bytes are read from `readPath`.
 3. Normalize parsed output into canonical pages/blocks/tables/cells/image assets.
 4. Build chunks: text → image binding → table projections → image fallback chunks.
 5. Stream embedding batches (`embedding.batchSize`) and vector upserts (`ingest.upsertBatchSize`).
-6. Commit canonical data + projections + manifest in a single SQLite transaction, then clean stale vectors.
+6. Commit canonical data + projections + manifest in a single SQLite transaction; same-path content changes delete the previous document atomically and increment `Document.version`, then stale vectors/artifacts of the old version are cleaned. Same-path/same-content metadata-only changes keep documentId/version and update `userMetadata`. Staged bytes are removed after ingested/skipped files and retained on failure/cancel for retry.
 7. Persist queue progress/results/errors; `JobHandle.wait` exposes per-file reports or `JobError`.
 
-Ingestion state is stored in `ingest_jobs` within the same SQLite database. The internal worker handles single-active jobs, leases/heartbeats, stalled recovery, attempts/backoff, cancellation, retry, and retention without user-managed queues or workers.
+Ingestion state is stored in `ingest_jobs` within the same SQLite database (schema v4). Job data is v2 `{ version: 2, force, entries: [{ sourceKey, readPath, filename, mimeType?, metadata, staged }] }`; legacy v1 `{ version: 1, paths, force }` jobs are still parsed and normalized into entries. Job data stores paths, staging paths, logical source keys, and user metadata (never file bytes or secrets; hosts must not place secrets in metadata). The internal worker handles single-active jobs, leases/heartbeats, stalled recovery, attempts/backoff, cancellation, retry, and retention without user-managed queues or workers. `deleteDocuments` shares the `.ingest.lock` write lock with ingestion.
 
 ## Configuration boundaries
 
 `RagConfig` is strict; unknown fields are rejected.
 
 - `dataDir`, optional `language`.
-- `embedding` (required): `endpoint`, `model`, optional secrets, batch/timeout/normalize/input limits.
+- `embedding` (required): `endpoint`, `model`, optional secrets, batch/timeout/normalize, `maxInputChars`, `queryPrefix`, `documentPrefix`. Query/document requests send `prefix + text.slice(0, maxInputChars)` (original text is truncated before prepending; the prefix does not count toward the limit). `embed` remains a document-compatible alias.
 - `mineru` or injected `deps.parser`.
 - `qdrant` or injected `deps.vectorStore`.
-- Optional `rerank`: `endpoint`, optional secrets, timeout/candidate/text limits.
+- Optional `rerank`: `endpoint`, optional secrets, optional `model`, timeout/candidate/text limits.
 - `retrieval`: `topK`, `maxContextChars`, optional `rerank` default.
 - `ingest`: `parseConcurrency`, `upsertBatchSize`.
 
@@ -121,20 +144,23 @@ All errors extend `AyakaRagError` with a stable `code` and optional `cause`:
 
 - `ConfigError`, `InvalidArgumentError`, `IndexNotReadyError`
 - `ParserError`, `EmbeddingError`, `VectorStoreError`, `RerankError` (with `retryable` where applicable)
-- `StorageError`, `JobError`, `RagLockedError`, `IngestLockedError`, `IngestCancelledError`
-- `AyakaRagError("closed")` after `Rag.close()`
+- `StorageError` (`sqlite_error`, `schema_mismatch`, `lock_error`, `lock_release_failed`, `artifact_error`), `JobError`, `RagLockedError`, `IngestLockedError`, `IngestCancelledError`
+- `AyakaRagError("closed")` after `Rag.close()` (including during close drain)
 
 Rules:
 
 - Fail fast on invalid configuration/arguments, stale/mismatched indexes, lock conflicts, and closed instances.
-- HTTP retries are bounded and limited to retryable transport/status failures; rerank failures surfaced to callers throw `RerankError`.
+- HTTP retries are bounded and limited to retryable transport/status failures; rerank failures surfaced to callers throw `RerankError`; aborted search signals surface `EmbeddingError`/`RerankError` with code `aborted` (not retried).
+- `repairIndex` reports missing index as `IndexNotReadyError(index_missing)`, lock conflicts as `IngestLockedError`, missing `listPointRefs` or post-repair count mismatch as `VectorStoreError(operation_failed, retryable=false)`, and embedding dimension mismatches as `EmbeddingError(dimension_mismatch)`; unsupported vector stores fail fast rather than skipping verification.
 - API keys, Authorization headers, and secrets are not written to logs/errors/reports/job data; error/log text is truncated and redacted.
-- A single `Rag` instance owns a `dataDir` via `<dataDir>/.rag.lock`; a write lock guards ingestion. Only single-host, single-writer use is supported.
+- A single `Rag` instance owns a `dataDir` via `<dataDir>/.rag.lock`; a write lock (`<dataDir>/.ingest.lock`) serializes ingestion, document deletion, and `repairIndex`. Only single-host, single-writer use is supported.
+- `close()` rejects new calls immediately and waits for active jobs and in-flight searches to finish before closing owned resources; searches without a signal may delay close.
+- Schema migrations run in a transaction; databases newer than schema v4 fail fast with `StorageError(schema_mismatch)` and never downgrade automatically. Corrupt or invalid stored `documents.user_metadata_json` fails fast with `StorageError(schema_mismatch)`.
 
 ## Non-goals and limits
 
 - No LLM/generation/`ask`/prompt/judge/query decomposition/query rewrite.
 - No VL embedding, image vector collection, page-as-image, or automatic VLM captions.
 - No table arithmetic/negative-evidence inference or data cleaning; raw table evidence is returned for the host/LLM to interpret.
-- No MCP/HTTP/CLI service, tool wrapper, framework binding, multi-tenant routing, distributed locking, or multi-host shared `dataDir`.
+- No MCP/HTTP/CLI service, tool wrapper, framework binding, RBAC/multi-tenant routing, metadata query DSL, URL download/fetching (hosts download and pass bytes), distributed locking, or multi-host shared `dataDir`. Package types do not export `RetrievedChunk` or `IngestEvent`; `JobHandle` is returned by `submitDocuments` only.
 - Gated integration tests require externally supplied service URLs and are not part of the default test suite.

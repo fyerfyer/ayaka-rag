@@ -1,8 +1,8 @@
 # 入库任务与自动持久化（SDK 内置 SQLite 队列）
 
-ayaka-rag 是轻量、可嵌入的 RAG SDK：用户只配置 RAG 参数（`embedding`/`mineru`/`qdrant`/`retrieval`/`ingest`），调用 `Rag.open()`、`submitDocuments()`、`search()`、`status()`、`close()`。入库任务默认持久化在 `<dataDir>/ayaka.sqlite3` 的 `ingest_jobs` 表（schema v2），由完全自动的进程内 worker 执行；**不需要也不提供**公开 worker API/配置、独立 worker 进程、CLI、队列 driver 选择或自定义任务 ID。`Rag.open` 不联网、不启动 worker、不创建定时器；首次 `submitDocuments()` 懒启动内部 worker。
+ayaka-rag 是轻量、可嵌入的 RAG SDK：用户只配置 RAG 参数（`embedding`/`mineru`/`qdrant`/`retrieval`/`ingest`），调用 `Rag.open()`、`submitDocuments()`、`search()`、`status()`、`close()`（以及文档生命周期/回解/修复 API `listDocuments/getDocument/deleteDocuments/getTable/getMedia/repairIndex`）。入库任务默认持久化在 `<dataDir>/ayaka.sqlite3` 的 `ingest_jobs` 表（schema v4），由完全自动的进程内 worker 执行；**不需要也不提供**公开 worker API/配置、独立 worker 进程、CLI、队列 driver 选择或自定义任务 ID。`Rag.open` 不联网、不启动 worker、不创建定时器；首次 `submitDocuments()` 懒启动内部 worker。
 
-> 公开 API 不提供 `Rag.addDocuments`。入库唯一公开入口是 `submitDocuments()` + `JobHandle`（`snapshot/wait/cancel/retry`）。`JobHandle.id` 为内部自动生成的 `job-<uuid>`（只读），不接受用户指定或用于跨重启取回句柄。
+> 公开 API 不提供 `Rag.addDocuments`。入库唯一公开入口是 `submitDocuments()` + `JobHandle`（`snapshot/wait/cancel/retry`）。`JobHandle` 只能由 `submitDocuments()` 返回，直接 `new JobHandle(...)` 会抛 `InvalidArgumentError`（constructor 需内部 token）。`JobHandle.id` 为内部自动生成的 `job-<uuid>`（只读），不接受用户指定或用于跨重启取回句柄。
 
 ## 1. 快速上手
 
@@ -45,7 +45,7 @@ try {
 ```
 
 - `Rag.open` 校验配置、加载语言资源、获取独占实例锁 `<dataDir>/.rag.lock`、打开/迁移 SQLite、构造 adapters 与内部队列对象；不发起网络请求、不启动 worker/timers。
-- `submitDocuments(paths, opts?)`：校验路径（字符串或字符串数组，每项非空，解析为绝对路径；空数组合法，产生 no-op job）与选项（仅 `force?: boolean`，未知选项抛 `InvalidArgumentError`）→ 已有 manifest 与当前 embedding model/normalize、chunking、vectorStore 不兼容时抛 `IndexNotReadyError(code="index_stale")` 且不入队 → 懒启动内部 worker（幂等）→ 写入 `ingest_jobs`（自动 ID `job-<uuid>`）→ 返回 `JobHandle`。
+- `submitDocuments(inputs, opts?)`：接受文件/目录路径字符串、带 `metadata` 的路径对象 `{ path, metadata? }`、内存字节对象 `{ data: Uint8Array, filename, mimeType?, metadata? }` 或混合数组（空数组产生 no-op job；同批重复 `memory:<filename>` 在 staging 前拒绝）。严格校验输入与扁平 `UserMetadata`（key `^[A-Za-z0-9_.-]{1,64}$`、最多 32 keys、value string≤1000/finite number/boolean；提交中允许空 metadata `{}`）与选项（仅 `force?: boolean`，未知选项抛 `InvalidArgumentError`），非法输入 fail fast 且不创建 staging/job → 已有 manifest 与当前 embedding model/normalize/`maxInputChars`/`queryPrefix`/`documentPrefix`、chunking、vectorStore 不兼容时抛 `IndexNotReadyError(code="index_stale")` 且不入队 → 懒启动内部 worker（幂等）→ 字节输入原子 staging 到 `<dataDir>/cache/submissions/<uuid>/<sanitizedFilename>`（逻辑 `sourcePath` 为 `memory:<filename>`）→ 写入 `ingest_jobs`（自动 ID `job-<uuid>`）→ 返回 `JobHandle`（只能由 submitDocuments 返回）。不提供 URL 输入/下载。
 - `JobHandle.snapshot()` / `wait({ timeoutMs?, onProgress? })` / `cancel(reason?)` / `retry()` 见下文。
 - 关闭后再调用 `Rag` 或 `JobHandle` 方法抛 `AyakaRagError(code="closed")`。
 
@@ -60,7 +60,7 @@ process.once("SIGINT", () => void shutdown());
 process.once("SIGTERM", () => void shutdown());
 ```
 
-- `Rag.close()` 幂等：先停止内部 worker 认领新任务、等待当前 active job 完成/失败并落盘，同时拒绝所有 pending `wait()` 为 `JobError(code="queue_closed")`；随后依次关闭 parser、vectorStore、embedder、SQLite，并释放 `.rag.lock`。每个清理步骤都会尝试执行，抛第一个错误。
+- `Rag.close()` 幂等：先置 closed 拒绝新调用（`AyakaRagError(code="closed")`），停止内部 worker 认领新任务、等待当前 active job 完成/失败并落盘，同时拒绝所有 pending `wait()` 为 `JobError(code="queue_closed")`；再等待所有在途 `search()`/`status()`/`deleteDocuments()`/`repairIndex()` 排空（各自结果/错误仍返回原调用方），随后依次关闭 parser、vectorStore、embedder、SQLite，并释放 `.rag.lock`。每个清理步骤都会尝试执行，抛第一个错误。无 signal 的慢 search 会延长 close；检索取消与关闭细节见 [retrieval.md](retrieval.md)。
 - 库不注册进程退出自动钩子，也不提供 force 关闭选项。进程被强杀时，未完成 active 任务依赖 lease/stalled 恢复；未被 worker 认领的 `waiting`/`delayed` 任务保留在 `ingest_jobs`。
 - 关闭后释放 `.rag.lock`，可以再次 `Rag.open` 同一 `dataDir`。
 
@@ -72,18 +72,19 @@ process.once("SIGTERM", () => void shutdown());
 - 已有存活实例（同进程或同主机另一进程）时，第二次 `Rag.open` fail fast 抛 `RagLockedError(code="rag_locked")`，`error.owner` 含占用者信息 `{pid?, hostname?, owner?, acquiredAt?}`；不修改数据库/不创建坏状态/不泄漏资源。
 - 同主机死 PID 的残留锁可安全回收；异主机持有或损坏的锁内容拒绝抢占，同样抛 `RagLockedError`。
 - `Rag.open` 在取得锁后的构造失败会清理已创建资源并释放锁。
-- 这与引擎写锁 `<dataDir>/.ingest.lock`（保护 `IngestionEngine.addDocuments` 执行）是两个独立文件：`.rag.lock` 管实例独占，`.ingest.lock` 继续防止并发写入/直接引擎调用冲突；同主机死 PID 回收、异主机/损坏拒绝与 token 校验释放语义一致。
+- 这与写入锁 `<dataDir>/.ingest.lock`（保护 `IngestionEngine.addDocuments` 与 `deleteDocuments` 串行执行）是两个独立文件：`.rag.lock` 管实例独占，`.ingest.lock` 防止并发写入/删除/直接引擎调用冲突；同主机死 PID 回收、异主机/损坏拒绝与 token 校验释放语义一致。
 - 仅支持单主机单实例；不支持多主机共享 `dataDir` 或分布式锁。
 
 ## 3. 内部持久化、重开与恢复
 
-- **Job 数据最小化**：`ingest_jobs.data_json` 只包含 `{ version: 1, paths: string[], force: boolean }`；`paths` 在提交时由 `path.resolve()` 转为绝对路径。不存密钥、文件内容、环境变量或 user metadata。`name` 固定为 `ingest`。
+- **Job 数据结构与最小化**：`ingest_jobs.data_json` 为 v2 `{ version: 2, force: boolean, entries: [{ sourceKey, readPath, filename, mimeType?, metadata, staged }] }`。路径输入 `sourceKey = readPath = path.resolve(path)`（目录保持 discover 展开并继承 metadata）；字节输入 `sourceKey = memory:<filename>`、`readPath = <staging path>`、`staged = true`。不保存文件内容/环境变量/secret；job data 会保存用户 metadata 与 staging 路径（metadata 不提供 secret 特殊保护，宿主不要把密钥放入 metadata）。`name` 固定为 `ingest`。
+- **旧 v1 job data 兼容**：仍可读取旧 `{ version: 1, paths: string[], force: boolean }` job，解析为 entries（`sourceKey/readPath=path`、`filename=basename`、`metadata:{}`、`staged:false`）；未知版本/字段严格 fail fast（`invalid_job_data`）。
 - **自动任务 ID**：每次 `submitDocuments()` 生成新的内部 ID `job-<uuid>`；没有自定义任务 ID、按 ID 去重或跨重启取回句柄的公开契约。极小概率的 UUID 碰撞按存储错误 fail fast（`JobError(code="queue_error")`），不会静默返回旧任务。
 - **跨重启持久化**：job 行、状态、attempts、`max_attempts`、`backoff_delay_ms`、`run_at`、`progress_json`、`result_json`、`failed_reason`、取消标记、lease 信息均保存在 SQLite。
   - 关闭 `Rag` 后重开同一 `dataDir`：`Rag.open` 不启动 worker；未完成的 `waiting`/`delayed` job 保留，在下一次 `submitDocuments()` 懒启动内部 worker 时被消费（内部 worker 按 `run_at`/`seq` 顺序优先消费已就绪积压任务；尚未到期的 `delayed` 任务不会阻塞新的已就绪任务）。
-  - 原 `JobHandle` 属于已关闭的 `Rag` 实例，重开/关闭后不可再用；SDK 不提供按任务 ID 找回旧句柄或跨重启调用 `retry()`。需要重放时重新 `submitDocuments()`：已提交文档按 `sourceHash + parserFingerprint + normalizerVersion` 跳过（`status:"skipped", reason:"already_ingested", cacheHit:true`），除非 `force:true` 或解析指纹变化；失败任务仍可在关闭前通过同一存活 `JobHandle.retry()` 重放。
+  - 原 `JobHandle` 属于已关闭的 `Rag` 实例，重开/关闭后不可再用；SDK 不提供按任务 ID 找回旧句柄或跨重启调用 `retry()`。需要重放时重新 `submitDocuments()`：同路径同内容且 parser fingerprint/normalizerVersion 匹配的已提交文档跳过（`status:"skipped", reason:"already_ingested", cacheHit:true`），除非 `force:true` 或解析指纹/归一化版本变化；同路径内容变化会生成 `version+1` 新文档并清理旧版本（详见 `docs/user/documents.md`）；失败任务仍可在关闭前通过同一存活 `JobHandle.retry()` 重放。
   - 被中断/崩溃遗留的 `active` 行在 lease 过期后由 stalled 扫描恢复：下一次 worker 启动（下一次 `submitDocuments()`）时立即扫描一次，之后每 `stalledIntervalMs` 扫描一次，`claimNextJob` 事务内也会先回收过期 lease。
-- **幂等性**：`Rag` 的 sourceHash 跳过、MinerU parse cache、确定性 document/chunk ID 与 Qdrant 内容寻址点保证重试/重放幂等。
+- **幂等性**：`Rag` 的 sourceHash 跳过、MinerU parse cache、确定性 document/chunk ID 与 Qdrant 内容寻址点保证重试/重放幂等；同路径内容更新按 `sourcePath` 版本替换，旧版本证据不会被再次检索到。
 
 ## 4. Job 状态、进度与结果
 
@@ -144,12 +145,12 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
 
 ## 6. 重试、退避、stalled 恢复与永久失败
 
-- **可重试失败**：`EmbeddingError` / `VectorStoreError` / `ParserError` 中 `retryable=true` 的错误、非 `schema_mismatch` 的 `StorageError`、`IngestLockedError`、未知异常。失败时 `attempts+1`；若 `attempts < max_attempts` 则进入 `delayed`，`run_at = now + backoffDelayMs * 2^(attempts-1)`，lease 清空，到期后重新 claim；达到 `max_attempts` 后进入 `failed`，`failedReason` 为 `ErrorName[code]: message`（截断到 ≤500 字符）。重试会重新开始该 job 的剩余文件；已经成功提交的文档在重试时会被 `sourceHash` 跳过。
+- **可重试失败**：`EmbeddingError` / `VectorStoreError` / `ParserError` 中 `retryable=true` 的错误、非 `schema_mismatch` 的 `StorageError`、`IngestLockedError`、未知异常。失败时 `attempts+1`；若 `attempts < max_attempts` 则进入 `delayed`，`run_at = now + backoffDelayMs * 2^(attempts-1)`，lease 清空，到期后重新 claim；达到 `max_attempts` 后进入 `failed`，`failedReason` 为 `ErrorName[code]: message`（截断到 ≤500 字符）。重试会重新开始该 job 的剩余文件；已经成功提交的文档在重试时会被 `sourceHash` 跳过。字节输入的 staging 在 job 到达 `completed`（包括 per-file 失败/unsupported 的 partial report）后统一清理；job 级失败与取消保留 staging 以便重试，重试完成后清理（清理异常不覆盖原错误）。同批重复 `memory:<filename>` 输入在提交前拒绝。
 - **永久失败（不重试，首次失败即 failed，attempts=1）**：
   - `ConfigError`、`InvalidArgumentError`、`IndexNotReadyError`、`AyakaRagError(code="closed")`；
   - `StorageError(code="schema_mismatch")`；
   - `EmbeddingError` / `VectorStoreError` / `ParserError` 且 `retryable=false`；
-  - job name 不是 `ingest`（`invalid_job_name: ...`）或 job data 不符合 `{version:1, paths, force}` schema（`invalid_job_data: ...`）；
+  - job name 不是 `ingest`（`invalid_job_name: ...`）或 job data 不符合 v2 `{version:2, force, entries}` / 旧 v1 `{version:1, paths, force}` schema（`invalid_job_data: ...`）；
   - 主动取消（取消前缀，见 §8）。
 - **单文件解析失败**：`IngestionEngine` 把单个文件的 `ParserError` 吸收到 `IngestReport.items[].failed`（`{stage, code, message, retryable}`），其余文件继续；job 整体 `completed`、`result` 是该 partial report（`failed>0`），队列不重试。
 - **Stalled / lease 恢复**：
@@ -157,7 +158,7 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
   - 过期条件为 `state='active' AND lease_expires_at <= now`。每次过期 `stalled_count+1`：若 `stalled_count <= maxStalledCount` 则回到 `waiting`、`run_at=now`、清空 lease，随后重新执行；若 `stalled_count > maxStalledCount` 则进入 `failed`，`failedReason = "stalled: job stalled more than allowable limit"`、`cancelled=0`、写入 `finished_at`。
   - 原 worker 若在 lease 丢失后才发现（心跳/进度写入/终态写入返回 0 行），不会覆盖新的 owner/job 状态；本地写入放弃，job 由 stalled 机制重排。
 - **`JobHandle.retry()`**：仅对 `failed` 且仍保留在表中的 job 有效（包括普通失败、取消失败、stalled 超限失败）。SQLite 会把行重置为 `waiting`、`attempts=0`、`stalled_count=0`、`cancelled=0`、`cancel_reason=NULL`、`failed_reason=NULL`、`result_json=NULL`、`progress_json=NULL`、`started_at=NULL`、`finished_at=NULL`、`run_at=now`、lease 清空；返回 `"requeued"` 并唤醒内部 worker（若该 `Rag` 仍存活）。其它状态（waiting/delayed/active/completed/unknown）返回 `"not_failed"` 且不改状态。重试后同一个 handle 可再次 `wait()`；已提交文档按 sourceHash 幂等跳过；不修改 job data（路径/force）。跨关闭/重开不能通过旧 handle 调用 `retry()`。
-- **保留策略（retention）**：每次 enqueue/claim/stalled 回收/完成/失败/取消 waiting 后按 `seq` 裁剪 `ingest_jobs`：只保留最新 `keepCompleted` 条 `completed` 和最新 `keepFailed` 条 `failed` 行。裁剪只影响任务表，不删除 canonical 文档/chunks/FTS/manifest/artifacts/向量点；被裁剪 job 的 `snapshot()` 返回 `unknown`，`retry()` 返回 `not_failed`，等待中的 `wait()` 会得到 `job_not_found`。
+- **保留策略（retention）**：每次 enqueue/claim/stalled 回收/完成/失败/取消 waiting 后按 `seq` 裁剪 `ingest_jobs`：只保留最新 `keepCompleted` 条 `completed` 和最新 `keepFailed` 条 `failed` 行。裁剪只影响任务表，不删除 canonical 文档/chunks/FTS/manifest/artifacts/向量点；文档删除只能通过 `deleteDocuments()` 显式执行（详见 `docs/user/documents.md`）；被裁剪 job 的 `snapshot()` 返回 `unknown`，`retry()` 返回 `not_failed`，等待中的 `wait()` 会得到 `job_not_found`。
 
 ## 7. 取消
 
@@ -185,35 +186,39 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
 | `IngestLockedError` | `ingest_locked` | `<dataDir>/.ingest.lock` 被活跃同主机进程/其它主机/损坏内容占用 | 默认 `true`（worker 重试）；损坏锁显式 `false` |
 | `IngestCancelledError` | `cancelled` | 引擎收到 aborted signal 或宿主取消；`cause` 保留 `signal.reason` | `false` |
 | `ConfigError` | `invalid_config` / `missing_embedding` / `missing_secret` / `unknown_language` / `missing_resource` | 配置非法/未知字段（含已移除的队列/外部服务/worker 配置）、缺少或非法 embedding endpoint/model/secret、未知语言、包资源缺失/损坏 | 不重试 |
-| `AyakaRagError` | `closed` | `Rag.close()` 后调用 `submitDocuments/search/status` 或 `JobHandle` 方法 | 不重试 |
-| `StorageError` | `sqlite_error` / `schema_mismatch` / `lock_error` / `lock_release_failed` | SQLite/迁移/锁文件/锁释放失败；schema 高于支持版本 fail fast | 不重试（`schema_mismatch` 在队列内永久失败） |
+| `AyakaRagError` | `closed` | `Rag.close()` 后（含排空期间）调用 `submitDocuments/listDocuments/getDocument/deleteDocuments/getTable/getMedia/repairIndex/search/status` 或 `JobHandle` 方法 | 不重试 |
+| `StorageError` | `sqlite_error` / `schema_mismatch` / `lock_error` / `lock_release_failed` / `artifact_error` | SQLite/迁移/锁文件/锁释放/artifact 读写清理失败；schema 高于支持版本 fail fast | 不重试（`schema_mismatch` 在队列内永久失败） |
 
-- 配置/参数错误在 `Rag.open`、`submitDocuments`、`wait` 等入口 fail fast，不创建坏任务、不发起网络；错误类与稳定 code 通过公开包导出类型与 API 文档说明。
+- 配置/参数错误在 `Rag.open`、`submitDocuments`、`wait` 等入口 fail fast，不创建坏任务、不发起网络；`deleteDocuments` 参数非法同样 fail fast，写入冲突抛 `IngestLockedError`；错误类与稳定 code 通过公开包导出类型与 API 文档说明。
 
-## 9. Schema v2 与回滚
+## 9. Schema v4 与回滚
 
-- 当前 `SCHEMA_VERSION = 2`：migration v2 追加 `ingest_jobs` 表与索引 `idx_ingest_jobs_ready(state, run_at, seq)`、`idx_ingest_jobs_retention(state, seq)`；v1 的 canonical/FTS/manifest schema 保持原样。切片 1c 不改变 schema 版本或表结构。
-- 打开 v0/v1 数据库时在事务中按序迁移到 v2（幂等 `CREATE TABLE IF NOT EXISTS`），已有 canonical/FTS/manifest 数据不变；若 `PRAGMA user_version > 2`（更新代码创建的库），`Rag.open` fail fast 抛 `StorageError(code="schema_mismatch")`，不修改 schema。
-- **升级前备份**：停止所有打开该 `dataDir` 的进程，备份整个 `dataDir`（至少 `ayaka.sqlite3`、`-wal`/`-shm` 若存在，以及 `artifacts` 目录和配置）。SQLite 运行中热复制可能不一致；优先停进程后复制，或使用 SQLite 备份 API/`VACUUM INTO`。不要删除 `.rag.lock`/`.ingest.lock` 来绕过占用；正常 `Rag.close()` 会释放锁。
-- **回滚到只认识 schema v1 的旧版本代码**（不推荐；旧代码无法打开 v2 库，会抛 `schema_mismatch`）：
+- 当前 `SCHEMA_VERSION = 4`：migration v2 追加 `ingest_jobs` 表与索引 `idx_ingest_jobs_ready(state, run_at, seq)`、`idx_ingest_jobs_retention(state, seq)`；migration v3 为 `documents` 增加 `version INTEGER NOT NULL DEFAULT 1` 并创建 `idx_documents_source_path` 索引；migration v4 为 `documents` 增加 `user_metadata_json TEXT NOT NULL DEFAULT '{}'`；v1 canonical/FTS/manifest 结构与 v2 队列表保持兼容。
+- 打开 v0/v1/v2/v3 数据库时在事务中按序迁移到 v4（已有 canonical/FTS/manifest/`ingest_jobs` 数据保留，旧文档 `version=1`、`userMetadata={}`）；若 `PRAGMA user_version > 4`（更新代码创建的库），`Rag.open` fail fast 抛 `StorageError(code="schema_mismatch")`，不修改 schema。
+- **升级前备份**：停止所有打开该 `dataDir` 的进程，备份整个 `dataDir`（至少 `ayaka.sqlite3`、`-wal`/`-shm` 若存在，以及 `artifacts`、`cache/submissions` 与配置）。SQLite 运行中热复制可能不一致；优先停进程后复制，或使用 SQLite 备份 API/`VACUUM INTO`。不要删除 `.rag.lock`/`.ingest.lock` 来绕过占用；正常 `Rag.close()` 会释放锁。
+- **回滚到只认识 schema v3 的旧版本代码**（不推荐；旧代码无法打开 v4 库，会抛 `schema_mismatch`）：
   1. 停止所有 `ayaka-rag` 进程；
   2. 优先恢复升级前备份；
-  3. 或手工在 `ayaka.sqlite3` 执行：
+  3. 或手工在 `ayaka.sqlite3` 执行（先备份；会丢失 v4 新增的 user metadata）：
      ```sql
-     DROP TABLE IF EXISTS ingest_jobs;
-     DROP INDEX IF EXISTS idx_ingest_jobs_ready;
-     DROP INDEX IF EXISTS idx_ingest_jobs_retention;
-     PRAGMA user_version = 1;
+     ALTER TABLE documents DROP COLUMN user_metadata_json;
+     PRAGMA user_version = 3;
      ```
-     这会丢弃未完成/历史 job 记录（canonical 数据保留），且不可恢复；执行前确认没有进程打开该库并先备份。`Rag.open` 只向前迁移，不自动降级。
+     如需继续回滚到只认识 v2 的旧代码，再执行：
+     ```sql
+     DROP INDEX IF EXISTS idx_documents_source_path;
+     ALTER TABLE documents DROP COLUMN version;
+     PRAGMA user_version = 2;
+     ```
+     回滚到 v1 再执行 v2 回滚（`DROP TABLE IF EXISTS ingest_jobs; DROP INDEX ...; PRAGMA user_version = 1;`）。`Rag.open` 只向前迁移，不自动降级。
 - 迁移失败（例如 SQL 错误）会在事务中回滚并抛 `StorageError`，不会留下半迁移 schema。
-- 旧 schema v1 数据仍可通过当前版本升级；不要同时运行支持不同 schema 版本的进程写同一 `dataDir`。
+- 旧 schema v0/v1/v2/v3 数据仍可通过当前版本升级；不要同时运行支持不同 schema 版本的进程写同一 `dataDir`。
 
 ## 10. 限制
 
 - 仅支持单主机、单 `dataDir`、单存活 `Rag` 实例（`.rag.lock`）；多主机/跨主机共享卷与多个并发 `Rag` 实例不在范围内；同一 `dataDir` 查询可并发读（SQLite WAL）。
-- 一个 job 是一个 batch（`paths` 数组），不是每文件子 job；暂无优先级/限流/定时调度/多 KB 路由。
+- 一个 job 是一个 batch（`entries` 数组），不是每文件子 job；暂无优先级/限流/定时调度/多 KB 路由；不提供 URL 输入/下载，也不提供多租户/RBAC 或嵌套 metadata 查询 DSL（只做扁平 metadata 精确 AND 过滤）。
 - 内部队列参数固定，不可通过公开配置调优；不提供 worker 替换/队列 adapter/独立 worker 进程/CLI。
-- 无持久 embedding 缓存（沿用 sourceHash 跳过 + MinerU parse cache + 确定性 ID/内容寻址点）；无自动 Qdrant 孤儿点对账/全库重建命令。
-- 无 force 关闭：崩溃恢复依靠 lease/stalled；优雅关闭等待当前 active job 完成/落盘。进程退出前需宿主显式调用 `rag.close()`（如处理 `SIGINT`/`SIGTERM`）。
+- 无持久 embedding 缓存（沿用 sourceHash 跳过 + MinerU parse cache + 确定性 ID/内容寻址点）；不提供全库重建命令；Qdrant 孤儿/缺失点用 `Rag.repairIndex()` 对账修复。
+- 无 force 关闭：崩溃恢复依靠 lease/stalled；优雅关闭等待当前 active job 完成/落盘与在途 search/status/deleteDocuments/repairIndex 排空。进程退出前需宿主显式调用 `rag.close()`（如处理 `SIGINT`/`SIGTERM`），长检索应使用 `SearchOptions.signal`。
 - 无跨重启句柄查找/重放：关闭后旧 `JobHandle` 失效；重开后的积压任务在下一次 `submitDocuments()` 触发内部 worker 时被消费；失败任务仅能在关闭前通过存活 handle 调用 `retry()`，或重开/重新提交文档（幂等跳过已提交内容）。
