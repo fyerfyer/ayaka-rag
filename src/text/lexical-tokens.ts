@@ -1,11 +1,14 @@
+import { extractStructuredIdentifierKeys } from "./identifiers.js";
+import { normalizeSearchSurface, normalizeSearchText } from "./normalize.js";
+
 const CJK_CHAR = /^\p{Script=Han}$/u;
 const WORD_CHAR = /^[\p{L}\p{N}]$/u;
 const CJK_SEGMENTER = new Intl.Segmenter("zh", { granularity: "word" });
+const MIXED_CJK_REFERENCE_RE = /\p{Script=Han}(?:[A-Za-z]+|\d{1,3})(?![A-Za-z0-9])/gu;
 
 const normalizedStopwordCache = new WeakMap<ReadonlySet<string>, ReadonlySet<string>>();
 
-function tokenize(text: string): string[] {
-  const normalized = text.normalize("NFKC").toLowerCase();
+function tokenizeNormalized(normalized: string): string[] {
   const tokens: string[] = [];
   let cjkRun: string[] = [];
   let word = "";
@@ -45,8 +48,31 @@ function tokenize(text: string): string[] {
   return tokens;
 }
 
+function extractMixedCjkReferences(normalized: string): string[] {
+  const tokens: string[] = [];
+  for (const match of normalized.matchAll(MIXED_CJK_REFERENCE_RE)) {
+    tokens.push(match[0]);
+  }
+  return tokens;
+}
+
+function tokenizeSearchText(normalized: string, structuredKeys: readonly string[]): string[] {
+  const tokens = tokenizeNormalized(normalized);
+  const mixed = extractMixedCjkReferences(normalized);
+  if (mixed.length > 0) tokens.push(...mixed);
+  if (structuredKeys.length > 0) tokens.push(...structuredKeys);
+  return tokens;
+}
+
 export function prepareLexicalText(text: string): string {
-  return tokenize(text).join(" ");
+  const surface = normalizeSearchSurface(text);
+  return tokenizeSearchText(surface.toLowerCase(), extractStructuredIdentifierKeys(surface)).join(
+    " ",
+  );
+}
+
+export function prepareLexicalPhrase(text: string): string[] {
+  return tokenizeNormalized(normalizeSearchText(text));
 }
 
 function normalizeStopword(value: string): string {
@@ -67,7 +93,7 @@ function normalizedStopwords(input: ReadonlySet<string>): ReadonlySet<string> {
 
 function stripCjkStopwordSegments(text: string, stopwords: ReadonlySet<string>): string {
   if (stopwords.size === 0) return text;
-  const normalized = text.normalize("NFKC").toLowerCase();
+  const normalized = normalizeSearchText(text);
   let output = "";
   let hanRun = "";
 
@@ -98,11 +124,15 @@ export function prepareLexicalQuery(
   options?: { stopwords?: ReadonlySet<string> },
 ): string[] {
   const stopwords = options?.stopwords ? normalizedStopwords(options.stopwords) : new Set<string>();
-  const queryText = stripCjkStopwordSegments(query, stopwords);
+  const surface = normalizeSearchSurface(query);
+  const normalizedQuery = normalizeSearchText(query);
+  const queryText =
+    stopwords.size === 0 ? normalizedQuery : stripCjkStopwordSegments(normalizedQuery, stopwords);
+  const structuredKeys = extractStructuredIdentifierKeys(surface);
 
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const token of tokenize(queryText)) {
+  for (const token of tokenizeSearchText(queryText, structuredKeys)) {
     if (stopwords.has(token) || seen.has(token)) continue;
     seen.add(token);
     result.push(token);

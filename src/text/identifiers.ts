@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { InvalidArgumentError } from "../errors.js";
+import { normalizeSearchSurface } from "./normalize.js";
 
 export interface IdentifierCues {
   simpleCueWords: readonly string[];
@@ -65,6 +66,7 @@ type ExactIdentifierKind =
   | "uuid"
   | "email"
   | "ipv4"
+  | "structured_code"
   | "separated_code"
   | "compact_code";
 
@@ -91,6 +93,8 @@ const UUID_RE =
 const EMAIL_RE =
   /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])/g;
 const IPV4_RE = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g;
+const STRUCTURED_CODE_RE =
+  /(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9]{0,7}(?:[_/][A-Za-z0-9]{1,8})+|[A-Z]{2,8})[ \t\u00A0\u3000]*[-–—]?[ \t\u00A0\u3000]*\d+(?:\.\d+)*(?:[ \t\u00A0\u3000]*[-–—][ \t\u00A0\u3000]*\d{2,4})?(?::[ \t\u00A0\u3000]*\d{2,4})?(?![A-Za-z0-9_]|[-./](?=[A-Za-z0-9]))/g;
 const SEPARATED_CODE_RE =
   /(?<![A-Za-z0-9_-])[A-Z]{2,}(?:[-_][A-Z0-9]{3,})(?:[-_][A-Z0-9]{2,})*(?![A-Za-z0-9_-])/g;
 const COMPACT_CODE_RE = /(?<![A-Za-z0-9_-])[A-Za-z0-9]{5,}(?![A-Za-z0-9_-])/g;
@@ -152,6 +156,58 @@ function compileCueRegex(cues: IdentifierCues): RegExp | null {
   return new RegExp(`(?:${sources.join("|")})`, "i");
 }
 
+export function normalizeIdentifierKey(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function isValidStructuredCode(raw: string, cues: IdentifierCues): boolean {
+  const compact = raw.replace(/[ \t\u00A0\u3000]+/g, "");
+  if (!/\d/.test(raw) || !/[A-Za-z]/.test(raw)) return false;
+  if (!/[^A-Za-z0-9]/.test(raw)) return false;
+  if (hasPeriodPrefix(compact, cues.periodPrefixes)) return false;
+  if (/^[A-Za-z]{2,8}-\d{1,2}$/.test(compact)) return false;
+  const hasExplicitCodeShape =
+    /[_/]/.test(raw) ||
+    /\d\.\d/.test(raw) ||
+    /:[ \t\u00A0\u3000]*\d/.test(raw) ||
+    /[A-Za-z0-9][ \t\u00A0\u3000]*[-–—][ \t\u00A0\u3000]*\d/.test(raw);
+  if (!hasExplicitCodeShape) {
+    const digitRuns = raw.match(/\d+/g) ?? [];
+    if (digitRuns.length !== 1) return false;
+    const digits = digitRuns[0] ?? "";
+    if (digits.length < 4) return false;
+    if (/^(?:19|20)\d{2}$/.test(digits)) return false;
+  }
+  return true;
+}
+
+export function extractStructuredIdentifierKeys(
+  text: string,
+  options?: { cues?: IdentifierCues },
+): string[] {
+  const cues = options?.cues ?? DEFAULT_ENGLISH_IDENTIFIER_CUES;
+  const keys = new Set<string>();
+  for (const match of text.matchAll(STRUCTURED_CODE_RE)) {
+    if (!isValidStructuredCode(match[0], cues)) continue;
+    const key = normalizeIdentifierKey(match[0]);
+    if (key.length > 0) keys.add(key);
+  }
+  return [...keys];
+}
+
+export function compactStructuredIdentifier(value: string): string | null {
+  const trimmed = value.trim();
+  for (const match of trimmed.matchAll(STRUCTURED_CODE_RE)) {
+    if (match[0].trim() !== trimmed) continue;
+    if (!isValidStructuredCode(match[0], DEFAULT_ENGLISH_IDENTIFIER_CUES)) return null;
+    return normalizeIdentifierKey(match[0]);
+  }
+  return null;
+}
+
 function hasPeriodPrefix(value: string, periodPrefixes: readonly string[]): boolean {
   const normalized = value.replace(/[-_]/g, "").toLowerCase();
   for (const prefix of periodPrefixes) {
@@ -187,7 +243,7 @@ function collectPattern(
     const start = match.index ?? 0;
     const built = build(raw);
     if (built === null) continue;
-    const end = start + built.value.length;
+    const end = start + raw.length;
     if (built.value.length === 0) continue;
     if (overlapsAccepted(accepted, start, end)) continue;
     accepted.push({ ...built, index: start, end });
@@ -240,6 +296,13 @@ function findIdentifierMatches(text: string, cues: IdentifierCues): RawIdentifie
   collectPattern(text, IPV4_RE, accepted, (raw) =>
     isIP(raw) === 4 ? { value: raw, kind: "ipv4", strong: true } : null,
   );
+
+  collectPattern(text, STRUCTURED_CODE_RE, accepted, (raw) => {
+    if (!isValidStructuredCode(raw, cues)) return null;
+    const value = normalizeSearchSurface(raw);
+    if (value.length === 0) return null;
+    return { value, kind: "structured_code", strong: true };
+  });
 
   collectPattern(text, SEPARATED_CODE_RE, accepted, (raw) => {
     if (!/[\d]/.test(raw) || !/[A-Z]/.test(raw)) return null;

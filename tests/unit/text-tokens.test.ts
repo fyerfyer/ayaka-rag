@@ -20,6 +20,18 @@ describe("prepareLexicalText", () => {
     expect(prepareLexicalText("Python 编程 2024")).toBe("python 编程 2024");
   });
 
+  it("normalizes CJK reference spacing, dash variants, and structured codes", () => {
+    expect(prepareLexicalText("图 4 与 图 5")).toBe("图 4 与 图 5 图4 图5");
+    expect(prepareLexicalText("图4")).toBe("图 4 图4");
+    expect(prepareLexicalText("图 44")).toBe("图 44 图44");
+    expect(prepareLexicalText("YD/T 1258.3—2009")).toBe("yd t 1258 3 2009 ydt125832009");
+    expect(prepareLexicalText("YD/T1258.3-2009")).toBe("yd t1258 3 2009 ydt125832009");
+    expect(prepareLexicalText("ISO 9001")).toBe("iso 9001 iso9001");
+    expect(prepareLexicalText("iso 9001")).toBe("iso 9001");
+    expect(prepareLexicalText("REPORT 2024")).toBe("report 2024");
+    expect(prepareLexicalQuery("图4 与图5")).toEqual(["图", "4", "与图", "5", "图4", "图5"]);
+  });
+
   it("does not build bigrams across CJK punctuation boundaries", () => {
     expect(prepareLexicalText("人工，智能")).toBe("人工 智能");
     expect(prepareLexicalText("机器、学习")).toBe("机器 学习");

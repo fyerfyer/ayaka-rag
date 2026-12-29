@@ -37,6 +37,28 @@ describe("exact identifier extraction", () => {
     expect(extractExactIdentifiers("not-an-email foo@bar or a@b.c")).toEqual([]);
   });
 
+  it("extracts structured identifiers and normalizes punctuation and space variants", () => {
+    expect(extractExactIdentifiers("YD/T 1258.3-2009")).toEqual(["YD/T 1258.3-2009"]);
+    expect(extractExactIdentifiers("YD/T1258.3—2009")).toEqual(["YD/T1258.3-2009"]);
+    expect(extractExactIdentifiers("YD_T_2283-2011")).toEqual(["YD_T_2283-2011"]);
+    expect(extractExactIdentifiers("SR371-2022")).toEqual(["SR371-2022"]);
+    expect(extractExactIdentifiers("ISO 9001:2015")).toEqual(["ISO 9001:2015"]);
+    expect(extractExactIdentifiers("ISO 9001")).toEqual(["ISO 9001"]);
+    for (const negative of [
+      "COVID-19",
+      "COVID 19",
+      "FY2024",
+      "ABC1234",
+      "TABLE 2",
+      "PAGE 10",
+      "CHAPTER 5",
+      "SEP 2024",
+      "Q1",
+    ]) {
+      expect(extractExactIdentifiers(negative), negative).toEqual([]);
+    }
+  });
+
   it("extracts uppercase separated codes with digits but rejects period prefixes", () => {
     expect(extractExactIdentifiers("Refs: ABC-123, SKU_45X and ISO_9001.")).toEqual([
       "ABC-123",
