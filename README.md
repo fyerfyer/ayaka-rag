@@ -10,7 +10,7 @@
 - 结构化证据：表格原始文本投影为 `table_schema/table_row/table_cell` chunks（结构 header paths，不做数值/货币/单位/scale 清洗）；图片 caption/description 按 `inline_neighbor` 绑定到同页同 section 文本 chunk 或生成独立 `image` chunk，Citation 可带 media/figure 元数据
 - 可选 Rerank：TEI-style HTTP `/rerank`；配置 `rerank.endpoint` 后默认启用，可按配置或每查询关闭；可选 `rerank.model` 配置后写入请求体；运行期失败经有界重试后抛公开 `RerankError`（fail fast，不静默降级）
 - Embedding：OpenAI-compatible HTTP endpoint（必需，配置完整 `endpoint` URL）；可选 `queryPrefix`/`documentPrefix` 分别用于查询与文档请求（先按 `maxInputChars` 截断原文再拼前缀）；`maxInputChars` 与前缀变化会被 manifest 兼容检查识别为 `index_stale`
-- 输入与 metadata/ACL：`submitDocuments()` 支持文件/目录路径、带 `metadata` 的路径对象（目录展开 metadata 继承）与内存 `Uint8Array` 字节输入（`{ data, filename, mimeType?, metadata? }`；不提供 URL 下载，宿主自行下载）；`Document.userMetadata` 为扁平 `Record<string, string | number | boolean>`（严格校验）；`SearchFilters.metadata` 在 lexical/exact/dense/neighbor 通道做 AND 精确匹配
+- 输入与 metadata filter：`submitDocuments()` 支持文件/目录路径、带 `metadata` 的路径对象（目录展开 metadata 继承）与内存 `Uint8Array` 字节输入（`{ data, filename, mimeType?, metadata? }`；不提供 URL 下载，宿主自行下载）；`Document.userMetadata` 为扁平 `Record<string, string | number | boolean>`（严格校验）；`SearchFilters.metadata` 在 lexical/exact/dense/neighbor 通道做 AND 精确匹配（宿主可写入 tenant/ACL 等字段，SDK 本身不做授权判断）
 - 入库任务：完全自动的内部 SQLite 持久任务层（`<dataDir>/ayaka.sqlite3` 的 `ingest_jobs` 表，schema v4）+ 首次 `submitDocuments()` 懒启动的进程内 worker；无需额外服务
 - 文档版本与生命周期：同一 `sourcePath` 内容变化自动替换旧版本（`Document.version` 递增、旧 SQLite/FTS/向量/artifacts 清理），支持 `listDocuments/getDocument/deleteDocuments`；`Citation.source.version` 标注版本
 - Citation 回解：`getTable(tableId)` 返回完整 canonical 表格与 cells，`getMedia(documentId, assetName)` 安全读取图片 bytes/mime；`EvidenceItem.truncated` 标注投影/绑定/context 截断
@@ -66,7 +66,7 @@ try {
   const abortController = new AbortController();
   const result = await rag.search("what is the refund policy?", {
     topK: 5,
-    // 可选 metadata/ACL 精确过滤（每个 key/value AND 匹配，可与 documentIds/pages/chunkTypes 组合）：
+    // 可选 metadata 精确过滤（每个 key/value AND 匹配，可与 documentIds/pages/chunkTypes 组合）：
     // filters: { metadata: { tenant: "acme", public: true } },
     // 每查询可关闭 rerank（false）或显式要求（true；未配置/全局禁用会抛 InvalidArgumentError）
     // rerank: false,
