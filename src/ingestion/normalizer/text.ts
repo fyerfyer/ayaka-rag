@@ -216,19 +216,82 @@ function stripFinalExtension(filename: string): string {
   return filename.slice(0, dotIndex);
 }
 
+import { compactStructuredIdentifier } from "../../text/identifiers.js";
+
+export function normalizeTitleKey(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function compactTitleKey(value: string): string {
+  return value.replace(/\s+/g, "");
+}
+
+function isGenericTitleText(
+  text: string,
+  genericTitlePrefixes: readonly string[],
+  repeatedTexts: ReadonlySet<string>,
+): boolean {
+  const normalized = normalizeTitleKey(text);
+  if (normalized.length === 0) return true;
+  if (repeatedTexts.has(normalized) || repeatedTexts.has(compactTitleKey(normalized))) return true;
+  const compact = compactTitleKey(normalized);
+  for (const prefix of genericTitlePrefixes) {
+    const normalizedPrefix = normalizeTitleKey(prefix);
+    if (normalizedPrefix.length === 0) continue;
+    if (
+      normalized.startsWith(normalizedPrefix) ||
+      compact.startsWith(compactTitleKey(normalizedPrefix))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isIdentifierOnlyTitle(text: string): boolean {
+  return compactStructuredIdentifier(text) !== null;
+}
+
 export function resolveTitle(
-  firstTitleText: string | null,
+  candidates: readonly string[],
   filename: string,
   genericTitlePrefixes: readonly string[],
+  repeatedTexts: ReadonlySet<string> = new Set(),
 ): string {
-  const trimmed = (firstTitleText ?? "").trim();
-  if (!trimmed) return stripFinalExtension(filename);
-  const lower = trimmed.toLowerCase();
-  for (const prefix of genericTitlePrefixes) {
-    const normalized = prefix.trim().toLowerCase();
-    if (normalized && lower.startsWith(normalized)) return stripFinalExtension(filename);
+  const seen = new Set<string>();
+  const specific: string[] = [];
+  for (const candidate of candidates) {
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0) continue;
+    const key = normalizeTitleKey(trimmed);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isGenericTitleText(trimmed, genericTitlePrefixes, repeatedTexts)) continue;
+    specific.push(trimmed);
   }
-  return trimmed;
+  if (specific.length === 0) return stripFinalExtension(filename);
+
+  const first = specific[0] ?? stripFinalExtension(filename);
+  const identifierIndex = specific.findIndex((candidate) => isIdentifierOnlyTitle(candidate));
+  const descriptiveIndex = specific.findIndex((candidate) => !isIdentifierOnlyTitle(candidate));
+  if (
+    identifierIndex >= 0 &&
+    descriptiveIndex >= 0 &&
+    Math.abs(identifierIndex - descriptiveIndex) === 1
+  ) {
+    const identifierCandidate = specific[identifierIndex] ?? first;
+    const descriptive = specific[descriptiveIndex] ?? first;
+    const identifierKey = compactTitleKey(normalizeTitleKey(identifierCandidate));
+    if (!compactTitleKey(normalizeTitleKey(descriptive)).includes(identifierKey)) {
+      return `${identifierCandidate} ${descriptive}`;
+    }
+    return descriptive;
+  }
+  return (
+    specific[
+      descriptiveIndex >= 0 ? descriptiveIndex : identifierIndex >= 0 ? identifierIndex : 0
+    ] ?? first
+  );
 }
 
 export function collectPageSizes(

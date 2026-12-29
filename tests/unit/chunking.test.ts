@@ -407,6 +407,36 @@ describe("chunkBlocks", () => {
     expect(titleOnly[0]?.embeddingText).toBe("Only Title\nBody text");
   });
 
+  it("adds deduped filename/source context and search-normalized surfaces to embeddingText", () => {
+    const chunks = chunkBlocks({
+      documentId,
+      blocks: [
+        block({
+          id: "b-ref",
+          text: "图 4 结构示意图",
+          sectionPath: ["S"],
+        }),
+      ],
+      documentTitle: "光缆标准",
+      documentFilename: "20260615-YDT1258.3-2009-室内光缆.pdf",
+      documentSourcePath: "/docs/cable/20260615-YDT1258.3-2009-室内光缆.pdf",
+    });
+    expect(chunks[0]?.text).toBe("图 4 结构示意图");
+    expect(chunks[0]?.embeddingText).toContain(
+      "光缆标准 | 20260615-YDT1258.3-2009-室内光缆 | /docs/cable/20260615-YDT1258.3-2009-室内光缆",
+    );
+    expect(chunks[0]?.embeddingText).toContain("图4结构示意图");
+
+    const deduped = chunkBlocks({
+      documentId,
+      blocks: [block({ id: "b-body", text: "Body", sectionPath: [] })],
+      documentTitle: "report",
+      documentFilename: "report.pdf",
+      documentSourcePath: "/docs/report.pdf",
+    });
+    expect(deduped[0]?.embeddingText).toBe("report | /docs/report.pdf\nBody");
+  });
+
   it("computes language- and table-label-aware chunking hashes", () => {
     const en = loadLanguageResource("en");
     const zh = loadLanguageResource("zh");

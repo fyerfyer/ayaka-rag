@@ -61,7 +61,9 @@ export function rebuildLexicalProjectionRows(db: Db): number {
               c.document_id AS document_id,
               c.text AS text,
               c.section_path AS section_path,
-              d.title AS doc_title
+              d.title AS doc_title,
+              d.filename AS doc_filename,
+              d.source_path AS doc_source_path
        FROM chunks c
        JOIN documents d ON d.id = c.document_id
        ORDER BY c.document_id, c.chunk_index`,
@@ -72,6 +74,8 @@ export function rebuildLexicalProjectionRows(db: Db): number {
     text: string;
     section_path: string;
     doc_title: string;
+    doc_filename: string;
+    doc_source_path: string;
   }>;
 
   db.prepare(`DELETE FROM ${LEXICAL_TABLE_NAME}`).run();
@@ -89,12 +93,16 @@ export function rebuildLexicalProjectionRows(db: Db): number {
         code: "schema_mismatch",
       });
     }
+    const documentContext = [...new Set([row.doc_title, row.doc_filename, row.doc_source_path])]
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0)
+      .join(" ");
     insert.run(
       row.chunk_id,
       row.document_id,
       prepareLexicalText(row.text),
       prepareLexicalText((sectionPath as string[]).join(" > ")),
-      prepareLexicalText(row.doc_title),
+      prepareLexicalText(documentContext),
     );
   }
 

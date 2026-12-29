@@ -73,7 +73,15 @@ describe("loadLanguageResource", () => {
   it("loads bundled en/zh resources", () => {
     const en = loadLanguageResource("en");
     expect(en.language).toBe("en");
-    expect(en.genericTitlePrefixes).toContain("table of contents");
+    expect(en.genericTitlePrefixes).toEqual(
+      expect.arrayContaining([
+        "table of contents",
+        "contents",
+        "preface",
+        "foreword",
+        "annual report",
+      ]),
+    );
     expect(en.genericTitlePrefixes).not.toContain(
       "united states securities and exchange commission",
     );
@@ -91,7 +99,9 @@ describe("loadLanguageResource", () => {
 
     const zh = loadLanguageResource("zh");
     expect(zh.language).toBe("zh");
-    expect(zh.genericTitlePrefixes).toContain("目录");
+    expect(zh.genericTitlePrefixes).toEqual(
+      expect.arrayContaining(["目录", "目次", "前言", "年度报告", "中华人民共和国"]),
+    );
     expect(zh.stopwords.has("的")).toBe(true);
     expect(zh.stopwords.has("什么")).toBe(true);
     expect(zh.tableProjection).toEqual({

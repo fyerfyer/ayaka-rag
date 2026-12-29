@@ -22,6 +22,7 @@ import {
   firstNonEmptyString,
   isRecord,
   mapBlockType,
+  normalizeTitleKey,
   readBbox,
   readLevel,
   readPageIndex,
@@ -43,13 +44,64 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
   const auxSizes = collectPageSizes(aux);
   const auxTablesByPage = collectAuxTableBlocks(aux);
 
+  const titleCandidates: string[] = [];
+  const asidePages = new Map<string, Set<number>>();
+  for (let pageOrdinal = 0; pageOrdinal < rawPages.length; pageOrdinal += 1) {
+    const rawPage = rawPages[pageOrdinal];
+    if (!isRecord(rawPage)) continue;
+    const rawBlocks = Array.isArray(rawPage.blocks) ? rawPage.blocks : [];
+    for (const rawBlock of rawBlocks) {
+      if (!isRecord(rawBlock) || typeof rawBlock.type !== "string") continue;
+      const type = mapBlockType(rawBlock.type);
+      if (type === "title") {
+        const candidate = extractBlockBody(rawBlock).trim();
+        if (candidate) titleCandidates.push(candidate);
+      } else if (type === "aside") {
+        const asideText = extractBlockBody(rawBlock).trim();
+        if (!asideText) continue;
+        const key = normalizeTitleKey(asideText);
+        const pagesForText = asidePages.get(key) ?? new Set<number>();
+        pagesForText.add(pageOrdinal);
+        asidePages.set(key, pagesForText);
+      }
+    }
+  }
+  const repeatedTexts = new Set<string>();
+  for (const [key, pageSet] of asidePages) {
+    if (pageSet.size >= 2) {
+      repeatedTexts.add(key);
+      repeatedTexts.add(key.replace(/\s+/g, ""));
+    }
+  }
+  const genericTitlePrefixes = input.genericTitlePrefixes ?? [];
+  const resolvedTitle = resolveTitle(
+    titleCandidates,
+    input.filename,
+    genericTitlePrefixes,
+    repeatedTexts,
+  );
+  const genericTitleKeys = new Set<string>();
+  for (const candidate of titleCandidates) {
+    const key = normalizeTitleKey(candidate);
+    const compact = key.replace(/\s+/g, "");
+    const genericPrefix = genericTitlePrefixes.some((prefix) => {
+      const normalizedPrefix = normalizeTitleKey(prefix);
+      if (normalizedPrefix.length === 0) return false;
+      return (
+        key.startsWith(normalizedPrefix) || compact.startsWith(normalizedPrefix.replace(/\s+/g, ""))
+      );
+    });
+    if (genericPrefix || repeatedTexts.has(key) || repeatedTexts.has(compact)) {
+      genericTitleKeys.add(key);
+    }
+  }
+
   const pages: Page[] = [];
   const blocks: Block[] = [];
   const tables: Table[] = [];
   const cells: TableCell[] = [];
   const imageAssets: ImageAsset[] = [];
   const sectionStack: Array<{ level: number; text: string }> = [];
-  let firstTitleText: string | null = null;
 
   for (const rawPage of rawPages) {
     if (!isRecord(rawPage)) continue;
@@ -80,8 +132,25 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
 
       if (type === "title" || type === "heading") {
         const headingText = extractBlockBody(rawBlock);
-        if (type === "title" && firstTitleText === null) firstTitleText = headingText;
         if (!headingText) continue;
+        const isIgnoredTitle =
+          type === "title" && genericTitleKeys.has(normalizeTitleKey(headingText));
+        if (isIgnoredTitle) {
+          blocks.push({
+            id: blockId,
+            documentId: input.documentId,
+            pageIndex,
+            orderIndex: keptOrder,
+            type,
+            text: headingText,
+            sectionPath: sectionStack.map((entry) => entry.text),
+            bbox,
+            level: readLevel(rawBlock.level, 1),
+            metadata: { original_type: originalType },
+          });
+          keptOrder += 1;
+          continue;
+        }
         const level = readLevel(rawBlock.level, type === "title" ? 1 : 2);
         while (true) {
           const last = sectionStack[sectionStack.length - 1];
@@ -259,7 +328,7 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
   if (schemaVersion !== undefined) metadata.schemaVersion = schemaVersion;
 
   return {
-    title: resolveTitle(firstTitleText, input.filename, input.genericTitlePrefixes ?? []),
+    title: resolvedTitle,
     pages,
     blocks,
     tables,

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 export const CONTRACT_VERSION = "3" as const;
-export const NORMALIZER_VERSION = "2";
+export const NORMALIZER_VERSION = "4";
 
 export type MetadataValue = string | number | boolean;
 export type UserMetadata = Record<string, MetadataValue>;

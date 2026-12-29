@@ -3,6 +3,9 @@
   "version": 1,
   "genericTitlePrefixes": [
     "table of contents",
+    "contents",
+    "preface",
+    "foreword",
     "annual report"
   ],
   "tableProjection": {

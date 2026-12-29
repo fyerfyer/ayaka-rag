@@ -11,6 +11,7 @@ import {
 } from "../models.js";
 import { type LanguageCode, loadLanguageResource } from "../resources.js";
 import { canonicalJson } from "../storage/sqlite.js";
+import { normalizeEmbeddingText, normalizeSearchText } from "../text/normalize.js";
 import { bindImages } from "./multimodal.js";
 import {
   buildTableProjectionChunks,
@@ -47,10 +48,12 @@ export function getChunkingHash(input?: ChunkingHashLanguage): string {
   );
 }
 
-interface ChunkBlocksInput {
+export interface ChunkBlocksInput {
   documentId: string;
   blocks: Block[];
   documentTitle?: string;
+  documentFilename?: string;
+  documentSourcePath?: string;
   maxChars?: number;
   maxEmbeddingChars?: number;
 }
@@ -68,6 +71,35 @@ const CHUNKABLE_TYPES = new Set([
 const SPLITTABLE_TYPES = new Set(["text", "list", "code", "footnote"]);
 
 const SENTENCE_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "sentence" });
+
+function stripFinalExtension(filename: string): string {
+  const dotIndex = filename.lastIndexOf(".");
+  if (dotIndex <= 0) return filename;
+  return filename.slice(0, dotIndex);
+}
+
+function buildDocumentContextParts(
+  documentTitle: string | undefined,
+  documentFilename: string | undefined,
+  documentSourcePath: string | undefined,
+): string[] {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string | undefined): void => {
+    const trimmed = value?.trim() ?? "";
+    if (!trimmed) return;
+    const key = normalizeSearchText(trimmed);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    parts.push(trimmed);
+  };
+  push(documentTitle);
+  if (documentFilename !== undefined && documentFilename.trim().length > 0) {
+    push(stripFinalExtension(documentFilename.trim()));
+  }
+  push(documentSourcePath);
+  return parts;
+}
 
 function sameSectionPath(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
@@ -108,13 +140,20 @@ function splitTextBySentence(text: string, maxChars: number): string[] {
 
 function makeEmbeddingText(
   documentTitle: string | undefined,
+  documentFilename: string | undefined,
+  documentSourcePath: string | undefined,
   sectionPath: readonly string[],
   text: string,
   maxEmbeddingChars: number,
 ): string {
-  const context = [documentTitle ?? "", ...sectionPath].filter(Boolean).join(" | ");
+  const context = [
+    ...buildDocumentContextParts(documentTitle, documentFilename, documentSourcePath),
+    ...sectionPath,
+  ]
+    .filter((part) => part.trim().length > 0)
+    .join(" | ");
   const fullEmbeddingText = context ? `${context}\n${text}` : text;
-  return fullEmbeddingText.slice(0, maxEmbeddingChars);
+  return normalizeEmbeddingText(fullEmbeddingText).slice(0, maxEmbeddingChars);
 }
 
 export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
@@ -147,6 +186,8 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
 
     const embeddingText = makeEmbeddingText(
       input.documentTitle,
+      input.documentFilename,
+      input.documentSourcePath,
       sectionPath,
       text,
       maxEmbeddingChars,
@@ -230,6 +271,8 @@ export interface BuildDocumentChunksInput {
   tables: Table[];
   cells: TableCell[];
   documentTitle?: string;
+  documentFilename?: string;
+  documentSourcePath?: string;
   imageAssets?: readonly ImageAsset[];
   maxChars?: number;
   maxEmbeddingChars?: number;
@@ -241,6 +284,8 @@ function finalizeChunk(
   chunkIndex: number,
   draft: ChunkDraft,
   documentTitle: string | undefined,
+  documentFilename: string | undefined,
+  documentSourcePath: string | undefined,
   maxEmbeddingChars: number,
 ): Chunk {
   const sectionPath = [...draft.sectionPath];
@@ -249,7 +294,14 @@ function finalizeChunk(
     documentId,
     chunkIndex,
     text: draft.text,
-    embeddingText: makeEmbeddingText(documentTitle, sectionPath, draft.text, maxEmbeddingChars),
+    embeddingText: makeEmbeddingText(
+      documentTitle,
+      documentFilename,
+      documentSourcePath,
+      sectionPath,
+      draft.text,
+      maxEmbeddingChars,
+    ),
     pageStart: draft.pageStart,
     pageEnd: draft.pageEnd,
     sectionPath,
@@ -287,6 +339,10 @@ export function buildDocumentChunks(input: BuildDocumentChunksInput): Chunk[] {
     documentId: input.documentId,
     blocks: chunkInputBlocks,
     ...(input.documentTitle === undefined ? {} : { documentTitle: input.documentTitle }),
+    ...(input.documentFilename === undefined ? {} : { documentFilename: input.documentFilename }),
+    ...(input.documentSourcePath === undefined
+      ? {}
+      : { documentSourcePath: input.documentSourcePath }),
     maxChars,
     maxEmbeddingChars,
   });
@@ -331,7 +387,15 @@ export function buildDocumentChunks(input: BuildDocumentChunksInput): Chunk[] {
   const chunks: Chunk[] = [];
   for (const draft of drafts) {
     chunks.push(
-      finalizeChunk(input.documentId, chunks.length, draft, input.documentTitle, maxEmbeddingChars),
+      finalizeChunk(
+        input.documentId,
+        chunks.length,
+        draft,
+        input.documentTitle,
+        input.documentFilename,
+        input.documentSourcePath,
+        maxEmbeddingChars,
+      ),
     );
   }
   return chunks;

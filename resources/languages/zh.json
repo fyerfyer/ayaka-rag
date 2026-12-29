@@ -1,7 +1,7 @@
 {
   "language": "zh",
   "version": 1,
-  "genericTitlePrefixes": ["目录", "年度报告"],
+  "genericTitlePrefixes": ["目录", "目次", "前言", "年度报告", "中华人民共和国"],
   "tableProjection": {
     "columnsLabel": "列",
     "rowsLabel": "行",

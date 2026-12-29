@@ -501,6 +501,8 @@ export class IngestionEngine {
       tables: parseResult.tables,
       cells: parseResult.cells,
       documentTitle: parseResult.title,
+      documentFilename: filename,
+      documentSourcePath: ref.path,
       imageAssets,
       ...(this.tableProjectionLabels === undefined
         ? {}

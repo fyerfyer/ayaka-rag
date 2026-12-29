@@ -672,7 +672,7 @@ describe("openDatabase", () => {
       chunk_id: chunks[0]?.id ?? "",
       document_id: doc.id,
       text: "first chunk text",
-      doc_title: "title doc commit",
+      doc_title: "title doc commit doc commit pdf tmp sources doc commit pdf",
     });
     expect(rows[1]?.text).toBe("second chunk text");
     const meta = db
@@ -918,7 +918,7 @@ describe("openDatabase", () => {
         chunk_id: newChunk.id,
         document_id: doc.id,
         text: "second gamma",
-        doc_title: "version two",
+        doc_title: "version two doc replace commit pdf tmp sources doc replace commit pdf",
       },
     ]);
     expect(store.getManifest()).toEqual(secondResult.manifest);

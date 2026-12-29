@@ -54,7 +54,7 @@ describe("normalizeParsed", () => {
       baseInput(structuredContent, { auxiliaryPayload: aux, genericTitlePrefixes: [] }),
     );
 
-    expect(NORMALIZER_VERSION).toBe("2");
+    expect(NORMALIZER_VERSION).toBe("4");
     expect(doc.title).toBe("Quarterly Review");
     expect(doc.metadata).toEqual({ schema: "docvortex.middle", schemaVersion: "2.0" });
     expect(doc.pages).toEqual([
@@ -514,7 +514,7 @@ describe("normalizeParsed", () => {
       ).title,
     ).toBe("notes");
 
-    // The first title block determines the candidate even when its text is empty.
+    // Empty title blocks are skipped; the next concrete title is used.
     expect(
       normalizeParsed(
         baseInput(
@@ -532,7 +532,198 @@ describe("normalizeParsed", () => {
           { filename: "fallback.pdf" },
         ),
       ).title,
-    ).toBe("fallback");
+    ).toBe("Later Title");
+  });
+
+  it("skips generic and repeated-header titles and keeps them out of section paths", () => {
+    const payload = {
+      pages: [
+        {
+          page_idx: 0,
+          blocks: [
+            { type: "page_header", content: "ACME Confidential" },
+            { type: "doc_title", content: "ACME Confidential" },
+            { type: "doc_title", content: "YD/T 908-2020 光缆型号命名方法" },
+            { type: "text", content: "Body text" },
+          ],
+        },
+        {
+          page_idx: 1,
+          blocks: [{ type: "page_header", content: "ACME Confidential" }],
+        },
+      ],
+    };
+    const doc = normalizeParsed(
+      baseInput(payload, {
+        filename: "scan.pdf",
+        genericTitlePrefixes: ["中华人民共和国"],
+      }),
+    );
+    expect(doc.title).toBe("YD/T 908-2020 光缆型号命名方法");
+    const body = doc.blocks.find((block) => block.text === "Body text");
+    expect(body?.sectionPath).toEqual(["YD/T 908-2020 光缆型号命名方法"]);
+
+    const prefixed = normalizeParsed(
+      baseInput(
+        {
+          pages: [
+            {
+              page_idx: 0,
+              blocks: [
+                { type: "doc_title", content: "中华人民共和国通信行业标准" },
+                { type: "doc_title", content: "YD/T 1258.3-2009 室内光缆" },
+              ],
+            },
+          ],
+        },
+        { filename: "scan.pdf", genericTitlePrefixes: ["中华人民共和国"] },
+      ),
+    );
+    expect(prefixed.title).toBe("YD/T 1258.3-2009 室内光缆");
+
+    const combined = normalizeParsed(
+      baseInput(
+        {
+          pages: [
+            {
+              page_idx: 0,
+              blocks: [
+                { type: "doc_title", content: "中华人民共和国通信行业标准" },
+                { type: "doc_title", content: "YD/T 908-2020" },
+                { type: "doc_title", content: "光缆型号命名方法" },
+              ],
+            },
+          ],
+        },
+        { filename: "scan.pdf", genericTitlePrefixes: ["中华人民共和国"] },
+      ),
+    );
+    expect(combined.title).toBe("YD/T 908-2020 光缆型号命名方法");
+
+    for (const candidates of [
+      ["Installation Guide", "Part 1"],
+      ["Annual Report", "Appendix A1"],
+      ["Section 2", "Table 1"],
+    ]) {
+      const doc = normalizeParsed(
+        baseInput(
+          {
+            pages: [
+              {
+                page_idx: 0,
+                blocks: candidates.map((content) => ({ type: "doc_title", content })),
+              },
+            ],
+          },
+          { filename: "fallback.pdf" },
+        ),
+      );
+      expect(doc.title).toBe(candidates[0]);
+    }
+  });
+
+  it("infers headers for all-td HTML tables (first row, first column, merged headers)", () => {
+    const simple = parseHtmlTable(
+      `<table>
+        <tr><td>Name</td><td>Value</td><td>Unit</td></tr>
+        <tr><td>Alpha</td><td>10</td><td>mm</td></tr>
+        <tr><td>Beta</td><td>20</td><td>mm</td></tr>
+      </table>`,
+    );
+    expect(simple?.headerRows).toBe(1);
+    expect(simple?.headerCols).toBe(1);
+
+    const merged = parseHtmlTable(
+      `<table>
+        <tr><td rowspan="2">Metric</td><td colspan="2">Values</td></tr>
+        <tr><td>FY2024</td><td>FY2025</td></tr>
+        <tr><td>Revenue</td><td>100</td><td>120</td></tr>
+      </table>`,
+    );
+    expect(merged?.headerRows).toBe(2);
+    expect(merged?.headerCols).toBe(1);
+
+    const numericFirst = parseHtmlTable(
+      `<table>
+        <tr><td>1990</td><td>2000</td><td>2010</td></tr>
+        <tr><td>10</td><td>20</td><td>30</td></tr>
+        <tr><td>11</td><td>21</td><td>31</td></tr>
+      </table>`,
+    );
+    expect(numericFirst?.headerRows).toBe(0);
+    expect(numericFirst?.headerCols).toBe(0);
+
+    const cjkUnitFirst = parseHtmlTable(
+      `<table>
+        <tr><td>2020年</td><td>2021年</td></tr>
+        <tr><td>10万元</td><td>20万元</td></tr>
+        <tr><td>30万元</td><td>40万元</td></tr>
+      </table>`,
+    );
+    expect(cjkUnitFirst?.headerRows).toBe(0);
+    expect(cjkUnitFirst?.headerCols).toBe(0);
+
+    const yearGrouped = parseHtmlTable(
+      `<table>
+        <tr><td colspan="2">2024</td><td colspan="2">2025</td></tr>
+        <tr><td>Q1</td><td>Q2</td><td>Q1</td><td>Q2</td></tr>
+        <tr><td>10</td><td>20</td><td>30</td><td>40</td></tr>
+      </table>`,
+    );
+    expect(yearGrouped?.headerRows).toBe(2);
+    expect(yearGrouped?.headerCols).toBe(0);
+
+    const mixedYearHeader = parseHtmlTable(
+      `<table>
+        <tr><td>Item</td><td>2024</td><td>2025</td></tr>
+        <tr><td>Alpha</td><td>10</td><td>20</td></tr>
+        <tr><td>Beta</td><td>30</td><td>40</td></tr>
+      </table>`,
+    );
+    expect(mixedYearHeader?.headerRows).toBe(1);
+    expect(mixedYearHeader?.headerCols).toBe(1);
+
+    const spanDataRows = parseHtmlTable(
+      `<table>
+        <tr><td rowspan="2">Group</td><td colspan="2">Metric</td></tr>
+        <tr><td>Alpha</td><td>Beta</td></tr>
+        <tr><td rowspan="2">1</td><td>10.0</td><td>12.0</td></tr>
+        <tr><td>20.0</td><td>24.0</td></tr>
+      </table>`,
+    );
+    expect(spanDataRows?.headerRows).toBe(2);
+
+    const theadCells = parseHtmlTable(
+      `<table>
+        <thead><tr><td>Name</td><td>Value</td></tr></thead>
+        <tbody><tr><td>Alpha</td><td>10</td></tr></tbody>
+      </table>`,
+    );
+    expect(theadCells?.headerRows).toBe(1);
+    expect(theadCells?.headerCols).toBe(0);
+
+    const normalized = normalizeParsed(
+      baseInput({
+        pages: [
+          {
+            page_idx: 0,
+            blocks: [
+              {
+                type: "table",
+                content:
+                  "<table><tr><td>Name</td><td>Value</td></tr><tr><td>Alpha</td><td>10</td></tr></table>",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const alpha = normalized.cells.find((cell) => cell.text === "Alpha");
+    const value = normalized.cells.find((cell) => cell.text === "10");
+    expect(alpha?.isHeader).toBe(true);
+    expect(alpha?.rowHeaderPath).toEqual([]);
+    expect(value?.colHeaderPath).toEqual(["Value"]);
+    expect(value?.rowHeaderPath).toEqual(["Alpha"]);
   });
 
   it("decodes image assets from data URIs and image_base64 while ignoring invalid images", () => {
