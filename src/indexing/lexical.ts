@@ -13,7 +13,7 @@ import {
   sqliteChunkHash,
   withTransaction,
 } from "../storage/sqlite.js";
-import { prepareLexicalQuery, prepareLexicalText } from "../text/lexical-tokens.js";
+import { prepareLexicalPhrase, prepareLexicalQuery } from "../text/lexical-tokens.js";
 
 interface LexicalHit {
   chunkId: string;
@@ -36,7 +36,7 @@ interface SearchOptions {
   filters?: SearchFilters;
 }
 
-const BM25_WEIGHTS = "1.0, 1.0, 1.0, 1.0, 1.0";
+const BM25_WEIGHTS = "1.0, 1.0, 1.0, 1.0, 0.25";
 
 export function rebuildLexicalProjection(db: Db): number {
   return withTransaction(db, () => rebuildLexicalProjectionRows(db));
@@ -157,12 +157,10 @@ export class LexicalIndex {
     const allowedIds = options?.allowedIds ?? null;
     if (allowedIds !== null && allowedIds.size === 0) return [];
 
-    const tokens = prepareLexicalText(phrase)
-      .split(" ")
-      .filter((token) => token.length > 0);
+    const tokens = prepareLexicalPhrase(phrase).filter((token) => token.length > 0);
     if (tokens.length === 0) return [];
 
-    const matchExpression = `"${tokens.join(" ").replace(/"/g, '""')}"`;
+    const matchExpression = `{text section_path} : "${tokens.join(" ").replace(/"/g, '""')}"`;
     return this.runMatch(matchExpression, take, 0, {
       allowedIds,
       filters: options?.filters,

@@ -566,6 +566,24 @@ describe("RetrievalPipeline", () => {
     expect(cueResult.hits[0]?.citation.chunkId).toBe(chunk.id);
   });
 
+  it("matches structured identifier variants through compact exact tokens and filename context", async () => {
+    const doc = makeDocument("doc-format0000000", "标准文档", {
+      filename: "20260615-YDT1258.3-2009-室内光缆.pdf",
+      sourcePath: "/knowledge/cable/20260615-YDT1258.3-2009-室内光缆.pdf",
+    });
+    const scope = makeChunk(doc.id, 0, "本部分适用于房屋布线用光缆。", {
+      embeddingText: "alpha",
+    });
+    const cover = makeChunk(doc.id, 1, "YD/T 1258.3—2009 封面", { embeddingText: "alpha" });
+    await commitDoc(doc, [scope, cover]);
+
+    const result = await pipeline.search("YD/T 1258.3—2009 的适用范围");
+    const scopeHit = result.hits.find((hit) => hit.citation.chunkId === scope.id);
+    const coverHit = result.hits.find((hit) => hit.citation.chunkId === cover.id);
+    expect(scopeHit).toBeDefined();
+    expect(coverHit?.scores?.channels?.exact_lexical).toBeGreaterThan(0);
+  });
+
   it("uses injected language identifier cues for Chinese compact-code exact search", async () => {
     const doc = makeDocument("doc-zhcue000000000", "中文单据");
     const chunk = makeChunk(doc.id, 0, "订单号 ABC1234 已创建。", {

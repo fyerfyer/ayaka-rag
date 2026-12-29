@@ -41,6 +41,8 @@ import { analyzeQuery } from "../query/rules.js";
 import type { LanguageResource } from "../resources.js";
 import type { EvidenceStore } from "../storage/evidence-store.js";
 import { assertIndexCompatible } from "../storage/index-compat.js";
+import { compactStructuredIdentifier } from "../text/identifiers.js";
+import { normalizeEmbeddingText } from "../text/normalize.js";
 import { buildContext } from "./context.js";
 import { matchesChunkFilters } from "./filters.js";
 import { type FusedHit, type RankedItem, reciprocalRankFusion } from "./fusion.js";
@@ -541,10 +543,11 @@ export class RetrievalPipeline {
         : Math.max(RETRIEVAL_POLICY.channelTopKFloor, topK);
     // Start the embedding network request before doing independent local lexical work.
     const embedStart = startTrace();
+    const embeddingQueryText = normalizeEmbeddingText(trimmed);
     const embeddingPromise =
       signal === undefined
-        ? this.options.embedder.embedQuery(trimmed)
-        : this.options.embedder.embedQuery(trimmed, { signal });
+        ? this.options.embedder.embedQuery(embeddingQueryText)
+        : this.options.embedder.embedQuery(embeddingQueryText, { signal });
     // Local synchronous work below may throw before awaiting; mark the promise as handled so a
     // later rejection cannot surface as an unhandled rejection.
     embeddingPromise.catch(() => {});
@@ -655,14 +658,19 @@ export class RetrievalPipeline {
               { code: "index_stale" },
             );
           }
-          return [document.title, ...candidate.sectionPath, candidate.text]
-            .filter(Boolean)
-            .join("\n")
-            .slice(0, rerankClient.maxTextChars);
+          const metadataText = normalizeEmbeddingText(
+            [document.title, document.filename, ...candidate.sectionPath, candidate.text]
+              .filter(Boolean)
+              .join("\n"),
+          );
+          if (metadataText.length <= rerankClient.maxTextChars) return metadataText;
+          return normalizeEmbeddingText(
+            [document.title, ...candidate.sectionPath, candidate.text].filter(Boolean).join("\n"),
+          ).slice(0, rerankClient.maxTextChars);
         });
         try {
           const rerankPromise = rerankClient.rerank(
-            trimmed,
+            embeddingQueryText,
             texts,
             signal === undefined ? undefined : { signal },
           );
@@ -971,7 +979,13 @@ export class RetrievalPipeline {
 
   private searchExact(terms: string[], filters: SearchFilters | undefined): RankedItem[] {
     const byChunkId = new Map<string, RankedItem>();
+    const searchTerms = new Set<string>();
     for (const term of terms) {
+      searchTerms.add(term);
+      const compact = compactStructuredIdentifier(term);
+      if (compact !== null && compact !== term) searchTerms.add(compact);
+    }
+    for (const term of searchTerms) {
       const hits = this.options.lexical.searchPhrase(
         term,
         20,

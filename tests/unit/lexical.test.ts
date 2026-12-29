@@ -48,6 +48,7 @@ function commitDoc(
   documentId: string,
   chunks: Chunk[],
   title = `Title ${documentId}`,
+  overrides: Partial<Document> = {},
 ): void {
   const document: Document = {
     id: documentId,
@@ -59,10 +60,11 @@ function commitDoc(
     pageCount: 1,
     parserVersion: "mineru-2026",
     parserFingerprint: "fingerprint-1",
-    normalizerVersion: "2",
+    normalizerVersion: "3",
     createdAt: "2026-12-24T00:00:00Z",
     metadata: {},
     userMetadata: {},
+    ...overrides,
   };
   const input: CommitDocumentInput = {
     document,
@@ -98,6 +100,39 @@ describe("LexicalIndex", () => {
   afterEach(() => {
     if (db.open) db.close();
     rmSync(workDir, { recursive: true, force: true });
+  });
+
+  it("indexes filename/source context and matches CJK reference spacing variants", () => {
+    const docId = "doc-meta0000000";
+    const body = makeChunk(docId, 0, "This chunk body has no identifier.");
+    commitDoc(store, docId, [body], "标准文档", {
+      filename: "20260615-YDT1258.3-2009-室内光缆.pdf",
+      sourcePath: "/knowledge/cable/20260615-YDT1258.3-2009-室内光缆.pdf",
+    });
+    const index = new LexicalIndex(db);
+    expect(hitIds(index.search("YD/T 1258.3-2009", 10))).toEqual([body.id]);
+    expect(hitIds(index.search("knowledge cable", 10))).toEqual([body.id]);
+    expect(hitIds(index.search("室内光缆", 10))).toEqual([body.id]);
+
+    const refDocId = "doc-figure00000";
+    const figure4 = makeChunk(refDocId, 0, "图 4 通信用层绞填充式室外光缆结构示意图");
+    const figure44 = makeChunk(refDocId, 1, "图 44 其他光缆结构示意图");
+    commitDoc(store, refDocId, [figure4, figure44]);
+    const figureIndex = new LexicalIndex(db);
+    const hits = figureIndex.search("图4", 10);
+    expect(hits[0]?.chunkId).toBe(figure4.id);
+    expect(hitIds(figureIndex.searchPhrase("图4", 10))).toEqual([figure4.id]);
+  });
+
+  it("preserves word/sub-token matching for case and spacing variants", () => {
+    const docId = "doc-case0000000";
+    const chunk = makeChunk(docId, 0, "ISO 9001 standard and REPORT 2024 summary.");
+    commitDoc(store, docId, [chunk]);
+    const index = new LexicalIndex(db);
+    expect(hitIds(index.search("iso 9001", 10))).toEqual([chunk.id]);
+    expect(hitIds(index.search("9001", 10))).toEqual([chunk.id]);
+    expect(hitIds(index.search("report 2024", 10))).toEqual([chunk.id]);
+    expect(hitIds(index.search("2024", 10))).toEqual([chunk.id]);
   });
 
   it("matches CJK bigrams, single characters, and mixed script tokens", () => {

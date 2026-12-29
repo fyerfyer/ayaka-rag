@@ -35,7 +35,11 @@ function keywordVector(text: string): number[] {
   return [0, 0, 0, 1];
 }
 
-function makeDocument(documentId: string, title = "Document Title"): Document {
+function makeDocument(
+  documentId: string,
+  title = "Document Title",
+  overrides: Partial<Document> = {},
+): Document {
   return {
     id: documentId,
     version: 1,
@@ -50,6 +54,7 @@ function makeDocument(documentId: string, title = "Document Title"): Document {
     createdAt: "2026-12-27T00:00:00Z",
     metadata: {},
     userMetadata: {},
+    ...overrides,
   };
 }
 
@@ -533,6 +538,33 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       expect(serializedEvents).not.toContain("alpha");
       expect(serializedEvents).not.toContain("rk-secret-token");
       expect(serializedEvents).not.toContain(url);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("normalizes rerank query/text and includes filename when budget allows", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-rerankfmt0001", "Rerank Doc", {
+        filename: "report-v2.pdf",
+        sourcePath: "/docs/report-v2.pdf",
+      });
+      const chunks = [makeChunk(document.id, 0, "alpha content")];
+      await commitDoc(document, chunks);
+      server.scoreForText = () => 0.5;
+      const client = makeRerankClient(url, { maxCandidates: 2, maxTextChars: 200 });
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      await pipeline.search("Alpha   2024");
+
+      const request = server.requests[0];
+      expect(request?.body).toMatchObject({ query: "Alpha 2024" });
+      const texts = (request?.body as { texts?: string[] } | undefined)?.texts ?? [];
+      expect(texts).toHaveLength(1);
+      expect(texts[0]).toContain("report-v2");
+      expect(texts[0]).toContain("Rerank Doc");
     } finally {
       await server.close();
     }
