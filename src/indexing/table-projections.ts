@@ -105,10 +105,6 @@ function isQualifyingRowCell(table: Table, cell: TableCell): boolean {
   return !cell.isHeader && cell.colIndex >= table.headerCols && cell.text.trim().length > 0;
 }
 
-function isDataCell(table: Table, cell: TableCell): boolean {
-  return isQualifyingRowCell(table, cell) && cell.rowIndex >= table.headerRows;
-}
-
 function dataCellLabel(cell: TableCell, labels: TableProjectionLabels): string {
   const label = colLabel(cell);
   return label.length > 0 ? label : `${labels.columnFallbackPrefix}${cell.colIndex}`;
@@ -160,8 +156,7 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
       .sort((left, right) => left - right);
     const projectedRowIndexes = qualifyingRowIndexes.slice(0, config.maxRowsPerTable);
 
-    const qualifyingCells = cells.filter((cell) => isDataCell(table, cell));
-    const projectedCells = qualifyingCells.slice(0, config.maxCellsPerTable);
+    let emittedCells = 0;
 
     const headerCellIds = uniqueNonEmpty(
       cells.filter((cell) => cell.isHeader).map((cell) => cell.id),
@@ -238,14 +233,23 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
       const rowHeaderColumnCells = rowCells.filter(
         (cell) => !cell.isHeader && cell.colIndex >= table.headerCols,
       );
-      const cellLines = rowDataCells.map((cell) => `${dataCellLabel(cell, labels)}: ${cell.text}`);
-      const rawPieces: string[] = [];
-      if (caption.trim()) rawPieces.push(caption);
-      if (rowLabel) rawPieces.push(rowLabel);
-      rawPieces.push(...cellLines);
-      const text = dedupePreservingRaw(rawPieces).join("\n");
-      if (text.length > 0) {
-        const budgeted = truncateToBudget(text, config.rowMaxChars);
+      const lineEntries: Array<{ line: string; cell: TableCell | null }> = [];
+      if (caption.trim()) lineEntries.push({ line: caption, cell: null });
+      if (rowLabel) lineEntries.push({ line: rowLabel, cell: null });
+      for (const cell of rowDataCells) {
+        lineEntries.push({ line: `${dataCellLabel(cell, labels)}: ${cell.text}`, cell });
+      }
+      const seenLines = new Set<string>();
+      const uniqueEntries: Array<{ line: string; cell: TableCell | null }> = [];
+      for (const entry of lineEntries) {
+        const key = entry.line.trim();
+        if (!key || seenLines.has(key)) continue;
+        seenLines.add(key);
+        uniqueEntries.push(entry);
+      }
+      const rawText = uniqueEntries.map((entry) => entry.line).join("\n");
+      if (rawText.length > 0) {
+        const budgeted = truncateToBudget(rawText, config.rowMaxChars);
         drafts.push({
           ...base,
           chunkType: "table_row",
@@ -260,38 +264,44 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
             ...(budgeted.truncated ? { truncated: true } : {}),
           },
         });
+        if (budgeted.truncated) {
+          let offset = 0;
+          for (const entry of uniqueEntries) {
+            const lineEnd = offset + entry.line.length;
+            offset = lineEnd + 1;
+            if (entry.cell === null || lineEnd <= config.rowMaxChars) continue;
+            if (emittedCells >= config.maxCellsPerTable) break;
+            const cell = entry.cell;
+            const columnLabel = colLabel(cell);
+            const rawPieces = dedupePreservingRaw([
+              documentTitle,
+              caption,
+              rowLabel,
+              columnLabel,
+              cell.text,
+            ]);
+            const text = rawPieces.join(" | ");
+            if (text.length === 0) continue;
+            const cellBudgeted = truncateToBudget(text, config.cellMaxChars);
+            drafts.push({
+              ...base,
+              chunkType: "table_cell",
+              text: cellBudgeted.text,
+              cellIds: [cell.id],
+              rowIndex: cell.rowIndex,
+              headerPath: uniqueNonEmpty([...cell.rowHeaderPath, ...cell.colHeaderPath]),
+              metadata: {
+                projection: "table_cell",
+                tableId: table.id,
+                rowIndex: cell.rowIndex,
+                colIndex: cell.colIndex,
+                ...(cellBudgeted.truncated ? { truncated: true } : {}),
+              },
+            });
+            emittedCells += 1;
+          }
+        }
       }
-    }
-
-    for (const cell of projectedCells) {
-      const rowCells = dataRows.get(cell.rowIndex) ?? [];
-      const rowLabel = rowLabelFor(table, rowCells);
-      const columnLabel = colLabel(cell);
-      const rawPieces = dedupePreservingRaw([
-        documentTitle,
-        caption,
-        rowLabel,
-        columnLabel,
-        cell.text,
-      ]);
-      const text = rawPieces.join(" | ");
-      if (text.length === 0) continue;
-      const budgeted = truncateToBudget(text, config.cellMaxChars);
-      drafts.push({
-        ...base,
-        chunkType: "table_cell",
-        text: budgeted.text,
-        cellIds: [cell.id],
-        rowIndex: cell.rowIndex,
-        headerPath: uniqueNonEmpty([...cell.rowHeaderPath, ...cell.colHeaderPath]),
-        metadata: {
-          projection: "table_cell",
-          tableId: table.id,
-          rowIndex: cell.rowIndex,
-          colIndex: cell.colIndex,
-          ...(budgeted.truncated ? { truncated: true } : {}),
-        },
-      });
     }
   }
 

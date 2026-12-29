@@ -360,12 +360,11 @@ describe("multimodal inline_neighbor binding", () => {
       "text",
       "table_schema",
       "table_row",
-      "table_cell",
       "image",
     ]);
-    expect(chunks.map((chunk) => chunk.chunkIndex)).toEqual([0, 1, 2, 3, 4]);
-    const fallback = chunks[4];
-    expect(fallback?.id).toBe(makeChunkId(documentId, 4));
+    expect(chunks.map((chunk) => chunk.chunkIndex)).toEqual([0, 1, 2, 3]);
+    const fallback = chunks[3];
+    expect(fallback?.id).toBe(makeChunkId(documentId, 3));
     expect(fallback?.embeddingText).toBe("Doc | Other\nCaption only image");
     expect(fallback?.metadata).toMatchObject({
       binding: "fallback_image",

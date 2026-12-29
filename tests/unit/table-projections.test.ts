@@ -124,9 +124,9 @@ function standardTableInput() {
 
 describe("table projections", () => {
   it("exposes fixed projection configuration and version", () => {
-    expect(PROJECTION_VERSION).toBe("1");
+    expect(PROJECTION_VERSION).toBe("2");
     expect(PROJECTION_CONFIG).toEqual({
-      version: "1",
+      version: "2",
       table: {
         strategy: "schema_row_cell",
         schemaMaxChars: 2400,
@@ -144,18 +144,12 @@ describe("table projections", () => {
     });
   });
 
-  it("projects schema, row, and cell chunks using raw text and structural header paths", () => {
+  it("projects schema and row chunks using raw text and structural header paths", () => {
     const drafts = buildTableProjectionChunks(standardTableInput());
-    expect(drafts.map((draft) => draft.chunkType)).toEqual([
-      "table_schema",
-      "table_row",
-      "table_cell",
-      "table_cell",
-    ]);
+    expect(drafts.map((draft) => draft.chunkType)).toEqual(["table_schema", "table_row"]);
     const schema = drafts[0];
     const row = drafts[1];
-    const cell = drafts[2];
-    if (!schema || !row || !cell) throw new Error("expected drafts");
+    if (!schema || !row) throw new Error("expected drafts");
 
     expect(schema.text).toContain("Quarterly Review");
     expect(schema.text).toContain("Financial summary");
@@ -191,18 +185,10 @@ describe("table projections", () => {
       metadata: { projection: "table_row", tableId, rowIndex: 1 },
     });
 
-    expect(cell.text).toBe("Quarterly Review | Financial summary | Revenue | FY2024 | $1,000");
-    expect(cell).toMatchObject({
-      tableId,
-      rowIndex: 1,
-      cellIds: [`${tableId}-r0001c0001`],
-      headerPath: ["Revenue", "FY2024"],
-      unit: "",
-      metadata: { projection: "table_cell", tableId, rowIndex: 1, colIndex: 1 },
-    });
-    expect(cell.metadata).not.toHaveProperty("numberValue");
-    expect(cell.metadata).not.toHaveProperty("unit");
-    expect(cell.metadata).not.toHaveProperty("scale");
+    expect(row.text).toContain("FY2024: $1,000");
+    expect(row.metadata).not.toHaveProperty("numberValue");
+    expect(row.metadata).not.toHaveProperty("unit");
+    expect(row.metadata).not.toHaveProperty("scale");
   });
 
   it("uses language resource labels for schema/row text and column fallback prefixes", () => {
@@ -277,7 +263,7 @@ describe("table projections", () => {
     expect(
       chunks.some((chunk) => chunk.chunkType === "text" && chunk.blockIds.includes(tableBlockId)),
     ).toBe(false);
-    expect(chunks.filter((chunk) => chunk.chunkType.startsWith("table_"))).toHaveLength(4);
+    expect(chunks.filter((chunk) => chunk.chunkType.startsWith("table_"))).toHaveLength(2);
 
     const emptyFallback = buildDocumentChunks({
       documentId,
@@ -347,7 +333,7 @@ describe("table projections", () => {
     expect(cell.metadata.truncated).toBe(true);
   });
 
-  it("applies deterministic row and cell caps for oversized tables", () => {
+  it("applies deterministic row caps for oversized tables without cell noise", () => {
     const rows = 505;
     const cols = 5;
     const cells: TableCell[] = [];
@@ -383,9 +369,48 @@ describe("table projections", () => {
     expect(rowDrafts).toHaveLength(500);
     expect(rowDrafts[0]?.rowIndex).toBe(1);
     expect(rowDrafts.at(-1)?.rowIndex).toBe(500);
-    expect(cellDrafts).toHaveLength(2000);
-    expect(cellDrafts[0]?.metadata).toMatchObject({ rowIndex: 1, colIndex: 1 });
-    expect(cellDrafts.at(-1)?.metadata).toMatchObject({ rowIndex: 500, colIndex: 4 });
+    expect(cellDrafts).toHaveLength(0);
+  });
+
+  it("emits table_cell fallback only for cells omitted by a truncated row and caps them", () => {
+    const cells: TableCell[] = [];
+    for (let r = 0; r < 3; r += 1) {
+      for (let c = 0; c < 4; c += 1) {
+        cells.push(
+          makeCell(r, c, c === 0 ? `Row${r}` : `${"x".repeat(180)}-${r}-${c}`, {
+            isHeader: r === 0 || c === 0,
+            rowHeaderPath: r > 0 && c > 0 ? [`Row${r}`] : [],
+            colHeaderPath: r > 0 && c > 0 ? [`Col${c}`] : [],
+          }),
+        );
+      }
+    }
+    const drafts = buildTableProjectionChunks({
+      documentTitle: "Overflow",
+      blocks: [makeTableBlock()],
+      tables: [
+        makeTable({ caption: "Overflow table", footnotes: [], headerCols: 1, headerRows: 1 }),
+      ],
+      cells,
+      config: { ...PROJECTION_CONFIG.table, rowMaxChars: 260, maxCellsPerTable: 2 },
+    });
+    const rowDrafts = drafts.filter((draft) => draft.chunkType === "table_row");
+    const cellDrafts = drafts.filter((draft) => draft.chunkType === "table_cell");
+    expect(rowDrafts).toHaveLength(2);
+    expect(rowDrafts.every((draft) => draft.metadata.truncated === true)).toBe(true);
+    expect(cellDrafts).toHaveLength(2);
+    expect(cellDrafts[0]?.metadata).toMatchObject({
+      projection: "table_cell",
+      tableId,
+      rowIndex: 1,
+      colIndex: 2,
+    });
+    expect(cellDrafts[1]?.metadata).toMatchObject({
+      projection: "table_cell",
+      tableId,
+      rowIndex: 1,
+      colIndex: 3,
+    });
   });
 
   it("handles empty tables and header-only tables deterministically", () => {
@@ -436,16 +461,10 @@ describe("table projections", () => {
       cells: input.cells,
       documentTitle: "Quarterly Review",
     });
-    expect(chunks.map((chunk) => chunk.chunkType)).toEqual([
-      "text",
-      "table_schema",
-      "table_row",
-      "table_cell",
-      "table_cell",
-    ]);
-    expect(chunks.map((chunk) => chunk.chunkIndex)).toEqual([0, 1, 2, 3, 4]);
+    expect(chunks.map((chunk) => chunk.chunkType)).toEqual(["text", "table_schema", "table_row"]);
+    expect(chunks.map((chunk) => chunk.chunkIndex)).toEqual([0, 1, 2]);
     expect(chunks.map((chunk) => chunk.id)).toEqual(
-      [0, 1, 2, 3, 4].map((index) => makeChunkId(documentId, index)),
+      [0, 1, 2].map((index) => makeChunkId(documentId, index)),
     );
     expect(chunks[0]?.embeddingText).toBe(
       "Quarterly Review | Quarterly Review | Financial Highlights\nRevenue grew. Body text.",

@@ -249,7 +249,7 @@ describe("fake structured multimodal and rerank end-to-end", () => {
       const report = await submitAndWait(rag, docPath);
       expect(report).toMatchObject({ total: 1, ingested: 1, skipped: 0, failed: 0 });
       const item = report.items[0];
-      expect(item?.chunkCount).toBe(5);
+      expect(item?.chunkCount).toBe(4);
       expect(item?.documentId).toBeDefined();
       const status = await rag.status();
       expect(status.state).toBe("ready");
@@ -257,14 +257,14 @@ describe("fake structured multimodal and rerank end-to-end", () => {
         documents: 1,
         tables: 1,
         tableCells: 4,
-        chunks: 5,
+        chunks: 4,
       });
       expect(status.manifest?.projections).toBeDefined();
       expect(status.manifest).not.toHaveProperty("projectionStats");
 
       const alpha = await rag.search("alpha", { topK: 5 });
       expect(alpha.contractVersion).toBe("3");
-      expect(alpha.hits).toHaveLength(5);
+      expect(alpha.hits).toHaveLength(4);
       expect(alpha.hits[0]?.scores?.rerank).toBe(0.9);
       expect(alpha.hits[0]?.scores?.fused).toBeGreaterThan(0);
       const standaloneHit = alpha.hits.find((hit) => hit.chunkType === "image");
@@ -303,9 +303,8 @@ describe("fake structured multimodal and rerank end-to-end", () => {
 
       const tableResult = await rag.search("Revenue", { topK: 5 });
       const tableTypes = tableResult.hits.map((hit) => hit.chunkType);
-      expect(tableTypes).toEqual(
-        expect.arrayContaining(["table_schema", "table_row", "table_cell"]),
-      );
+      expect(tableTypes).toEqual(expect.arrayContaining(["table_schema", "table_row"]));
+      expect(tableTypes).not.toContain("table_cell");
       const rowHit = tableResult.hits.find((hit) => hit.chunkType === "table_row");
       expect(rowHit?.citation.locator).toMatchObject({
         tableId: expect.stringMatching(/^t-/),
@@ -354,7 +353,7 @@ describe("fake structured multimodal and rerank end-to-end", () => {
       await submitAndWait(rag, docPath);
       const requestsBefore = rerankServer.requests.length;
       const result = await rag.search("alpha", { topK: 5 });
-      expect(result.hits).toHaveLength(5);
+      expect(result.hits).toHaveLength(4);
       expect(rerankServer.requests).toHaveLength(requestsBefore);
       expect(result.hits.every((hit) => hit.scores?.rerank === undefined)).toBe(true);
 
@@ -582,15 +581,16 @@ describe("fake structured multimodal and rerank end-to-end", () => {
       const report = await submitAndWait(rag, [tablePath, imagePath]);
       const tableItem = report.items.find((item) => item.path === tablePath);
       const imageItem = report.items.find((item) => item.path === imagePath);
-      expect(tableItem).toMatchObject({ status: "ingested", chunkCount: 3 });
+      expect(tableItem).toMatchObject({ status: "ingested", chunkCount: 2 });
       expect(imageItem).toMatchObject({ status: "skipped", chunkCount: 0, reason: "no_chunks" });
       const status = await rag.status();
       expect(status.state).toBe("ready");
-      expect(status.counts).toMatchObject({ documents: 2, tables: 1, tableCells: 4, chunks: 3 });
+      expect(status.counts).toMatchObject({ documents: 2, tables: 1, tableCells: 4, chunks: 2 });
       const tableHit = await rag.search("Revenue $1,000", { topK: 5 });
       expect(tableHit.hits.map((hit) => hit.chunkType)).toEqual(
-        expect.arrayContaining(["table_schema", "table_row", "table_cell"]),
+        expect.arrayContaining(["table_schema", "table_row"]),
       );
+      expect(tableHit.hits.map((hit) => hit.chunkType)).not.toContain("table_cell");
     } finally {
       await rag.close();
     }
