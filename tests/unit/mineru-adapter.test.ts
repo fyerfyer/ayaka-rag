@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedMineruConfig } from "../../src/config/index.js";
 import { ParserError } from "../../src/errors.js";
 import {
@@ -336,11 +336,16 @@ describe("MinerUAdapter", () => {
       { polls: [{ task_id: "task-1", status: "processing" }] },
       { timeoutMs: 5, pollIntervalMs: 1 },
     );
-    const error = await captureParserError(() => adapter.parse(makeSource()));
-    expect(error.code).toBe("timeout");
-    expect(error.retryable).toBe(true);
-    expect(error.message).toContain("timed out");
-    expect(fake.pollCount()).toBe(5);
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      const error = await captureParserError(() => adapter.parse(makeSource()));
+      expect(error.code).toBe("timeout");
+      expect(error.retryable).toBe(true);
+      expect(error.message).toContain("timed out");
+      expect(fake.pollCount()).toBe(5);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("retries 503 and 429 responses per request", async () => {
