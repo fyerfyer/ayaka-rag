@@ -15,7 +15,9 @@ ayaka-rag 的 canonical evidence 以 SQLite 单一事实源保存，`Document` �
 
 metadata 校验严格（入队前 fail fast `InvalidArgumentError`，不创建 staging/job）：必须是 plain object；key 匹配 `^[A-Za-z0-9_.-]{1,64}$`，拒绝 `__proto__`/`constructor`/`prototype`，最多 32 个 key；value 只允许 string（长度 ≤1000）/ finite number / boolean，拒绝嵌套对象/数组/null/NaN/Infinity/超长字符串。提交输入中允许空 metadata `{}`（等价无 metadata）；`SearchFilters.metadata` 中的空对象会被拒绝。
 
-字节输入提交时原子 staging 到 `<dataDir>/cache/submissions/<uuid>/<sanitizedFilename>`；其逻辑 `Document.sourcePath` 固定为 `memory:<filename>`（`Citation.source.uri` 同样返回逻辑路径，不暴露物理 staging 路径）。同一 filename 再次提交视为同一逻辑文档的版本/元数据更新；需要区分多个内存文档时请使用不同 filename（同批重复 filename 在提交前 fail fast 拒绝，不创建 staging）。job 到达 `completed`（包括 per-file 解析失败/unsupported 的 partial report）后统一清理本次 staging；job 级失败/取消保留 staging 以便 `retry()`，重试成功后再清理；清理失败不覆盖原处理结果/错误。
+字节输入提交时原子 staging 到 `<dataDir>/cache/submissions/<uuid>/<sanitizedFilename>`；其逻辑 `Document.sourcePath` 固定为 `memory:<filename>`（`Citation.source.uri` 同样返回逻辑路径，不暴露物理 staging 路径）。同一 filename 再次提交视为同一逻辑文档的版本/元数据更新；需要区分多个内存文档时请使用不同 filename（同批重复 filename 在提交前 fail fast 拒绝，不创建 staging）。仅当 job 的 `completed` 状态成功持久化后（包括 per-file 解析失败/unsupported 的 partial report）统一清理本次 staging；若完成持久化前 lease/owner 已丢失或 job 被重排则不清理，job 级失败/取消也保留 staging 以便 `retry()`，重试成功持久化后再清理；清理失败不覆盖原处理结果/错误。
+
+`Citation.source.uri` 与 `Document.sourcePath` 相同：路径输入为 `path.resolve()` 后的绝对路径，字节输入为 `memory:<filename>`，绝不包含物理 staging 路径。`uri` 是本地来源标识，不是保证可对外公开的 URL 或匿名 ID：若宿主会把 citation 展示给终端用户，请自行脱敏/映射为自有标识，或改用字节输入以不暴露本机绝对路径；移动 `dataDir` 不会重写既有 `sourcePath`，同路径更新与 `deleteDocuments({ paths })` 始终按该 `sourcePath` 匹配。
 
 job data v2 为 `{ version: 2, force, entries: [{ sourceKey, readPath, filename, mimeType?, metadata, staged }] }`；仍兼容读取旧 v1 `{ version: 1, paths, force }` job（规范化为 entries，`metadata: {}`、`staged: false`）。job data 保存逻辑 source key、读取/暂存路径与 metadata，不保存文件内容；metadata 没有 secret 特殊处理，宿主不要把密钥写入 metadata。
 
@@ -44,6 +46,7 @@ const asset = await rag.getMedia(documentId, assetName); // MediaAsset 或 null
 - `listDocuments()/getDocument()` 返回的 `Document` 包含 `userMetadata`（旧迁移文档 `{}`）。
 - `getTable(tableId)` 返回完整 canonical `Table` 与按 `rowIndex, colIndex, id` 排序的 `TableCell[]`；结合 citation 的截断投影（`EvidenceItem.truncated === true`）可读取完整表格结构。
 - `getMedia(documentId, assetName)` 从 `Citation.media[].assetName` 解析图片：返回 `{ documentId, name, mimeType, data: Uint8Array }`；mime 按扩展名映射（png/jpg/jpeg/webp/bmp，未知为 `application/octet-stream`）。未知 document/asset 返回 `null`；空字符串、路径分隔符、`..`、控制字符或非字符串参数抛 `InvalidArgumentError`。API 不暴露任意文件系统路径，也不允许读取 canonical asset 目录以外的文件。
+- 图片解析支持 png/jpg/jpeg/webp/bmp；normalizer 识别 `data:image/bmp` / `data:image/x-ms-bmp` base64、`.bmp` 来源与 `BM` magic bytes，统一输出 `image/bmp` + `.bmp` 扩展名，未知格式（如 gif）忽略。自定义 Parser 返回同名图片资产时按出现顺序确定性重命名（首个保持名称，后续在扩展名前加 `-2`、`-3`…并避开已占用名称），block metadata、citation media `assetName` 与 `getMedia` 实测文件一致且不覆盖字节。
 - `getMedia` 拒绝符号链接与目录等非普通文件（返回 `null`），并在读取前对 canonical asset 目录做 realpath 包含性校验。
 - 以上生命周期/维护 API（含 `repairIndex`）在 `Rag.close()` 后调用均抛 `AyakaRagError(code="closed")`。
 
@@ -85,11 +88,12 @@ const report = await rag.repairIndex();
 
 - 先校验索引存在与一致性：manifest 缺失或 chunks 数为 0 抛 `IndexNotReadyError(code="index_missing")`；manifest hashes（corpus/chunk/denseText）或 counts 与 canonical 不一致抛 `IndexNotReadyError(code="index_stale")`，需先重新入库。
 - 持有 `<dataDir>/.ingest.lock`（与入库/删除串行化；冲突抛 `IngestLockedError(code="ingest_locked")`）。
+- 在 manifest/hashes/counts/index 兼容校验之后、任何向量库读写之前校验 lexical projection（FTS5 投影/meta/hash）：损坏或不一致时 fail fast 抛 `IndexNotReadyError(code="projection_missing")`，不调用向量库 delete/upsert/listPointRefs/count，也不隐式重建 FTS；需重新入库修复 FTS 投影后再调用 `repairIndex()`。
 - 需要 vector store 支持 `VectorStore.listPointRefs()`：默认 Qdrant adapter 通过分页 `scroll` 实现并严格读取 payload 的 `document_id`/`chunk_id`/`vector_hash`；自定义 vectorStore 未实现时显式抛 `VectorStoreError(code="operation_failed", retryable=false)`。
 - 期望点集合来自 canonical chunks：`(documentId, chunkId, sha256(embeddingText))`。先删除实际存在但不在期望集合中的孤儿点；再按 `documentId` 分组，对缺失点用当前 embedding 配置分批重 embed（按 `embedding.batchSize`）并分批 upsert（按 `ingest.upsertBatchSize`），向量数量/维度严格对照 manifest dimension（不符抛 `EmbeddingError(code="dimension_mismatch")`）。
 - 完成后校验 `vectorStore.count()` 等于 canonical chunks 数，否则抛 `VectorStoreError(code="operation_failed", retryable=false)`。
 - 若删除孤儿后 embed/upsert 失败，已删除的孤儿不会恢复；修复是幂等的，修正故障后再次调用 `repairIndex()` 即可继续补齐缺失点。embed/vector store 错误保留原错误类型向上抛出。
-- 修复只处理向量投影，不改动 canonical SQLite 数据/FTS/manifest，也不隐式重建索引；索引配置/模型/chunking 不兼容仍先报 `IndexNotReadyError(index_stale)`。
+- 修复只处理向量投影，不改动 canonical SQLite 数据/FTS/manifest，也不隐式重建索引；索引配置/模型/chunking 不兼容或 lexical projection 损坏分别先报 `IndexNotReadyError(code="index_stale")` / `IndexNotReadyError(code="projection_missing")`。
 
 ## 6. 检索上下文边界
 
@@ -111,6 +115,6 @@ const report = await rag.repairIndex();
 
 ## 8. 兼容性说明
 
-- `CONTRACT_VERSION` 保持 `"3"`；schema 为 v4（新增 `documents.user_metadata_json`）。本版本新增/收口：`Document.version`/`CitationSource.version`/`EvidenceItem.truncated`、`Rag.repairIndex()`/`IndexRepairReport`/`SearchOptions.signal`/可选 `VectorStore.listPointRefs()`、`Document.userMetadata`（必填，旧迁移行 `{}`）/`MetadataValue`/`UserMetadata`/`SubmitDocumentInput`/`SearchFilters.metadata`；公开面收口（不再导出 `RetrievedChunk`/`IngestEvent`，`JobHandle` 只能由 `submitDocuments()` 返回，外部直接构造抛 `InvalidArgumentError`，`Rag.open` 运行时只接受 `(config, deps?)`）；不改变 `SearchResult` 形状。
-- 旧索引若 manifest 不兼容（例如语言/投影/chunking 配置变化，或 embedding 的 `maxInputChars`/`queryPrefix`/`documentPrefix` 变化），仍按既有 fail-fast 语义抛 `IndexNotReadyError(code="index_stale")`，需重新入库。旧 manifest 缺少 embedding 新字段时按默认 `maxInputChars=12000` 与空前缀解释；若旧索引实际使用非默认前缀构建，请显式传入相同配置或重新入库。
+- `CONTRACT_VERSION` 为 `"4"`；schema 为 v4（新增 `documents.user_metadata_json`）。本版本变化：`KBStatus.issues` 由 `string[]` 改为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`；`message` 文案不变；新增 type-only 导出 `KBStatusIssue`/`KBStatusIssueCode`；这是破坏性形状升级，需按 `issue.code`/`issue.message` 读取）；`repairIndex()` 新增 lexical projection fail-fast 校验（`IndexNotReadyError(code="projection_missing")`）；chunking 改为按 `language` 显式 locale 断句并做 UTF-16 surrogate 安全切分/截断，`chunkingHash` 纳入分段语义版本，旧索引显式 `IndexNotReadyError(code="index_stale")` 需重新入库；图片支持 BMP/`image/x-ms-bmp`/`BM` magic bytes 与同名资产确定性重命名；共享单一 MIME/扩展名表。既有 additive 能力保持不变：`Document.version`/`CitationSource.version`/`EvidenceItem.truncated`、`Rag.repairIndex()`/`IndexRepairReport`/`SearchOptions.signal`/可选 `VectorStore.listPointRefs()`、`Document.userMetadata`（必填，旧迁移行 `{}`）/`MetadataValue`/`UserMetadata`/`SubmitDocumentInput`/`SearchFilters.metadata`；公开面收口（不再导出 `RetrievedChunk`/`IngestEvent`，`JobHandle` 只能由 `submitDocuments()` 返回，外部直接构造抛 `InvalidArgumentError`，`Rag.open` 运行时只接受 `(config, deps?)`）；不改变 `SearchResult` 形状。
+- 旧索引若 manifest 不兼容（例如语言/投影/chunking 配置或分段语义变化，或 embedding 的 `maxInputChars`/`queryPrefix`/`documentPrefix` 变化），仍按既有 fail-fast 语义抛 `IndexNotReadyError(code="index_stale")`，需重新入库。旧 manifest 缺少 embedding 新字段时按默认 `maxInputChars=12000` 与空前缀解释；若旧索引实际使用非默认前缀构建，请显式传入相同配置或重新入库。
 - 检索过滤下推、索引校验缓存、search 取消与 close 排空语义详见 [retrieval.md](retrieval.md)。

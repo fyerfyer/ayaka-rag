@@ -72,7 +72,7 @@ process.once("SIGTERM", () => void shutdown());
 - 已有存活实例（同进程或同主机另一进程）时，第二次 `Rag.open` fail fast 抛 `RagLockedError(code="rag_locked")`，`error.owner` 含占用者信息 `{pid?, hostname?, owner?, acquiredAt?}`；不修改数据库/不创建坏状态/不泄漏资源。
 - 同主机死 PID 的残留锁可安全回收；异主机持有或损坏的锁内容拒绝抢占，同样抛 `RagLockedError`。
 - `Rag.open` 在取得锁后的构造失败会清理已创建资源并释放锁。
-- 这与写入锁 `<dataDir>/.ingest.lock`（保护 `IngestionEngine.addDocuments` 与 `deleteDocuments` 串行执行）是两个独立文件：`.rag.lock` 管实例独占，`.ingest.lock` 防止并发写入/删除/直接引擎调用冲突；同主机死 PID 回收、异主机/损坏拒绝与 token 校验释放语义一致。
+- 这与写入锁 `<dataDir>/.ingest.lock`（保护 `IngestionEngine.addDocuments`、`deleteDocuments` 与 `repairIndex` 串行执行）是两个独立文件：`.rag.lock` 管实例独占，`.ingest.lock` 防止并发写入/删除/修复/直接引擎调用冲突；同主机死 PID 回收、异主机/损坏拒绝与 token 校验释放语义一致。
 - 仅支持单主机单实例；不支持多主机共享 `dataDir` 或分布式锁。
 
 ## 3. 内部持久化、重开与恢复
@@ -145,7 +145,7 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
 
 ## 6. 重试、退避、stalled 恢复与永久失败
 
-- **可重试失败**：`EmbeddingError` / `VectorStoreError` / `ParserError` 中 `retryable=true` 的错误、非 `schema_mismatch` 的 `StorageError`、`IngestLockedError`、未知异常。失败时 `attempts+1`；若 `attempts < max_attempts` 则进入 `delayed`，`run_at = now + backoffDelayMs * 2^(attempts-1)`，lease 清空，到期后重新 claim；达到 `max_attempts` 后进入 `failed`，`failedReason` 为 `ErrorName[code]: message`（截断到 ≤500 字符）。重试会重新开始该 job 的剩余文件；已经成功提交的文档在重试时会被 `sourceHash` 跳过。字节输入的 staging 在 job 到达 `completed`（包括 per-file 失败/unsupported 的 partial report）后统一清理；job 级失败与取消保留 staging 以便重试，重试完成后清理（清理异常不覆盖原错误）。同批重复 `memory:<filename>` 输入在提交前拒绝。
+- **可重试失败**：`EmbeddingError` / `VectorStoreError` / `ParserError` 中 `retryable=true` 的错误、非 `schema_mismatch` 的 `StorageError`、`IngestLockedError`、未知异常。失败时 `attempts+1`；若 `attempts < max_attempts` 则进入 `delayed`，`run_at = now + backoffDelayMs * 2^(attempts-1)`，lease 清空，到期后重新 claim；达到 `max_attempts` 后进入 `failed`，`failedReason` 为 `ErrorName[code]: message`（截断到 ≤500 字符）。重试会重新开始该 job 的剩余文件；已经成功提交的文档在重试时会被 `sourceHash` 跳过。字节输入的 staging 仅在 job 的 `completed` 状态成功持久化后（包括 per-file 失败/unsupported 的 partial report）统一清理；若完成持久化前 lease/owner 已丢失或 job 被重排则不清理，job 级失败与取消保留 staging 以便重试，重试成功持久化后再清理（清理异常不覆盖原错误）。同批重复 `memory:<filename>` 输入在提交前拒绝。
 - **永久失败（不重试，首次失败即 failed，attempts=1）**：
   - `ConfigError`、`InvalidArgumentError`、`IndexNotReadyError`、`AyakaRagError(code="closed")`；
   - `StorageError(code="schema_mismatch")`；
@@ -156,7 +156,7 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
 - **Stalled / lease 恢复**：
   - worker 认领 job 时设置 `lease_owner`、`lease_expires_at = now + lockDurationMs`、`started_at`；运行时心跳续租（`renewLease` 仅当行仍为 `active` 且 owner 匹配才生效）。
   - 过期条件为 `state='active' AND lease_expires_at <= now`。每次过期 `stalled_count+1`：若 `stalled_count <= maxStalledCount` 则回到 `waiting`、`run_at=now`、清空 lease，随后重新执行；若 `stalled_count > maxStalledCount` 则进入 `failed`，`failedReason = "stalled: job stalled more than allowable limit"`、`cancelled=0`、写入 `finished_at`。
-  - 原 worker 若在 lease 丢失后才发现（心跳/进度写入/终态写入返回 0 行），不会覆盖新的 owner/job 状态；本地写入放弃，job 由 stalled 机制重排。
+  - 原 worker 若在 lease 丢失后才发现（心跳/进度写入/终态写入返回 0 行），不会覆盖新的 owner/job 状态；本地写入放弃，且不清理本次 attempt 的 staged 输入（staged 文件保留给重排后的重试），job 由 stalled 机制重排；只有终态 `completed` 成功持久化后才清理 staging。
 - **`JobHandle.retry()`**：仅对 `failed` 且仍保留在表中的 job 有效（包括普通失败、取消失败、stalled 超限失败）。SQLite 会把行重置为 `waiting`、`attempts=0`、`stalled_count=0`、`cancelled=0`、`cancel_reason=NULL`、`failed_reason=NULL`、`result_json=NULL`、`progress_json=NULL`、`started_at=NULL`、`finished_at=NULL`、`run_at=now`、lease 清空；返回 `"requeued"` 并唤醒内部 worker（若该 `Rag` 仍存活）。其它状态（waiting/delayed/active/completed/unknown）返回 `"not_failed"` 且不改状态。重试后同一个 handle 可再次 `wait()`；已提交文档按 sourceHash 幂等跳过；不修改 job data（路径/force）。跨关闭/重开不能通过旧 handle 调用 `retry()`。
 - **保留策略（retention）**：每次 enqueue/claim/stalled 回收/完成/失败/取消 waiting 后按 `seq` 裁剪 `ingest_jobs`：只保留最新 `keepCompleted` 条 `completed` 和最新 `keepFailed` 条 `failed` 行。裁剪只影响任务表，不删除 canonical 文档/chunks/FTS/manifest/artifacts/向量点；文档删除只能通过 `deleteDocuments()` 显式执行（详见 `docs/user/documents.md`）；被裁剪 job 的 `snapshot()` 返回 `unknown`，`retry()` 返回 `not_failed`，等待中的 `wait()` 会得到 `job_not_found`。
 
@@ -189,7 +189,7 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
 | `AyakaRagError` | `closed` | `Rag.close()` 后（含排空期间）调用 `submitDocuments/listDocuments/getDocument/deleteDocuments/getTable/getMedia/repairIndex/search/status` 或 `JobHandle` 方法 | 不重试 |
 | `StorageError` | `sqlite_error` / `schema_mismatch` / `lock_error` / `lock_release_failed` / `artifact_error` | SQLite/迁移/锁文件/锁释放/artifact 读写清理失败；schema 高于支持版本 fail fast | 不重试（`schema_mismatch` 在队列内永久失败） |
 
-- 配置/参数错误在 `Rag.open`、`submitDocuments`、`wait` 等入口 fail fast，不创建坏任务、不发起网络；`deleteDocuments` 参数非法同样 fail fast，写入冲突抛 `IngestLockedError`；错误类与稳定 code 通过公开包导出类型与 API 文档说明。
+- 配置/参数错误在 `Rag.open`、`submitDocuments`、`wait` 等入口 fail fast，不创建坏任务、不发起网络；`deleteDocuments` 参数非法同样 fail fast，写入冲突抛 `IngestLockedError`；错误类与稳定 code 通过公开包导出类型与 API 文档说明。`status().issues` 为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`），`CONTRACT_VERSION="4"`。
 
 ## 9. Schema v4 与回滚
 

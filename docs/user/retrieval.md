@@ -1,6 +1,6 @@
 # 检索、过滤、取消与关闭行为
 
-`search(query, opts?)` 返回带 citation 的结构化 `SearchResult`（`CONTRACT_VERSION="3"` 不变）。当前 schema 为 v4（新增 `documents.user_metadata_json`）。
+`search(query, opts?)` 返回带 citation 的结构化 `SearchResult`（`CONTRACT_VERSION="4"`）。当前 schema 为 v4（新增 `documents.user_metadata_json`）。
 
 ## 1. SearchOptions
 
@@ -36,10 +36,16 @@ const result = await rag.search("what is the refund policy?", {
 
 ## 2. 索引校验缓存
 
-- 首次 `search()`（或进程内首次遇到某个 `manifest.indexVersion`）执行完整深度校验：manifest、corpus/chunk/dense-text hashes、index 兼容性（embedding model/normalize/`maxInputChars`/`queryPrefix`/`documentPrefix`、chunking/projection/vectorStore；旧 manifest 缺新字段按默认 `maxInputChars=12000` 与空前缀解释）、lexical projection、manifest counts、vector store count。
+- 首次 `search()`（或进程内首次遇到某个 `manifest.indexVersion`）执行完整深度校验：manifest、corpus/chunk/dense-text hashes、index 兼容性（embedding model/normalize/`maxInputChars`/`queryPrefix`/`documentPrefix`、chunking/projection/vectorStore；旧 manifest 缺新字段按默认 `maxInputChars=12000` 与空前缀解释）、lexical projection、manifest counts、vector store count。`chunkingHash` 包含分段语义版本（当前 2），旧分块语义建立的索引会报 `IndexNotReadyError(code="index_stale")`，需重新入库。
 - 同一 `manifest.indexVersion` 的后续 `search()` 只做 O(1) manifest 读取，不重复全库 hash 扫描、COUNT 或 `vectorStore.count()` 网络调用。
 - 入库、同路径替换、`deleteDocuments()` 等变更都会写入新的 `manifest.indexVersion`，下一次 `search()` 自动重新深度校验；校验失败不会被缓存，下一次会重试。
-- `status()` 始终执行深度校验并读取 vector store count。索引是进程内单写者假设：如果绕过 SDK 直接篡改 SQLite 而不改变 manifest，`search()` 缓存不会察觉，需通过 `status()` 或重新 `Rag.open()` 暴露。
+- `status()` 始终执行深度校验并读取 vector store count；`status().issues` 为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`），`message` 为人类可读文案。索引是进程内单写者假设：如果绕过 SDK 直接篡改 SQLite 而不改变 manifest，`search()` 缓存不会察觉，需通过 `status()` 或重新 `Rag.open()` 暴露。
+
+### `Citation.source.uri` 隐私与可移植性边界
+
+- `Citation.source.uri` 与 `Document.sourcePath` 相同：路径/目录输入为 `path.resolve()` 后的绝对本地路径；字节输入为 `memory:<filename>`；物理 staging 路径（`<dataDir>/cache/submissions/...`）永不出现在 citation 或 `sourcePath` 中。
+- `uri` 是本地来源标识，不保证是 URL 或匿名 ID。宿主若会把 citation 原样返回给外部用户，应自行脱敏/映射，或改用字节输入（`memory:<filename>`）避免暴露本机绝对路径。
+- 移动 `dataDir` 不会重写已持久化的绝对路径；同路径版本更新与 `deleteDocuments({ paths })` 按该 `sourcePath` 匹配。需要变更归属时先删除旧文档再重新提交。
 
 ## 3. 取消（AbortSignal）
 
@@ -59,7 +65,7 @@ const result = await rag.search("what is the refund policy?", {
 
 ## 5. 向量修复
 
-若搜索因 Qdrant 孤儿点/缺失点报 `IndexNotReadyError(code="vector_count_mismatch")`，使用 `Rag.repairIndex()` 对账并修复向量投影；详见 [documents.md](documents.md)。
+若搜索因 Qdrant 孤儿点/缺失点报 `IndexNotReadyError(code="vector_count_mismatch")`，使用 `Rag.repairIndex()` 对账并修复向量投影；`repairIndex()` 在访问向量库前还会校验 lexical projection，FTS 投影损坏时抛 `IndexNotReadyError(code="projection_missing")`（不隐式重建 FTS，需要重新入库修复）。详见 [documents.md](documents.md)。
 
 ## 6. Embedding 前缀、Rerank model 与公开面
 

@@ -7,7 +7,7 @@
 - 默认解析器：MinerU HTTP（`MinerUAdapter`）
 - 向量检索：Qdrant dense（`QdrantVectorStore`）
 - 词法检索：SQLite FTS5 word BM25（`better-sqlite3`）
-- 结构化证据：表格原始文本默认投影为 `table_schema/table_row` chunks（结构 header paths；行截断遗漏时才回退 `table_cell`；不做数值/货币/单位/scale 清洗）；图片 caption/description 按 `inline_neighbor` 绑定到同页同 section 文本 chunk 或生成独立 `image` chunk，Citation 可带 media/figure 元数据
+- 结构化证据：表格原始文本默认投影为 `table_schema/table_row` chunks（结构 header paths；行截断遗漏时才回退 `table_cell`；不做数值/货币/单位/scale 清洗）；图片 caption/description 按 `inline_neighbor` 绑定到同页同 section 文本 chunk 或生成独立 `image` chunk，Citation 可带 media/figure 元数据；图片资产支持 png/jpg/jpeg/webp/bmp（normalizer 识别 `image/bmp`/`image/x-ms-bmp`、`.bmp` 来源与 `BM` magic bytes；自定义 Parser 同名资产确定性重命名为 `-2`/`-3` 不覆盖）；共享单一格式/MIME 表
 - 可选 Rerank：TEI-style HTTP `/rerank`；配置 `rerank.endpoint` 后默认启用，可按配置或每查询关闭；默认候选池 64（`maxCandidates` 可配置 1..100）；输入文本按 exact identifier 或正文 lexical coverage 决定是否附带文档 metadata；可选 `rerank.model` 配置后写入请求体；运行期失败经有界重试后抛公开 `RerankError`（fail fast，不静默降级）
 - Embedding：OpenAI-compatible HTTP endpoint（必需，配置完整 `endpoint` URL）；可选 `queryPrefix`/`documentPrefix` 分别用于查询与文档请求（先按 `maxInputChars` 截断原文再拼前缀）；`maxInputChars` 与前缀变化会被 manifest 兼容检查识别为 `index_stale`
 - 输入与 metadata filter：`submitDocuments()` 支持文件/目录路径、带 `metadata` 的路径对象（目录展开 metadata 继承）与内存 `Uint8Array` 字节输入（`{ data, filename, mimeType?, metadata? }`；不提供 URL 下载，宿主自行下载）；`Document.userMetadata` 为扁平 `Record<string, string | number | boolean>`（严格校验）；`SearchFilters.metadata` 在 lexical/exact/dense/neighbor 通道做 AND 精确匹配（宿主可写入 tenant/ACL 等字段，SDK 本身不做授权判断）
@@ -15,9 +15,11 @@
 - 文档版本与生命周期：同一 `sourcePath` 内容变化自动替换旧版本（`Document.version` 递增、旧 SQLite/FTS/向量/artifacts 清理），支持 `listDocuments/getDocument/deleteDocuments`；`Citation.source.version` 标注版本
 - Citation 回解：`getTable(tableId)` 返回完整 canonical 表格与 cells，`getMedia(documentId, assetName)` 安全读取图片 bytes/mime；`EvidenceItem.truncated` 标注投影/绑定/context 截断
 - 检索性能与可取消：首次/新 `manifest.indexVersion` 做深度索引校验并缓存，同一版本后续 `search()` 不重复全库 hash 扫描/COUNT/`vectorStore.count()`；filters 下推到 lexical SQL、dense filter 与 neighbor 字段判定（不再全量物化 chunkIds）；`SearchOptions.signal` 可取消查询 embedding/rerank
-- 向量修复：`repairIndex()` 持 `.ingest.lock` 对账 `VectorStore.listPointRefs`（Qdrant scroll），删除孤儿点并分批重 embed/upsert 缺失点，返回 `IndexRepairReport`
+- 向量修复：`repairIndex()` 持 `.ingest.lock` 校验 manifest/hashes/counts/index 兼容与 lexical projection（FTS 投影损坏时 fail fast 抛 `IndexNotReadyError(code="projection_missing")`，不读写向量库），再对账 `VectorStore.listPointRefs`（Qdrant scroll），删除孤儿点并分批重 embed/upsert 缺失点，返回 `IndexRepairReport`；不隐式重建 FTS/canonical，FTS 损坏需重新入库修复
+- 索引状态：`status().issues` 为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`），`message` 保持人类可读文案
+- 分块与检索：按配置 `language` 使用显式 locale `Intl.Segmenter` 断句，chunk 文本与 `embeddingText` 切分/截断按 UTF-16 代理对安全（不产生 lone surrogate）；`chunkingHash` 记录分段语义版本（当前 2），旧索引显式 `index_stale` 需重新入库
 - 单 dataDir 单活实例：`Rag.open` 持有独占 `<dataDir>/.rag.lock`，冲突抛 `RagLockedError`；`deleteDocuments`、`repairIndex` 与入库共享 `<dataDir>/.ingest.lock` 写入串行化
-- 无 LLM / 无生成 / 无 Tool 包装：`search()` 返回带 citation 的结构化 `SearchResult`（`CONTRACT_VERSION="3"`），宿主/Agent 自行决定展示或包装方式
+- 无 LLM / 无生成 / 无 Tool 包装：`search()` 返回带 citation 的结构化 `SearchResult`（`CONTRACT_VERSION="4"`），宿主/Agent 自行决定展示或包装方式
 
 ## 用法
 
@@ -95,16 +97,18 @@ try {
   const repair = await rag.repairIndex();
   console.log(doc?.version, table, media, deleted, repair);
 } finally {
-  // 显式优雅关闭：等待当前 active job 与在途 search 完成、释放实例锁与本地资源
+  // 显式优雅关闭：等待当前 active job 与在途 search/status/deleteDocuments/repairIndex 完成、释放实例锁与本地资源
   await rag.close();
 }
 ```
 
-`Rag.open` 只做本地打开/校验（配置、SQLite 迁移、adapter 构造与 `.rag.lock` 获取），不联网、不启动 worker、不创建定时器。首次 `submitDocuments()` 才会懒启动内部 worker 并持久化任务；用户只需调用 `submitDocuments()` 与 `JobHandle.wait()/snapshot()/cancel()/retry()`，无需也不能显式管理 worker。任务自动 ID 形如 `job-<uuid>`；`submitDocuments(inputs, opts?)` 接受字符串/路径对象/字节对象或它们的混合数组，选项仅 `force?: boolean`，不接受自定义任务 ID。字节输入在提交时原子 staging 到 `<dataDir>/cache/submissions/<uuid>/<sanitizedFilename>`，逻辑 `sourcePath` 为 `memory:<filename>`（同 filename 再次提交视为同一逻辑文档更新；同批重复 filename 会被拒绝）；job 完成（包括 per-file 失败/unsupported 的 completed 报告）后清理 staging；job 级失败/取消保留 staging 以便 `retry()`，重试成功后再清理。`Document.userMetadata` 持久化在 schema v4 的 `documents.user_metadata_json`；用户应该把访问控制键值放入 metadata，不要放密钥。
+`Rag.open` 只做本地打开/校验（配置、SQLite 迁移、adapter 构造与 `.rag.lock` 获取），不联网、不启动 worker、不创建定时器。首次 `submitDocuments()` 才会懒启动内部 worker 并持久化任务；用户只需调用 `submitDocuments()` 与 `JobHandle.wait()/snapshot()/cancel()/retry()`，无需也不能显式管理 worker。任务自动 ID 形如 `job-<uuid>`；`submitDocuments(inputs, opts?)` 接受字符串/路径对象/字节对象或它们的混合数组，选项仅 `force?: boolean`，不接受自定义任务 ID。字节输入在提交时原子 staging 到 `<dataDir>/cache/submissions/<uuid>/<sanitizedFilename>`，逻辑 `sourcePath` 为 `memory:<filename>`（同 filename 再次提交视为同一逻辑文档更新；同批重复 filename 会被拒绝）；仅当 job 的 `completed` 状态成功持久化后（包括 per-file 失败/unsupported 的 completed 报告）统一清理 staging；若完成持久化前 lease/owner 已丢失或被重排则不清理，job 级失败/取消也保留 staging 以便 `retry()`，重试成功持久化后再清理。`Document.userMetadata` 持久化在 schema v4 的 `documents.user_metadata_json`；用户应该把访问控制键值放入 metadata，不要放密钥。
+
+`Citation.source.uri` 与 `Document.sourcePath` 相同：路径/目录输入为 `path.resolve()` 后的绝对路径，字节输入为 `memory:<filename>`，绝不暴露物理 staging 路径。`uri` 是本地来源标识而非保证可对外分享的 URL/匿名 ID；若宿主会把 citation 暴露给终端用户，请自行脱敏/映射或使用字节输入 `memory:<filename>` 以不泄露本机绝对路径；移动 `dataDir` 不会重写已存路径（`deleteDocuments({ paths })` 与同路径版本更新按 `sourcePath` 匹配）。
 
 `Rag.close()` 幂等地拒绝新调用（`AyakaRagError(code="closed")`）、停止认领新任务、等待 active job 完成/落盘、拒绝等待中的 `wait()` 为 `JobError(code="queue_closed")`、等待在途 `search()`/`status()`/`deleteDocuments()`/`repairIndex()` 排空，随后关闭内部队列/adapters/SQLite 并释放 `.rag.lock`。宿主负责在 `SIGINT`/`SIGTERM` 时显式调用 `rag.close()`；库不注册进程退出自动钩子，也不提供 force 关闭。关闭后调用 `Rag` 或 `JobHandle` 方法会抛 `AyakaRagError(code="closed")`。长时间 search 建议传 `SearchOptions.signal` 以便取消。
 
-同一 `dataDir` 同时只允许一个存活的 `Rag` 实例：第二次 `Rag.open` fail fast 抛 `RagLockedError(code="rag_locked", owner?)`；`rag.close()` 后释放锁并可重新打开。同主机死 PID 的残留锁可回收；异主机或损坏锁拒绝抢占。引擎/删除写锁 `<dataDir>/.ingest.lock` 独立保留。详见 [docs/user/queue.md](docs/user/queue.md) 与 [docs/user/documents.md](docs/user/documents.md)。
+同一 `dataDir` 同时只允许一个存活的 `Rag` 实例：第二次 `Rag.open` fail fast 抛 `RagLockedError(code="rag_locked", owner?)`；`rag.close()` 后释放锁并可重新打开。同主机死 PID 的残留锁可回收；异主机或损坏锁拒绝抢占。引擎/删除/修复写锁 `<dataDir>/.ingest.lock` 独立保留。详见 [docs/user/queue.md](docs/user/queue.md) 与 [docs/user/documents.md](docs/user/documents.md)。
 
 ## 注入 adapters（测试 / 自定义运行时）
 
@@ -126,9 +130,9 @@ const rag = await Rag.open(
 
 公开面收口：`RetrievedChunk`/`IngestEvent` 不再从包入口导出；`JobHandle` 只能由 `submitDocuments()` 返回，外部直接 `new JobHandle(...)` 运行时抛 `InvalidArgumentError`（TypeScript 也无法构造）；`Rag.open(config, deps?)` 只接受两个参数，运行时第三参数被忽略。`SearchFilters.chunkTypes`/`excludeChunkTypes` 类型为 `ChunkType[]`，运行期只接受 `text`、`table_row`、`table_cell`、`table_schema`、`image`，未知值抛 `InvalidArgumentError`。
 
-Rerank 启用时若 HTTP 408/429/5xx、超时或网络错误经有界重试（最多 2 次重试）后仍失败，或响应非法，会直接抛出公开导出的 `RerankError`（含 `code`/`retryable`/`status?`/`attempts`），不返回降级结果；`search` 的 `onTrace`（若提供）会在抛出前收到 `stage: "rerank", status: "error"` 事件。`SearchResult`/`KBStatus` 不包含 `trace`/`derived`/`projectionStats`/`rerankFallback`/`fallbacks` 字段。旧索引（缺少/不匹配 `manifest.projections`、旧 `chunkingHash`、或 embedding 的 `maxInputChars`/`queryPrefix`/`documentPrefix` 与 manifest 不一致；旧 manifest 缺这些字段按 `maxInputChars=12000` 与空前缀解释）会显式 `IndexNotReadyError(index_stale)`，需要重新入库；SQLite schema 为 v4（旧 v0/v1/v2/v3 库打开时自动事务迁移，`documents.version` 默认 1、`documents.user_metadata_json` 默认 `{}`；`user_version > 4` fail fast `StorageError(schema_mismatch)`）。
+Rerank 启用时若 HTTP 408/429/5xx、超时或网络错误经有界重试（最多 2 次重试）后仍失败，或响应非法，会直接抛出公开导出的 `RerankError`（含 `code`/`retryable`/`status?`/`attempts`），不返回降级结果；`search` 的 `onTrace`（若提供）会在抛出前收到 `stage: "rerank", status: "error"` 事件。`SearchResult`/`KBStatus` 不包含 `trace`/`derived`/`projectionStats`/`rerankFallback`/`fallbacks` 字段。`KBStatus.issues` 是 `{ code, message }[]`（`KBStatusIssueCode` 稳定分类，`message` 保持不变）；`CONTRACT_VERSION="4"`。旧索引（缺少/不匹配 `manifest.projections`、旧 `chunkingHash`（含本版本分段语义版本变更）、或 embedding 的 `maxInputChars`/`queryPrefix`/`documentPrefix` 与 manifest 不一致；旧 manifest 缺这些字段按 `maxInputChars=12000` 与空前缀解释）会显式 `IndexNotReadyError(index_stale)`，需要重新入库；SQLite schema 为 v4（旧 v0/v1/v2/v3 库打开时自动事务迁移，`documents.version` 默认 1、`documents.user_metadata_json` 默认 `{}`；`user_version > 4` fail fast `StorageError(schema_mismatch)`）。
 
-文档版本/删除/回解/修复语义见 [docs/user/documents.md](docs/user/documents.md)：同 `sourcePath` 内容变化生成新 `documentId` 并 `version+1`，旧版本 chunks/向量/artifacts 自动清理；同 `sourcePath` 同内容仅 metadata 变化时更新 `Document.userMetadata`、保持 `documentId`/`version` 不变；字节输入的逻辑 `sourcePath` 为 `memory:<filename>`（建议文件名区分逻辑文档）；同内容不同路径沿用 `sourceHash` 去重；`deleteDocuments` 逐项报告 missing、持有 `.ingest.lock` 并清理 SQLite/FTS/manifest/Qdrant/artifacts；`getMedia` 只读取 canonical asset 目录并拒绝路径穿越；`repairIndex()` 持有 `.ingest.lock` 删除孤儿向量点、分批重 embed/upsert 缺失点并返回 `IndexRepairReport`。检索 filters 下推（含 `metadata` 过滤）、索引校验缓存、`SearchOptions.signal` 与 close 排空见 [docs/user/retrieval.md](docs/user/retrieval.md)；入库输入/staging 与任务数据见 [docs/user/queue.md](docs/user/queue.md)。
+文档版本/删除/回解/修复语义见 [docs/user/documents.md](docs/user/documents.md)：同 `sourcePath` 内容变化生成新 `documentId` 并 `version+1`，旧版本 chunks/向量/artifacts 自动清理；同 `sourcePath` 同内容仅 metadata 变化时更新 `Document.userMetadata`、保持 `documentId`/`version` 不变；字节输入的逻辑 `sourcePath` 为 `memory:<filename>`（建议文件名区分逻辑文档）；同内容不同路径沿用 `sourceHash` 去重；`deleteDocuments` 逐项报告 missing、持有 `.ingest.lock` 并清理 SQLite/FTS/manifest/Qdrant/artifacts；`getMedia` 只读取 canonical asset 目录并拒绝路径穿越，按扩展名返回 png/jpeg/webp/bmp MIME；`repairIndex()` 持有 `.ingest.lock`，在 manifest/hashes/counts/index 兼容校验后、访问向量库前校验 lexical projection（损坏抛 `IndexNotReadyError(code="projection_missing")`），随后删除孤儿向量点、分批重 embed/upsert 缺失点并返回 `IndexRepairReport`。检索 filters 下推（含 `metadata` 过滤）、索引校验缓存、`SearchOptions.signal` 与 close 排空见 [docs/user/retrieval.md](docs/user/retrieval.md)；入库输入/staging 与任务数据见 [docs/user/queue.md](docs/user/queue.md)。
 
 ## CI/CD
 
