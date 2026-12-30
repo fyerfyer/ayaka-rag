@@ -263,7 +263,7 @@ describe("fake structured multimodal and rerank end-to-end", () => {
       expect(status.manifest).not.toHaveProperty("projectionStats");
 
       const alpha = await rag.search("alpha", { topK: 5 });
-      expect(alpha.contractVersion).toBe("3");
+      expect(alpha.contractVersion).toBe("4");
       expect(alpha.hits).toHaveLength(4);
       expect(alpha.hits[0]?.scores?.rerank).toBe(0.9);
       expect(alpha.hits[0]?.scores?.fused).toBeGreaterThan(0);
@@ -429,7 +429,11 @@ describe("fake structured multimodal and rerank end-to-end", () => {
     try {
       const status = await reopened.status();
       expect(status.state).toBe("not_ready");
-      expect(status.issues.some((issue) => issue.includes("projections"))).toBe(true);
+      expect(
+        status.issues.some(
+          (issue) => issue.code === "index_stale" && issue.message.includes("projections"),
+        ),
+      ).toBe(true);
       await expect(reopened.search("alpha")).rejects.toBeInstanceOf(IndexNotReadyError);
       await expect(reopened.search("alpha")).rejects.toMatchObject({ code: "index_stale" });
       const parseCallsBefore = parser.parseCalls.length;

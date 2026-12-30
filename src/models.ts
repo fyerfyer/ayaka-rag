@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-export const CONTRACT_VERSION = "3" as const;
+export const CONTRACT_VERSION = "4" as const;
 export const NORMALIZER_VERSION = "5";
 
 export type MetadataValue = string | number | boolean;
@@ -402,9 +402,22 @@ export interface IndexManifest {
   builtAt: string;
 }
 
+export type KBStatusIssueCode =
+  | "manifest_missing"
+  | "no_chunks"
+  | "index_stale"
+  | "projection_missing"
+  | "vector_count_mismatch"
+  | "vector_store_unavailable";
+
+export interface KBStatusIssue {
+  code: KBStatusIssueCode;
+  message: string;
+}
+
 export interface KBStatus {
   state: "empty" | "ready" | "not_ready";
-  issues: string[];
+  issues: KBStatusIssue[];
   dataDir: string;
   indexVersion: string | null;
   counts: KBCounts;

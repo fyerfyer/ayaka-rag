@@ -271,7 +271,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
       "indexVersion",
       "query",
     ]);
-    expect(primary.contractVersion).toBe("3");
+    expect(primary.contractVersion).toBe("4");
     expect(primary.query).toBe("harvested");
     expect(primary.indexVersion).toBe(report.indexVersion);
     expect(primary.hits.length).toBeGreaterThan(0);

@@ -302,7 +302,13 @@ describe("Rag facade", () => {
       matchesChunks: null,
       error: "qdrant is down",
     });
-    expect(status.issues.some((issue) => issue.includes("vector store unavailable"))).toBe(true);
+    expect(
+      status.issues.some(
+        (issue) =>
+          issue.code === "vector_store_unavailable" &&
+          issue.message.includes("vector store unavailable"),
+      ),
+    ).toBe(true);
   });
 
   it("opens without network activity and reports an empty status", async () => {
@@ -405,7 +411,12 @@ describe("Rag facade", () => {
     const mismatch = await instance.status();
     expect(mismatch.state).toBe("not_ready");
     expect(mismatch.vectorStore).toEqual({ count: 2, matchesChunks: false, error: null });
-    expect(mismatch.issues.some((issue) => issue.includes("vector store count 2"))).toBe(true);
+    expect(
+      mismatch.issues.some(
+        (issue) =>
+          issue.code === "vector_count_mismatch" && issue.message.includes("vector store count 2"),
+      ),
+    ).toBe(true);
     expect(mismatch.indexVersion).toBe(ready.indexVersion);
     expect(mismatch.manifest).toEqual(ready.manifest);
 
@@ -418,8 +429,10 @@ describe("Rag facade", () => {
       error: "qdrant is down",
     });
     expect(
-      unavailable.issues.some((issue) =>
-        issue.includes("vector store unavailable: qdrant is down"),
+      unavailable.issues.some(
+        (issue) =>
+          issue.code === "vector_store_unavailable" &&
+          issue.message.includes("vector store unavailable: qdrant is down"),
       ),
     ).toBe(true);
     expect(unavailable.indexVersion).toBe(ready.indexVersion);
@@ -479,7 +492,11 @@ describe("Rag facade", () => {
     );
     const modelStatus = await changedModel.status();
     expect(modelStatus.state).toBe("not_ready");
-    expect(modelStatus.issues.some((issue) => issue.includes("embedding model"))).toBe(true);
+    expect(
+      modelStatus.issues.some(
+        (issue) => issue.code === "index_stale" && issue.message.includes("embedding model"),
+      ),
+    ).toBe(true);
     await expectError(changedModel.search("apples"), IndexNotReadyError, "index_stale");
     await expectError(changedModel.submitDocuments(docPath), IndexNotReadyError, "index_stale");
     expect(parser.parseCalls).toHaveLength(1);
@@ -490,7 +507,11 @@ describe("Rag facade", () => {
     const changedStore = await openRag(baseConfig(), { parser, vectorStore: otherVectorStore });
     const storeStatus = await changedStore.status();
     expect(storeStatus.state).toBe("not_ready");
-    expect(storeStatus.issues.some((issue) => issue.includes("vector store"))).toBe(true);
+    expect(
+      storeStatus.issues.some(
+        (issue) => issue.code === "index_stale" && issue.message.includes("vector store"),
+      ),
+    ).toBe(true);
     await expectError(changedStore.search("apples"), IndexNotReadyError, "index_stale");
     await expectError(changedStore.submitDocuments(docPath), IndexNotReadyError, "index_stale");
     expect(otherVectorStore.calls.upsert).toHaveLength(0);
@@ -746,7 +767,11 @@ describe("Rag facade", () => {
     );
     const limitStatus = await changedLimit.status();
     expect(limitStatus.state).toBe("not_ready");
-    expect(limitStatus.issues.some((issue) => issue.includes("maxInputChars"))).toBe(true);
+    expect(
+      limitStatus.issues.some(
+        (issue) => issue.code === "index_stale" && issue.message.includes("maxInputChars"),
+      ),
+    ).toBe(true);
     await expectError(changedLimit.search("apples"), IndexNotReadyError, "index_stale");
     await expectError(changedLimit.submitDocuments(docPath), IndexNotReadyError, "index_stale");
     await changedLimit.close();
@@ -764,9 +789,99 @@ describe("Rag facade", () => {
     );
     const prefixStatus = await changedPrefix.status();
     expect(prefixStatus.state).toBe("not_ready");
-    expect(prefixStatus.issues.some((issue) => issue.includes("queryPrefix"))).toBe(true);
-    expect(prefixStatus.issues.some((issue) => issue.includes("documentPrefix"))).toBe(true);
+    expect(
+      prefixStatus.issues.some(
+        (issue) => issue.code === "index_stale" && issue.message.includes("queryPrefix"),
+      ),
+    ).toBe(true);
+    expect(
+      prefixStatus.issues.some(
+        (issue) => issue.code === "index_stale" && issue.message.includes("documentPrefix"),
+      ),
+    ).toBe(true);
     await expectError(changedPrefix.search("apples"), IndexNotReadyError, "index_stale");
+  });
+
+  it("reports structured issue codes for manifest, chunk, lexical projection, and stale-compatibility failures", async () => {
+    const docPath = writeDoc("issue-codes.pdf", "issue-codes-bytes");
+    const instance = await openRag(baseConfig());
+    await submitAndWait(instance, docPath);
+
+    const db = new Database(path.join(tempDir, "kb", "ayaka.sqlite3"));
+    try {
+      db.prepare("DELETE FROM chunks_fts_word").run();
+    } finally {
+      db.close();
+    }
+    const projectionStatus = await instance.status();
+    expect(projectionStatus.state).toBe("not_ready");
+    expect(projectionStatus.issues).toEqual([
+      {
+        code: "projection_missing",
+        message: expect.stringContaining("lexical projection is not ready"),
+      },
+    ]);
+
+    const missingManifestDb = new Database(path.join(tempDir, "kb", "ayaka.sqlite3"));
+    try {
+      missingManifestDb.prepare("DELETE FROM index_manifest WHERE id = 1").run();
+    } finally {
+      missingManifestDb.close();
+    }
+    const manifestStatus = await instance.status();
+    expect(manifestStatus.state).toBe("not_ready");
+    expect(manifestStatus.issues).toEqual([
+      {
+        code: "manifest_missing",
+        message: "index manifest is missing; ingest documents to rebuild the index",
+      },
+    ]);
+  });
+
+  it("reports no_chunks for a document with no indexable chunks", async () => {
+    parser.result = (source) => ({
+      title: "Empty Document",
+      pages: [{ documentId: source.documentId, pageIndex: 1, width: null, height: null }],
+      blocks: [],
+      tables: [],
+      cells: [],
+      imageAssets: [],
+      parserVersion: "fake-parser-1",
+      parserFingerprint: "fake-parser-fingerprint",
+      normalizerVersion: NORMALIZER_VERSION,
+    });
+    const instance = await openRag(baseConfig());
+    const report = await submitAndWait(instance, writeDoc("empty.pdf", "empty-bytes"));
+    expect(report.items[0]?.status).toBe("skipped");
+    const status = await instance.status();
+    expect(status.state).toBe("not_ready");
+    expect(status.issues).toEqual([
+      {
+        code: "no_chunks",
+        message: "index contains no chunks; ingest documents with text content",
+      },
+    ]);
+  });
+
+  it("reports index_stale and blocks search/submit/repair when chunking hash changes", async () => {
+    const docPath = writeDoc("chunking-change.pdf", "chunking-change-bytes");
+    const first = await openRag(baseConfig({ language: "en" }));
+    const report = await submitAndWait(first, docPath);
+    expect(report.ingested).toBe(1);
+    await first.close();
+    currentRag = null;
+
+    const changed = await openRag(baseConfig({ language: "zh" }));
+    const status = await changed.status();
+    expect(status.state).toBe("not_ready");
+    expect(
+      status.issues.some(
+        (issue) => issue.code === "index_stale" && issue.message.includes("chunking hash"),
+      ),
+    ).toBe(true);
+    await expectError(changed.search("apples"), IndexNotReadyError, "index_stale");
+    await expectError(changed.submitDocuments(docPath), IndexNotReadyError, "index_stale");
+    await expectError(changed.repairIndex(), IndexNotReadyError, "index_stale");
   });
 
   it("rejects JobHandle operations after close with closed error", async () => {

@@ -67,6 +67,8 @@ export type {
   JobState,
   KBCounts,
   KBStatus,
+  KBStatusIssue,
+  KBStatusIssueCode,
   MediaAsset,
   MediaReference,
   MetadataValue,

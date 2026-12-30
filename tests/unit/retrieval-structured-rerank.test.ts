@@ -869,7 +869,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     await commitDoc(document, [makeChunk(document.id, 0, "alpha body")]);
     const pipeline = makePipeline();
     const ok = await pipeline.search("alpha");
-    expect(ok.contractVersion).toBe("3");
+    expect(ok.contractVersion).toBe("4");
     expect(ok).not.toHaveProperty("trace");
     expect(ok).not.toHaveProperty("rerankFallback");
 
@@ -898,7 +898,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       filters: { documentIds: ["missing"] },
     });
     expect(result).toEqual({
-      contractVersion: "3",
+      contractVersion: "4",
       query: "alpha",
       indexVersion: store.getManifest()?.indexVersion,
       hits: [],

@@ -33,6 +33,8 @@ import type {
   Document,
   IndexRepairReport,
   KBStatus,
+  KBStatusIssue,
+  KBStatusIssueCode,
   MediaAsset,
   SearchOptions,
   SearchResult,
@@ -333,6 +335,7 @@ export class Rag {
         embedBatchSize: resolved.embedding.batchSize,
         upsertBatchSize: resolved.ingest.upsertBatchSize,
         chunkingHash,
+        lexical: this.deps.lexical,
       }),
     );
   }
@@ -352,31 +355,40 @@ export class Rag {
     const counts = store.counts();
     const manifest = store.getManifest();
     const localEmpty = counts.documents === 0 && counts.chunks === 0 && manifest === null;
-    const issues: string[] = [];
+    const issues: KBStatusIssue[] = [];
+    const addIssue = (code: KBStatusIssueCode, message: string): void => {
+      issues.push({ code, message });
+    };
 
     if (!localEmpty) {
       if (manifest === null) {
-        issues.push("index manifest is missing; ingest documents to rebuild the index");
+        addIssue(
+          "manifest_missing",
+          "index manifest is missing; ingest documents to rebuild the index",
+        );
       }
       if (counts.chunks === 0) {
-        issues.push("index contains no chunks; ingest documents with text content");
+        addIssue("no_chunks", "index contains no chunks; ingest documents with text content");
       }
       if (manifest !== null) {
         const corpusHash = store.corpusHash();
         if (corpusHash !== manifest.corpusHash) {
-          issues.push(
+          addIssue(
+            "index_stale",
             `corpus hash ${corpusHash} does not match manifest corpus hash ${manifest.corpusHash}`,
           );
         }
         const chunkHash = store.chunkHash();
         if (chunkHash !== manifest.chunkHash) {
-          issues.push(
+          addIssue(
+            "index_stale",
             `chunk hash ${chunkHash} does not match manifest chunk hash ${manifest.chunkHash}`,
           );
         }
         const denseTextHash = store.denseTextHash();
         if (denseTextHash !== manifest.denseTextHash) {
-          issues.push(
+          addIssue(
+            "index_stale",
             `dense text hash ${denseTextHash} does not match manifest dense text hash ${manifest.denseTextHash}`,
           );
         }
@@ -392,17 +404,18 @@ export class Rag {
           projections: PROJECTION_CONFIG,
           vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
         })) {
-          issues.push(issue.message);
+          addIssue(issue.code, issue.message);
         }
         const projectionIssue = lexical.projectionIssue();
         if (projectionIssue !== null) {
-          issues.push(`lexical projection is not ready: ${projectionIssue}`);
+          addIssue("projection_missing", `lexical projection is not ready: ${projectionIssue}`);
         }
         if (
           manifest.counts.documents !== counts.documents ||
           manifest.counts.chunks !== counts.chunks
         ) {
-          issues.push(
+          addIssue(
+            "index_stale",
             `manifest counts documents=${manifest.counts.documents}, chunks=${manifest.counts.chunks} do not match stored counts documents=${counts.documents}, chunks=${counts.chunks}`,
           );
         }
@@ -415,14 +428,15 @@ export class Rag {
       const matchesChunks = vectorCount === counts.chunks;
       vectorStatus = { count: vectorCount, matchesChunks, error: null };
       if (!localEmpty && !matchesChunks) {
-        issues.push(
+        addIssue(
+          "vector_count_mismatch",
           `vector store count ${vectorCount} does not match chunk count ${counts.chunks}`,
         );
       }
     } catch (error) {
       const message = clipText(errorMessage(error));
       vectorStatus = { count: null, matchesChunks: null, error: message };
-      issues.push(`vector store unavailable: ${message}`);
+      addIssue("vector_store_unavailable", `vector store unavailable: ${message}`);
     }
 
     let state: KBStatus["state"];

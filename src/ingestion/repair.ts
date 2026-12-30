@@ -22,6 +22,7 @@ export interface RepairVectorIndexOptions {
   embedBatchSize: number;
   upsertBatchSize: number;
   chunkingHash: string;
+  lexical: { projectionIssue(): string | null };
 }
 
 function refKey(ref: VectorPointRef): string {
@@ -84,6 +85,13 @@ export async function repairVectorIndex(
       projections: PROJECTION_CONFIG,
       vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
     });
+
+    const projectionIssue = options.lexical.projectionIssue();
+    if (projectionIssue !== null) {
+      throw new IndexNotReadyError(`Lexical projection is not ready: ${projectionIssue}`, {
+        code: "projection_missing",
+      });
+    }
 
     const listPointRefs = vectorStore.listPointRefs;
     if (typeof listPointRefs !== "function") {

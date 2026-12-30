@@ -77,7 +77,7 @@ try {
   assert.equal(typeof mod.IngestCancelledError, "function");
   assert.equal(typeof mod.RagLockedError, "function");
   assert.equal(typeof mod.RerankError, "function");
-  assert.equal(mod.CONTRACT_VERSION, "3");
+  assert.equal(mod.CONTRACT_VERSION, "4");
   assert.equal(typeof mod.JobHandle, "function");
   assert.equal(typeof mod.Rag.open, "function");
   assert.equal(mod.Rag.open.length, 2);
@@ -91,6 +91,13 @@ try {
       indexDts.includes(forbiddenType),
       false,
       `package types must not export ${forbiddenType}`,
+    );
+  }
+  for (const expectedType of ["KBStatusIssue", "KBStatusIssueCode"]) {
+    assert.equal(
+      indexDts.includes(expectedType),
+      true,
+      `package types must export ${expectedType}`,
     );
   }
   for (const method of [

@@ -377,6 +377,77 @@ describe("Rag.repairIndex", () => {
     }
   });
 
+  it("rejects repairIndex when lexical projection is stale without touching vectorStore", async () => {
+    const filePath = writeDoc("projection.pdf", "projection-bytes");
+    parser.result = chunkedResult(["alpha projection content", "beta projection content"]);
+    const instance = await openRag();
+    const report = await submit(instance, filePath);
+    expect(report.ingested).toBe(1);
+    expect(vectorStore.points.size).toBe(2);
+
+    const db = openDatabase(path.join(dataDir, "ayaka.sqlite3"));
+    try {
+      db.prepare("DELETE FROM chunks_fts_word").run();
+    } finally {
+      db.close();
+    }
+    vectorStore.resetCalls();
+    const error = await expectError(
+      instance.repairIndex(),
+      IndexNotReadyError,
+      "projection_missing",
+    );
+    expect(error.message).toContain("lexical projection");
+    expect(vectorStore.calls.listPointRefs).toBe(0);
+    expect(vectorStore.calls.delete).toHaveLength(0);
+    expect(vectorStore.calls.upsert).toHaveLength(0);
+    expect(vectorStore.calls.count).toBe(0);
+
+    const status = await instance.status();
+    expect(
+      status.issues.some(
+        (issue) =>
+          issue.code === "projection_missing" && issue.message.includes("lexical projection"),
+      ),
+    ).toBe(true);
+
+    const reingest = await instance.submitDocuments(filePath, { force: true });
+    await reingest.wait();
+    const repaired = await instance.repairIndex();
+    expect(repaired).toEqual({
+      expectedPoints: 2,
+      existingPoints: 2,
+      orphanPointsDeleted: 0,
+      missingPointsReembedded: 0,
+    });
+  });
+
+  it("keeps stale manifest errors ahead of lexical projection errors during repairIndex", async () => {
+    const filePath = writeDoc("priority.pdf", "priority-bytes");
+    parser.result = chunkedResult(["alpha priority content"]);
+    const instance = await openRag();
+    await submit(instance, filePath);
+    const db = openDatabase(path.join(dataDir, "ayaka.sqlite3"));
+    try {
+      db.prepare("DELETE FROM chunks_fts_word").run();
+      const row = db.prepare("SELECT manifest_json FROM index_manifest WHERE id = 1").get() as {
+        manifest_json: string;
+      };
+      const manifest = JSON.parse(row.manifest_json) as Record<string, unknown>;
+      manifest.corpusHash = "stale-hash";
+      db.prepare("UPDATE index_manifest SET manifest_json = ? WHERE id = 1").run(
+        JSON.stringify(manifest),
+      );
+    } finally {
+      db.close();
+    }
+    vectorStore.resetCalls();
+    await expectError(instance.repairIndex(), IndexNotReadyError, "index_stale");
+    expect(vectorStore.calls.listPointRefs).toBe(0);
+    expect(vectorStore.calls.delete).toHaveLength(0);
+    expect(vectorStore.calls.upsert).toHaveLength(0);
+  });
+
   it("rejects repairIndex when manifest hashes or counts are stale", async () => {
     const filePath = writeDoc("stale.pdf", "stale bytes");
     parser.result = chunkedResult(["stale apples content"]);

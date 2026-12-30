@@ -270,7 +270,7 @@ describe("RetrievalPipeline", () => {
       "indexVersion",
       "query",
     ]);
-    expect(result.contractVersion).toBe("3");
+    expect(result.contractVersion).toBe("4");
     expect(result.query).toBe("alpha");
     expect(result.indexVersion).toBe(manifest.indexVersion);
     expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([
@@ -676,7 +676,7 @@ describe("RetrievalPipeline", () => {
       filters: { documentIds: ["doc-missing"] },
     });
     expect(result).toEqual({
-      contractVersion: "3",
+      contractVersion: "4",
       query: "alpha",
       indexVersion: manifest.indexVersion,
       hits: [],

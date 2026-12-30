@@ -53,9 +53,13 @@ describe("scope guards", () => {
       expect(content, `src/index.ts must not contain ${forbidden}`).not.toContain(forbidden);
     }
     expect(content).toContain("IndexRepairReport");
+    expect(content).toContain("KBStatusIssue");
+    expect(content).toContain("KBStatusIssueCode");
     const modelsSourceForFilters = readFileSync(path.join(root, "src/models.ts"), "utf8");
     expect(modelsSourceForFilters).toContain("chunkTypes?: ChunkType[];");
     expect(modelsSourceForFilters).toContain("excludeChunkTypes?: ChunkType[];");
+    expect(modelsSourceForFilters).toContain("issues: KBStatusIssue[];");
+    expect(modelsSourceForFilters).not.toContain("issueDetails");
     const lexicalSource = readFileSync(path.join(root, "src/indexing/lexical.ts"), "utf8");
     expect(lexicalSource).not.toContain("evidence-store");
     expect(lexicalSource).not.toContain("EvidenceStore");
@@ -80,7 +84,7 @@ describe("scope guards", () => {
       "VectorStoreError",
     ].sort();
     expect([...exported].sort()).toEqual(expectedExports);
-    expect(api.CONTRACT_VERSION).toBe("3");
+    expect(api.CONTRACT_VERSION).toBe("4");
     for (const forbiddenKey of [
       "asTool",
       "ask",
@@ -152,6 +156,7 @@ describe("scope guards", () => {
     }
     for (const present of [
       "src/logging.ts",
+      "src/media-types.ts",
       "src/ingestion/discovery.ts",
       "src/ingestion/document.ts",
       "src/ingestion/embedding-vectors.ts",
@@ -160,6 +165,8 @@ describe("scope guards", () => {
     ]) {
       expect(existsSync(path.join(root, present)), `${present} must exist`).toBe(true);
     }
+    const mediaTypesSource = readFileSync(path.join(root, "src/media-types.ts"), "utf8");
+    expect(mediaTypesSource).not.toMatch(/^\s*import\s/mu);
     const srcFiles = walk(path.join(root, "src"));
     const importRe = /from\s+["'](bullmq|ioredis)["']/g;
     for (const file of srcFiles) {
