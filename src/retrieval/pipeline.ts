@@ -42,11 +42,13 @@ import type { LanguageResource } from "../resources.js";
 import type { EvidenceStore } from "../storage/evidence-store.js";
 import { assertIndexCompatible } from "../storage/index-compat.js";
 import { compactStructuredIdentifier } from "../text/identifiers.js";
+import { prepareLexicalQuery } from "../text/lexical-tokens.js";
 import { normalizeEmbeddingText } from "../text/normalize.js";
 import { buildContext } from "./context.js";
 import { matchesChunkFilters } from "./filters.js";
 import { type FusedHit, type RankedItem, reciprocalRankFusion } from "./fusion.js";
 import type { RerankClient } from "./rerank.js";
+import { buildRerankCandidateText } from "./rerank-context.js";
 
 interface RetrievalEmbedder {
   embedQuery(text: string, options?: { signal?: AbortSignal }): Promise<number[]>;
@@ -265,7 +267,13 @@ function isTableProjectionType(chunkType: string): boolean {
 }
 
 function neighborMatchesAnchor(anchor: RetrievedChunk, neighbor: Chunk): boolean {
-  if (!sameSectionPath(anchor.sectionPath, neighbor.sectionPath)) return false;
+  if (!sameSectionPath(anchor.sectionPath, neighbor.sectionPath)) {
+    if (anchor.chunkType !== "text" || neighbor.chunkType !== "text") return false;
+    const anchorChunkIndex = anchor.metadata.chunkIndex;
+    if (typeof anchorChunkIndex !== "number" || !Number.isInteger(anchorChunkIndex)) return false;
+    if (neighbor.chunkIndex !== anchorChunkIndex - 1) return false;
+    return neighbor.text.trim().length >= RETRIEVAL_POLICY.sectionBoundaryMinChars;
+  }
   if (anchor.chunkType === "text") {
     return neighbor.chunkType === "text";
   }
@@ -650,6 +658,9 @@ export class RetrievalPipeline {
       } else {
         const rerankStart = startTrace();
         const pool = candidates.slice(0, rerankClient.maxCandidates);
+        const queryTokens = prepareLexicalQuery(trimmed, {
+          stopwords: this.options.languageResource?.stopwords,
+        });
         const texts = pool.map((candidate) => {
           const document = documentCache.get(candidate.documentId);
           if (document === undefined) {
@@ -658,15 +669,15 @@ export class RetrievalPipeline {
               { code: "index_stale" },
             );
           }
-          const metadataText = normalizeEmbeddingText(
-            [document.title, document.filename, ...candidate.sectionPath, candidate.text]
-              .filter(Boolean)
-              .join("\n"),
-          );
-          if (metadataText.length <= rerankClient.maxTextChars) return metadataText;
-          return normalizeEmbeddingText(
-            [document.title, ...candidate.sectionPath, candidate.text].filter(Boolean).join("\n"),
-          ).slice(0, rerankClient.maxTextChars);
+          return buildRerankCandidateText({
+            documentTitle: document.title,
+            documentFilename: document.filename,
+            sectionPath: candidate.sectionPath,
+            content: candidate.text,
+            maxTextChars: rerankClient.maxTextChars,
+            queryHasExactIdentifiers: plan.useExactChannel,
+            queryTokens,
+          }).text;
         });
         try {
           const rerankPromise = rerankClient.rerank(

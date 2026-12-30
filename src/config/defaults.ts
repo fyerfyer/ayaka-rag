@@ -30,7 +30,7 @@ export const QDRANT_DEFAULTS = {
 
 export const RERANK_DEFAULTS = {
   timeoutMs: 5_000,
-  maxCandidates: 30,
+  maxCandidates: 64,
   maxTextChars: 4_000,
 } as const;
 
@@ -91,12 +91,13 @@ export const PROJECTION_CONFIG = {
 export const RETRIEVAL_POLICY = {
   rrfK: 60,
   rrfWeights: { dense: 1.0, lexical: 1.0, exact_lexical: 1.2 },
-  channelTopKFloor: 40,
-  candidateDepthFloor: 30,
-  contextMaxChunks: 12,
+  channelTopKFloor: 64,
+  candidateDepthFloor: 64,
+  contextMaxChunks: 14,
   neighborWindow: 1,
   neighborPerAnchor: 2,
-  neighborTotal: 4,
+  neighborTotal: 6,
+  sectionBoundaryMinChars: 20,
 } as const;
 
 export const RERANK_HTTP_POLICY = {

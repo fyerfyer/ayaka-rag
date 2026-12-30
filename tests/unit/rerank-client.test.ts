@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ResolvedRerankConfig } from "../../src/config/index.js";
+import { RERANK_DEFAULTS, type ResolvedRerankConfig } from "../../src/config/index.js";
 import { RerankError } from "../../src/errors.js";
 import { RerankClient } from "../../src/retrieval/rerank.js";
 
@@ -15,7 +15,7 @@ function rerankConfig(overrides: Partial<ResolvedRerankConfig> = {}): ResolvedRe
   return {
     endpoint: "http://rerank.test/rerank",
     timeoutMs: 500,
-    maxCandidates: 30,
+    maxCandidates: RERANK_DEFAULTS.maxCandidates,
     maxTextChars: 4_000,
     ...overrides,
   };
@@ -66,7 +66,7 @@ describe("RerankClient", () => {
     await expect(client.rerank("q", [])).resolves.toEqual({ hits: [], attempts: 0 });
     expect(calls).toHaveLength(0);
     await expect(client.close()).resolves.toBeUndefined();
-    expect(client.maxCandidates).toBe(30);
+    expect(client.maxCandidates).toBe(64);
     expect(client.maxTextChars).toBe(4000);
   });
 

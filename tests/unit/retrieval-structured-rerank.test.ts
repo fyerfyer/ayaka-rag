@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PROJECTION_CONFIG, PROJECTION_VERSION } from "../../src/config/index.js";
+import { PROJECTION_CONFIG, PROJECTION_VERSION, RERANK_DEFAULTS } from "../../src/config/index.js";
 import {
   IndexNotReadyError,
   InvalidArgumentError,
@@ -147,7 +147,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     return new RerankClient({
       endpoint: `${url}/rerank`,
       timeoutMs: 2_000,
-      maxCandidates: 30,
+      maxCandidates: RERANK_DEFAULTS.maxCandidates,
       maxTextChars: 4_000,
       ...overrides,
     });
@@ -415,7 +415,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     expect(contextIds).not.toContain(otherTable.id);
   });
 
-  it("caps neighbors at four total", async () => {
+  it("caps neighbors at six total", async () => {
     const docs = [
       makeDocument("doc-cap000010000001"),
       makeDocument("doc-cap000020000002"),
@@ -438,7 +438,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     const result = await makePipeline().search("alpha", { topK: 3 });
     expect(result.hits).toHaveLength(3);
     const neighbors = result.context.filter((item) => item.relation !== undefined);
-    expect(neighbors).toHaveLength(4);
+    expect(neighbors).toHaveLength(6);
     for (const neighbor of neighbors) {
       expect(neighbor.relation?.kind).toBe("neighbor_chunk");
     }
@@ -493,10 +493,10 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       expect(request?.body).toMatchObject({ query: "alpha", truncate: true });
       const requestBody = request?.body as { texts?: string[] } | undefined;
       const texts = requestBody?.texts ?? [];
-      expect(texts).toHaveLength(2);
+      expect(texts).toEqual(["alpha first", "alpha second"]);
       for (const text of texts) {
         expect(text.length).toBeLessThanOrEqual(40);
-        expect(text).toContain("Rerank Doc");
+        expect(text).not.toContain("Rerank Doc");
       }
       expect(result.hits[0]?.citation.chunkId).toBe(chunks[1]?.id);
       expect(result.hits[0]?.scores?.rerank).toBe(0.5);
@@ -551,7 +551,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
         filename: "report-v2.pdf",
         sourcePath: "/docs/report-v2.pdf",
       });
-      const chunks = [makeChunk(document.id, 0, "alpha content")];
+      const chunks = [makeChunk(document.id, 0, "content body")];
       await commitDoc(document, chunks);
       server.scoreForText = () => 0.5;
       const client = makeRerankClient(url, { maxCandidates: 2, maxTextChars: 200 });
@@ -565,6 +565,74 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       expect(texts).toHaveLength(1);
       expect(texts[0]).toContain("report-v2");
       expect(texts[0]).toContain("Rerank Doc");
+      expect(texts[0]).toContain("content body");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("applies coverage-gated rerank texts and always includes metadata for exact identifiers", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-rerankpolicy1", "Meta Doc", {
+        filename: "meta.pdf",
+        sourcePath: "/docs/meta.pdf",
+      });
+      const highCoverage = makeChunk(document.id, 0, "alpha 2024 high coverage body", {
+        sectionPath: ["Sec", "Sub"],
+      });
+      const lowCoverage = makeChunk(document.id, 1, "unrelated low coverage body", {
+        sectionPath: ["Sec", "Sub"],
+      });
+      await commitDoc(document, [highCoverage, lowCoverage]);
+      server.scoreForText = () => 0.5;
+      const client = makeRerankClient(url, { maxCandidates: 2, maxTextChars: 400 });
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      await pipeline.search("alpha 2024", { topK: 2 });
+      const semanticTexts =
+        (server.requests[0]?.body as { texts?: string[] } | undefined)?.texts ?? [];
+      expect(semanticTexts.sort()).toEqual(
+        [
+          "alpha 2024 high coverage body",
+          "Meta Doc\nmeta.pdf\nSec\nSub\nunrelated low coverage body",
+        ].sort(),
+      );
+
+      await pipeline.search("YD/T 1258.3-2009 alpha", { topK: 2 });
+      const exactTexts =
+        (server.requests[1]?.body as { texts?: string[] } | undefined)?.texts ?? [];
+      expect(exactTexts).toHaveLength(2);
+      for (const text of exactTexts) {
+        expect(text).toContain("Meta Doc");
+        expect(text).toContain("meta.pdf");
+        expect(text).toContain("Sec");
+        expect(text).toContain("Sub");
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("uses the default candidate depth of 64 for retrieval and rerank pools", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-depthdefault1", "Depth Doc");
+      const chunks = Array.from({ length: 70 }, (_, index) =>
+        makeChunk(document.id, index, `alpha default candidate ${index}`),
+      );
+      await commitDoc(document, chunks);
+      server.scoreForText = () => 0.5;
+      const client = makeRerankClient(url);
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      const result = await pipeline.search("alpha", { topK: 5 });
+      const texts = (server.requests[0]?.body as { texts?: string[] } | undefined)?.texts ?? [];
+      expect(texts).toHaveLength(64);
+      expect(vectorStore.calls.search[0]?.topK).toBe(64);
+      expect(result.hits).toHaveLength(5);
     } finally {
       await server.close();
     }
@@ -912,7 +980,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     expect(Object.keys(plain)).not.toContain("truncated");
   });
 
-  it("does not expand text neighbors across section boundaries", async () => {
+  it("expands immediate previous-section text neighbors while keeping same-section neighbors", async () => {
     const document = makeDocument("doc-sectionnb0001");
     const chunks = [
       makeChunk(document.id, 0, "outside section before", {
@@ -931,12 +999,15 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([chunks[1]?.id]);
     expect(result.context.map((item) => item.citation.chunkId)).toEqual([
       chunks[1]?.id,
+      chunks[0]?.id,
       chunks[2]?.id,
     ]);
-    const neighbor = result.context.find((item) => item.relation !== undefined);
-    expect(neighbor?.citation.chunkId).toBe(chunks[2]?.id);
-    expect(neighbor?.relation?.kind).toBe("neighbor_chunk");
-    expect(result.context.map((item) => item.citation.chunkId)).not.toContain(chunks[0]?.id);
+    const neighbors = result.context.filter((item) => item.relation !== undefined);
+    expect(neighbors.map((item) => item.citation.chunkId)).toEqual([chunks[0]?.id, chunks[2]?.id]);
+    for (const neighbor of neighbors) {
+      expect(neighbor.relation?.kind).toBe("neighbor_chunk");
+      expect(neighbor.relation?.anchorChunkId).toBe(chunks[1]?.id);
+    }
   });
 
   it("does not expand neighbors across text, table, and image projection boundaries", async () => {

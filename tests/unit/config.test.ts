@@ -297,11 +297,22 @@ describe("resolveConfig", () => {
     expect(resolved.rerank).toEqual({
       endpoint: "http://rerank.test/rerank",
       timeoutMs: 5000,
-      maxCandidates: 30,
+      maxCandidates: 64,
       maxTextChars: 4000,
     });
     expect(resolved.rerank).not.toHaveProperty("model");
     expect(resolved.retrieval.rerank).toBe(true);
+
+    for (const boundary of [1, 100]) {
+      const resolvedBoundary = resolveConfig(
+        {
+          ...baseConfig(),
+          rerank: { endpoint: "http://rerank.test/rerank", maxCandidates: boundary },
+        },
+        {},
+      );
+      expect(resolvedBoundary.rerank?.maxCandidates).toBe(boundary);
+    }
 
     const explicit = resolveConfig(
       {
@@ -350,6 +361,7 @@ describe("resolveConfig", () => {
       { endpoint: "http://rerank.test/rerank", model: null },
       { endpoint: "http://rerank.test/rerank", timeoutMs: 0 },
       { endpoint: "http://rerank.test/rerank", maxCandidates: 0 },
+      { endpoint: "http://rerank.test/rerank", maxCandidates: 1.5 },
       { endpoint: "http://rerank.test/rerank", maxCandidates: 101 },
       { endpoint: "http://rerank.test/rerank", maxTextChars: 0 },
       { endpoint: "http://rerank.test/rerank", unknown: true },
