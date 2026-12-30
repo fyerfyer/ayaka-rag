@@ -11,17 +11,10 @@ import {
 import path from "node:path";
 import { InvalidArgumentError, StorageError } from "../errors.js";
 import { errorMessage } from "../logging.js";
+import { imageMimeTypeForPath } from "../media-types.js";
 import type { ImageAsset } from "../models.js";
 
 const FALLBACK_FILENAME = "source.bin";
-
-const MIME_BY_EXTENSION: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".bmp": "image/bmp",
-};
 
 export function assertSafePathSegment(value: unknown, label: string): asserts value is string {
   if (typeof value !== "string" || value.trim().length === 0) {
@@ -50,10 +43,6 @@ function assertInsideDirectory(baseDir: string, target: string, label: string): 
   ) {
     throw new InvalidArgumentError(`${label} path escapes its artifact directory`);
   }
-}
-
-function mimeTypeForAssetName(name: string): string {
-  return MIME_BY_EXTENSION[path.extname(name).toLowerCase()] ?? "application/octet-stream";
 }
 
 function isErrnoCode(error: unknown, code: string): boolean {
@@ -92,6 +81,27 @@ function sanitizeFilename(value: string): string {
 
 export function sanitizeImageAssetName(value: string): string {
   return sanitizeSegment(value, FALLBACK_FILENAME);
+}
+
+export function assignUniqueImageAssetNames(assets: readonly ImageAsset[]): ImageAsset[] {
+  const used = new Set<string>();
+  return assets.map((asset) => {
+    const sanitized = sanitizeImageAssetName(asset.name);
+    let candidate = sanitized;
+    if (used.has(candidate)) {
+      const extension = path.extname(candidate);
+      const stem = extension.length > 0 ? candidate.slice(0, -extension.length) : candidate;
+      const numbered = /^(.*)-(\d+)$/.exec(stem);
+      const base = numbered?.[1] ?? stem;
+      let suffix = numbered?.[2] === undefined ? 2 : Number(numbered[2]) + 1;
+      do {
+        candidate = `${base}-${suffix}${extension}`;
+        suffix += 1;
+      } while (used.has(candidate));
+    }
+    used.add(candidate);
+    return candidate === asset.name ? asset : { ...asset, name: candidate };
+  });
 }
 
 export class ArtifactStore {
@@ -203,7 +213,7 @@ export class ArtifactStore {
     }
     return {
       data: new Uint8Array(raw),
-      mimeType: mimeTypeForAssetName(assetName),
+      mimeType: imageMimeTypeForPath(assetName),
       name: assetName,
     };
   }

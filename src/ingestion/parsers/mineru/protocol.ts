@@ -87,19 +87,6 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
-export function normalizeMimeType(mimeType: string | undefined): string | undefined {
-  if (!mimeType) return undefined;
-  const normalized = mimeType.split(";")[0]?.trim().toLowerCase();
-  return normalized && normalized.length > 0 ? normalized : undefined;
-}
-
-export function extensionOf(filename: string): string | undefined {
-  const base = filename.replace(/\\/g, "/").split("/").pop() ?? "";
-  const dot = base.lastIndexOf(".");
-  if (dot <= 0 || dot === base.length - 1) return undefined;
-  return base.slice(dot + 1).toLowerCase();
-}
-
 function invalidOutput(
   method: string,
   displayPath: string,

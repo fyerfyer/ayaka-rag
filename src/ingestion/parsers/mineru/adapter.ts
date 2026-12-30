@@ -3,6 +3,12 @@ import pRetry from "p-retry";
 import type { ResolvedMineruConfig } from "../../../config/index.js";
 import { InvalidArgumentError, ParserError } from "../../../errors.js";
 import { clipText } from "../../../logging.js";
+import {
+  extensionOf,
+  normalizeMimeType,
+  SUPPORTED_EXTENSIONS,
+  SUPPORTED_MIME_TYPES,
+} from "../../../media-types.js";
 import { NORMALIZER_VERSION, stableHash } from "../../../models.js";
 import { type NormalizedDocument, normalizeParsed } from "../../normalizer/index.js";
 import type { ParseContext, ParseResult, Parser, ParserSource, SourceRef } from "../types.js";
@@ -12,8 +18,6 @@ import {
   DEFAULT_MIN_TIMEOUT_MS,
   REQUIRED_OUTPUTS,
   RETRIES,
-  SUPPORTED_EXTENSIONS,
-  SUPPORTED_MIME_TYPES,
   TERMINAL_STATUSES,
 } from "./constants.js";
 import {
@@ -28,12 +32,10 @@ import {
   abortedParserError,
   describeTaskFailure,
   errorText,
-  extensionOf,
   isAbortLike,
   isRecord,
   isSuccessStatus,
   isTimeoutLike,
-  normalizeMimeType,
   parseCompleteFileId,
   parseTaskCreated,
   parseTaskPoll,

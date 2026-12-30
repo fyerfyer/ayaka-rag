@@ -1,8 +1,15 @@
+import { IMAGE_FORMATS, imageFormatFromPath, normalizeMimeType } from "../../media-types.js";
+
 interface DecodedImage {
   mimeType: string;
   ext: string;
   data: Uint8Array;
 }
+
+const PNG_FORMAT = IMAGE_FORMATS["image/png"] as { mimeType: string; ext: string };
+const JPEG_FORMAT = IMAGE_FORMATS["image/jpeg"] as { mimeType: string; ext: string };
+const WEBP_FORMAT = IMAGE_FORMATS["image/webp"] as { mimeType: string; ext: string };
+const BMP_FORMAT = IMAGE_FORMATS["image/bmp"] as { mimeType: string; ext: string };
 
 function decodeBase64(payload: string): Uint8Array | null {
   if (payload.length === 0) return null;
@@ -16,28 +23,22 @@ function decodeBase64(payload: string): Uint8Array | null {
 
 function decodeImageDataUri(value: unknown): DecodedImage | null {
   if (typeof value !== "string") return null;
-  const match = /^data:image\/(jpeg|jpg|png|webp);base64,([\s\S]*)$/i.exec(value.trim());
+  const match = /^data:([^;,]+);base64,([\s\S]*)$/i.exec(value.trim());
   if (!match) return null;
-  const mimeRaw = match[1]?.toLowerCase();
+  const mimeType = normalizeMimeType(match[1]);
   const payloadRaw = match[2];
-  if (!mimeRaw || payloadRaw === undefined) return null;
+  if (mimeType === undefined || payloadRaw === undefined) return null;
+  const format = IMAGE_FORMATS[mimeType];
+  if (format === undefined) return null;
   const bytes = decodeBase64(payloadRaw.replace(/\s+/g, ""));
   if (!bytes) return null;
-  if (mimeRaw === "png") return { mimeType: "image/png", ext: "png", data: bytes };
-  if (mimeRaw === "webp") return { mimeType: "image/webp", ext: "webp", data: bytes };
-  return { mimeType: "image/jpeg", ext: "jpg", data: bytes };
+  return { mimeType: format.mimeType, ext: format.ext, data: bytes };
 }
 
 function inferMimeFromSource(source: unknown): { mimeType: string; ext: string } | null {
   if (typeof source !== "string") return null;
   const pathPart = source.split(/[?#]/)[0] ?? "";
-  const lower = pathPart.toLowerCase();
-  if (lower.endsWith(".png")) return { mimeType: "image/png", ext: "png" };
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
-    return { mimeType: "image/jpeg", ext: "jpg" };
-  }
-  if (lower.endsWith(".webp")) return { mimeType: "image/webp", ext: "webp" };
-  return null;
+  return imageFormatFromPath(pathPart);
 }
 
 function inferMimeFromBytes(bytes: Uint8Array): { mimeType: string; ext: string } | null {
@@ -52,10 +53,10 @@ function inferMimeFromBytes(bytes: Uint8Array): { mimeType: string; ext: string 
     bytes[6] === 0x1a &&
     bytes[7] === 0x0a
   ) {
-    return { mimeType: "image/png", ext: "png" };
+    return { ...PNG_FORMAT };
   }
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return { mimeType: "image/jpeg", ext: "jpg" };
+    return { ...JPEG_FORMAT };
   }
   if (
     bytes.length >= 12 &&
@@ -68,7 +69,10 @@ function inferMimeFromBytes(bytes: Uint8Array): { mimeType: string; ext: string 
     bytes[10] === 0x42 &&
     bytes[11] === 0x50
   ) {
-    return { mimeType: "image/webp", ext: "webp" };
+    return { ...WEBP_FORMAT };
+  }
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return { ...BMP_FORMAT };
   }
   return null;
 }

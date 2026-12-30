@@ -44,6 +44,7 @@ export function getChunkingHash(input?: ChunkingHashLanguage): string {
       text: CHUNKING_CONFIG,
       projections: PROJECTION_CONFIG,
       tableProjection: resource.tableProjection,
+      segmentationVersion: SEGMENTATION_SEMANTICS_VERSION,
     }),
   );
 }
@@ -56,6 +57,7 @@ export interface ChunkBlocksInput {
   documentSourcePath?: string;
   maxChars?: number;
   maxEmbeddingChars?: number;
+  language?: LanguageCode;
 }
 
 const CHUNKABLE_TYPES = new Set([
@@ -70,7 +72,42 @@ const CHUNKABLE_TYPES = new Set([
 
 const SPLITTABLE_TYPES = new Set(["text", "list", "code", "footnote"]);
 
-const SENTENCE_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "sentence" });
+const SEGMENTATION_SEMANTICS_VERSION = 2;
+
+const SENTENCE_SEGMENTERS = new Map<LanguageCode, Intl.Segmenter>();
+
+function sentenceSegmenter(language: LanguageCode): Intl.Segmenter {
+  const cached = SENTENCE_SEGMENTERS.get(language);
+  if (cached !== undefined) return cached;
+  const segmenter = new Intl.Segmenter(language, { granularity: "sentence" });
+  SENTENCE_SEGMENTERS.set(language, segmenter);
+  return segmenter;
+}
+
+function splitByUtf16Budget(text: string, maxChars: number): string[] {
+  const pieces: string[] = [];
+  let current = "";
+  for (const char of text) {
+    if (current.length > 0 && current.length + char.length > maxChars) {
+      pieces.push(current);
+      current = "";
+    }
+    current += char;
+  }
+  if (current.length > 0) pieces.push(current);
+  return pieces;
+}
+
+function truncateByUtf16Budget(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let result = "";
+  for (const char of text) {
+    if (result.length > 0 && result.length + char.length > maxChars) break;
+    result += char;
+    if (result.length >= maxChars) break;
+  }
+  return result;
+}
 
 function stripFinalExtension(filename: string): string {
   const dotIndex = filename.lastIndexOf(".");
@@ -109,15 +146,13 @@ function sameSectionPath(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
-function splitTextBySentence(text: string, maxChars: number): string[] {
+function splitTextBySentence(text: string, maxChars: number, language: LanguageCode): string[] {
   const pieces: string[] = [];
-  for (const { segment } of SENTENCE_SEGMENTER.segment(text)) {
+  for (const { segment } of sentenceSegmenter(language).segment(text)) {
     if (segment.length <= maxChars) {
       pieces.push(segment);
     } else {
-      for (let offset = 0; offset < segment.length; offset += maxChars) {
-        pieces.push(segment.slice(offset, offset + maxChars));
-      }
+      pieces.push(...splitByUtf16Budget(segment, maxChars));
     }
   }
 
@@ -153,7 +188,7 @@ function makeEmbeddingText(
     .filter((part) => part.trim().length > 0)
     .join(" | ");
   const fullEmbeddingText = context ? `${context}\n${text}` : text;
-  return normalizeEmbeddingText(fullEmbeddingText).slice(0, maxEmbeddingChars);
+  return truncateByUtf16Budget(normalizeEmbeddingText(fullEmbeddingText), maxEmbeddingChars);
 }
 
 export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
@@ -167,6 +202,7 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
   }
 
   const chunks: Chunk[] = [];
+  const language = input.language ?? "en";
 
   const emitChunk = (groupBlocks: Block[], metadata: Record<string, unknown>): void => {
     const text = groupBlocks
@@ -236,7 +272,7 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
   for (const block of eligibleBlocks) {
     if (SPLITTABLE_TYPES.has(block.type) && block.text.length > maxChars) {
       flush();
-      const pieces = splitTextBySentence(block.text, maxChars);
+      const pieces = splitTextBySentence(block.text, maxChars, language);
       for (const piece of pieces) {
         emitChunk([{ ...block, text: piece }], { split: true });
       }
@@ -277,6 +313,7 @@ export interface BuildDocumentChunksInput {
   maxChars?: number;
   maxEmbeddingChars?: number;
   tableProjectionLabels?: TableProjectionLabels;
+  language?: LanguageCode;
 }
 
 function finalizeChunk(
@@ -345,6 +382,7 @@ export function buildDocumentChunks(input: BuildDocumentChunksInput): Chunk[] {
       : { documentSourcePath: input.documentSourcePath }),
     maxChars,
     maxEmbeddingChars,
+    ...(input.language === undefined ? {} : { language: input.language }),
   });
   const { textChunks: boundTextChunks, fallbackChunks } = bindImages({
     documentId: input.documentId,

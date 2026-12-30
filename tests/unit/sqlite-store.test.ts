@@ -28,7 +28,7 @@ import {
   type Table,
   type TableCell,
 } from "../../src/models.js";
-import { ArtifactStore } from "../../src/storage/artifacts.js";
+import { ArtifactStore, assignUniqueImageAssetNames } from "../../src/storage/artifacts.js";
 import { type CommitDocumentInput, EvidenceStore } from "../../src/storage/evidence-store.js";
 import { MIGRATIONS, migrateDatabase, SCHEMA_VERSION } from "../../src/storage/migrations.js";
 import { type Db, openDatabase } from "../../src/storage/sqlite.js";
@@ -1479,6 +1479,56 @@ describe("ArtifactStore", () => {
     expect(
       readdirSync(path.join(path.resolve(dataDir), "artifacts", "assets", "doc-empty")),
     ).toEqual([]);
+  });
+
+  it("assigns deterministic unique image asset names without overwriting earlier assets", () => {
+    const input = [
+      { blockId: "b1", name: "a/fig.png", mimeType: "image/png", data: new Uint8Array([1]) },
+      { blockId: "b2", name: "b/fig.png", mimeType: "image/png", data: new Uint8Array([2]) },
+      { blockId: "b3", name: "c/fig-2.png", mimeType: "image/png", data: new Uint8Array([3]) },
+      { blockId: "b4", name: "fig/1.png", mimeType: "image/png", data: new Uint8Array([4]) },
+      { blockId: "b5", name: "d/noext", mimeType: "image/png", data: new Uint8Array([5]) },
+      { blockId: "b6", name: "e/noext", mimeType: "image/png", data: new Uint8Array([6]) },
+      { blockId: "b7", name: "", mimeType: "image/png", data: new Uint8Array([7]) },
+      { blockId: "b8", name: "../", mimeType: "image/png", data: new Uint8Array([8]) },
+    ];
+    const assigned = assignUniqueImageAssetNames(input);
+    expect(assigned.map((asset) => asset.name)).toEqual([
+      "fig.png",
+      "fig-2.png",
+      "fig-3.png",
+      "1.png",
+      "noext",
+      "noext-2",
+      "source.bin",
+      "source-2.bin",
+    ]);
+    expect(assigned.map((asset) => asset.blockId)).toEqual([
+      "b1",
+      "b2",
+      "b3",
+      "b4",
+      "b5",
+      "b6",
+      "b7",
+      "b8",
+    ]);
+    for (let index = 0; index < input.length; index += 1) {
+      expect(assigned[index]?.data).toBe(input[index]?.data);
+    }
+    expect(input.map((asset) => asset.name)).toEqual([
+      "a/fig.png",
+      "b/fig.png",
+      "c/fig-2.png",
+      "fig/1.png",
+      "d/noext",
+      "e/noext",
+      "",
+      "../",
+    ]);
+    expect(assignUniqueImageAssetNames(assigned).map((asset) => asset.name)).toEqual(
+      assigned.map((asset) => asset.name),
+    );
   });
 
   it("reads image assets safely with extension MIME mapping and rejects unsafe segments", () => {

@@ -330,6 +330,7 @@ describe("document inputs end to end", () => {
     });
     expect(filtered.hits.map((hit) => hit.citation.documentId)).toContain(documentId);
     expect(filtered.hits[0]?.citation.source.uri).toBe("memory:bytes-report.pdf");
+    expect(filtered.hits[0]?.citation.source.uri).not.toContain("cache/submissions");
     const unmatched = await instance.search("alpha", {
       filters: { metadata: { tenant: "missing" } },
     });
@@ -445,6 +446,26 @@ describe("document inputs end to end", () => {
       filters: { metadata: { tenant: "memory-tenant" } },
     });
     expect(memoryTenant.hits[0]?.citation.source.uri).toBe("memory:memory-file.bin");
+  });
+
+  it("keeps source.uri equal to the resolved sourcePath for path inputs without leaking staging paths", async () => {
+    const instance = await openRag();
+    const filePath = path.join(tempDir, "docs", "relative-source.pdf");
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    writeFileSync(filePath, "delta resolved path content");
+    const relativePath = path.relative(process.cwd(), filePath);
+    expect(path.isAbsolute(relativePath)).toBe(false);
+
+    const handle = await instance.submitDocuments(relativePath);
+    const report = await handle.wait({ timeoutMs: 5000 });
+    expect(report.items[0]?.status).toBe("ingested");
+    const documentId = report.items[0]?.documentId;
+    if (documentId === undefined) throw new Error("expected document id");
+    const document = await instance.getDocument(documentId);
+    expect(document?.sourcePath).toBe(filePath);
+    const result = await instance.search("delta resolved");
+    expect(result.hits[0]?.citation.source.uri).toBe(filePath);
+    expect(result.hits[0]?.citation.source.uri).not.toContain("cache/submissions");
   });
 
   it("updates metadata-only changes without bumping version and versions new content for the same filename", async () => {
@@ -669,15 +690,18 @@ describe("document inputs end to end", () => {
     const handle = await instance.submitDocuments([
       { data: bytes("unknown extension alpha"), filename: "data.unknownext" },
       { data: bytes("html content beta"), filename: "page.html", metadata: { kind: "web" } },
+      { data: bytes("bitmap bytes gamma"), filename: "scan.bmp" },
     ]);
     const report = await handle.wait({ timeoutMs: 5000 });
-    expect(report).toMatchObject({ total: 2, ingested: 2, skipped: 0, failed: 0 });
+    expect(report).toMatchObject({ total: 3, ingested: 3, skipped: 0, failed: 0 });
     const unknownParse = parser.parseCalls.find(
       (call) => call.source.filename === "data.unknownext",
     );
     expect(unknownParse?.source.mimeType).toBeUndefined();
     const htmlParse = parser.parseCalls.find((call) => call.source.filename === "page.html");
     expect(htmlParse?.source.mimeType).toBe("text/html");
+    const bmpParse = parser.parseCalls.find((call) => call.source.filename === "scan.bmp");
+    expect(bmpParse?.source.mimeType).toBe("image/bmp");
     expect(stagedFiles(dataDir)).toEqual([]);
   });
 });

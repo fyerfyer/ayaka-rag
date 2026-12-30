@@ -753,4 +753,94 @@ describe("document lifecycle and resolution APIs", () => {
     expect(asset).toMatchObject({ documentId, name: "1.png", mimeType: "image/png" });
     expect(asset?.data).toEqual(new Uint8Array([7, 6, 5]));
   });
+
+  it("assigns unique names to conflicting Parser image assets without overwriting bytes", async () => {
+    const file = writeDoc("asset-conflict.pdf", "asset-conflict-bytes");
+    const specs = [
+      { name: "a/fig.png", text: "alpha diagram caption", bytes: new Uint8Array([7, 6, 5]) },
+      { name: "b/fig.png", text: "beta diagram caption", bytes: new Uint8Array([4, 3, 2]) },
+      { name: "c/fig-2.png", text: "gamma diagram caption", bytes: new Uint8Array([1, 9, 8]) },
+    ];
+    parser.result = (source) => {
+      const blocks: Block[] = specs.map((spec, index) => ({
+        id: makeBlockId(source.documentId, 1, index),
+        documentId: source.documentId,
+        pageIndex: 1,
+        orderIndex: index,
+        type: "image",
+        text: spec.text,
+        sectionPath: ["Figures"],
+        bbox: null,
+        level: null,
+        metadata: {
+          figureId: makeFigureId(source.documentId, 1, index),
+          image_asset: spec.name,
+        },
+      }));
+      return {
+        ...textResult(source, "unused"),
+        blocks,
+        imageAssets: specs.map((spec, index) => ({
+          blockId: blocks[index]?.id ?? "",
+          name: spec.name,
+          mimeType: "image/png",
+          data: spec.bytes,
+        })),
+      };
+    };
+    const instance = await openRag();
+    const report = await submit(instance, file);
+    const documentId = report.items[0]?.documentId;
+    if (documentId === undefined) throw new Error("expected document id");
+
+    const expectedAssets = [
+      {
+        blockId: makeBlockId(documentId, 1, 0),
+        assetName: "fig.png",
+        query: "alpha diagram",
+        bytes: specs[0]?.bytes,
+      },
+      {
+        blockId: makeBlockId(documentId, 1, 1),
+        assetName: "fig-2.png",
+        query: "beta diagram",
+        bytes: specs[1]?.bytes,
+      },
+      {
+        blockId: makeBlockId(documentId, 1, 2),
+        assetName: "fig-3.png",
+        query: "gamma diagram",
+        bytes: specs[2]?.bytes,
+      },
+    ];
+    const db = new Database(path.join(dataDir, "ayaka.sqlite3"));
+    try {
+      for (const expected of expectedAssets) {
+        const row = db
+          .prepare("SELECT metadata_json FROM blocks WHERE id = ?")
+          .get(expected.blockId) as { metadata_json: string } | undefined;
+        expect(row, expected.blockId).toBeDefined();
+        const metadata = JSON.parse(row?.metadata_json ?? "{}") as Record<string, unknown>;
+        expect(metadata.image_asset, expected.blockId).toBe(expected.assetName);
+
+        const result = await instance.search(expected.query, { topK: 5 });
+        const hit = result.hits.find(
+          (candidate) => candidate.citation.media?.[0]?.blockId === expected.blockId,
+        );
+        const media = hit?.citation.media?.[0];
+        expect(media?.blockId, expected.query).toBe(expected.blockId);
+        expect(media?.assetName, expected.query).toBe(expected.assetName);
+        expect(media?.mimeType, expected.query).toBe("image/png");
+        const asset = await instance.getMedia(documentId, expected.assetName);
+        expect(asset).toMatchObject({
+          documentId,
+          name: expected.assetName,
+          mimeType: "image/png",
+        });
+        expect(asset?.data).toEqual(expected.bytes);
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

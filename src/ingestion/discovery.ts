@@ -3,35 +3,10 @@ import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { InvalidArgumentError } from "../errors.js";
 import { errorMessage } from "../logging.js";
+import { inferMimeTypeFromFilename } from "../media-types.js";
 import type { IngestErrorInfo, UserMetadata } from "../models.js";
 import type { IngestInput } from "./inputs.js";
 import type { Parser, SourceRef } from "./parsers/types.js";
-
-const MIME_TYPES: Record<string, string> = {
-  pdf: "application/pdf",
-  doc: "application/msword",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ppt: "application/vnd.ms-powerpoint",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  xls: "application/vnd.ms-excel",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  rtf: "application/rtf",
-  odt: "application/vnd.oasis.opendocument.text",
-  ods: "application/vnd.oasis.opendocument.spreadsheet",
-  odp: "application/vnd.oasis.opendocument.presentation",
-  epub: "application/epub+zip",
-  ofd: "application/ofd",
-  html: "text/html",
-  htm: "text/html",
-  mhtml: "multipart/related",
-  csv: "text/csv",
-  tsv: "text/tab-separated-values",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  webp: "image/webp",
-  bmp: "image/bmp",
-};
 
 export interface DiscoveredSource {
   kind: "source";
@@ -49,15 +24,8 @@ export interface DiscoveredFailure {
 
 export type DiscoveryEntry = DiscoveredSource | DiscoveredFailure;
 
-function extensionOf(filename: string): string | undefined {
-  const dot = filename.lastIndexOf(".");
-  if (dot <= 0 || dot === filename.length - 1) return undefined;
-  return filename.slice(dot + 1).toLowerCase();
-}
-
 export function inferMimeType(filename: string): string | undefined {
-  const extension = extensionOf(filename);
-  return extension === undefined ? undefined : MIME_TYPES[extension];
+  return inferMimeTypeFromFilename(filename);
 }
 
 function makeSourceRef(filePath: string): SourceRef {

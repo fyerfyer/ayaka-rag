@@ -834,6 +834,82 @@ describe("normalizeParsed", () => {
     expect(doc.blocks).toHaveLength(8);
   });
 
+  it("decodes BMP images from data URIs, source paths, and BM magic bytes while ignoring unknown formats", () => {
+    const bmpBytes = Buffer.from([0x42, 0x4d, 0x36, 0x00, 0x00, 0x00, 0x01, 0x02]);
+    const magicOnlyBytes = Buffer.from([0x42, 0x4d, 0x99, 0x88]);
+    const payload = {
+      pages: [
+        {
+          page_idx: 0,
+          blocks: [
+            {
+              type: "image",
+              captions: [{ content: "BMP URI" }],
+              image_source: `data:image/bmp;base64,${bmpBytes.toString("base64")}`,
+            },
+            {
+              type: "image",
+              captions: [{ content: "BMP alias URI" }],
+              image_source: `data:image/x-ms-bmp;base64,${bmpBytes.toString("base64")}`,
+            },
+            {
+              type: "image",
+              captions: [{ content: "BMP source" }],
+              image_source: "images/chart.BMP?v=1",
+              image_base64: bmpBytes.toString("base64"),
+            },
+            {
+              type: "image",
+              captions: [{ content: "BMP magic" }],
+              image_base64: magicOnlyBytes.toString("base64"),
+            },
+            {
+              type: "image",
+              captions: [{ content: "GIF ignored" }],
+              image_source: "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+            },
+            {
+              type: "image",
+              captions: [{ content: "Bad BMP base64" }],
+              image_source: "data:image/bmp;base64,!!!not-base64!!!",
+            },
+            {
+              type: "image",
+              captions: [{ content: "Empty BMP base64" }],
+              image_source: "data:image/bmp;base64,",
+            },
+          ],
+        },
+      ],
+    };
+    const doc = normalizeParsed(baseInput(payload));
+    expect(doc.imageAssets).toHaveLength(4);
+    const blockByCaption = (caption: string) => {
+      const block = doc.blocks.find((item) => item.text === caption && item.type === "image");
+      if (!block) throw new Error(`expected image block ${caption}`);
+      return block;
+    };
+    const expected = [
+      ["BMP URI", bmpBytes],
+      ["BMP alias URI", bmpBytes],
+      ["BMP source", bmpBytes],
+      ["BMP magic", magicOnlyBytes],
+    ] as const;
+    for (const [caption, bytes] of expected) {
+      const block = blockByCaption(caption);
+      const asset = doc.imageAssets.find((item) => item.blockId === block.id);
+      expect(asset, caption).toMatchObject({
+        name: `${block.id}.bmp`,
+        mimeType: "image/bmp",
+      });
+      expect(Buffer.from(asset?.data ?? [])).toEqual(bytes);
+      expect(block.metadata.image_asset).toBe(`${block.id}.bmp`);
+    }
+    for (const caption of ["GIF ignored", "Bad BMP base64", "Empty BMP base64"]) {
+      expect(blockByCaption(caption).metadata.image_asset).toBeUndefined();
+    }
+  });
+
   it("keeps raw table cell text and placeholder numeric fields without cleaning", () => {
     const html = `<table>
       <tr><th>Metric</th><th>Value</th><th>Change</th></tr>

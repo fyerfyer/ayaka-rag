@@ -129,8 +129,14 @@ describe("MinerUAdapter", () => {
       { filename: "grid.xlsx", path: "/tmp/grid.xlsx" },
       { filename: "page.htm", path: "/tmp/page.htm" },
       { filename: "rows.csv", path: "/tmp/rows.csv" },
+      { filename: "scan.bmp", path: "/tmp/scan.bmp" },
       { filename: "upload", path: "/tmp/upload", mimeType: "application/pdf" },
       { filename: "upload.bin", path: "/tmp/upload.bin", mimeType: "text/html; charset=utf-8" },
+      { filename: "legacy.bin", path: "/tmp/legacy.bin", mimeType: "image/x-ms-bmp" },
+      { filename: "alias-csv", path: "/tmp/alias-csv", mimeType: "application/csv" },
+      { filename: "alias-rtf", path: "/tmp/alias-rtf", mimeType: "text/rtf" },
+      { filename: "alias-mhtml", path: "/tmp/alias-mhtml", mimeType: "message/rfc822" },
+      { filename: "alias-mht", path: "/tmp/alias-mht", mimeType: "application/x-mimearchive" },
     ];
     for (const source of supported) {
       expect(adapter.supports(source), source.filename).toBe(true);

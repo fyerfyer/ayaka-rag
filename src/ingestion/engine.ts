@@ -32,7 +32,7 @@ import {
   type UserMetadata,
 } from "../models.js";
 import type { LanguageResource } from "../resources.js";
-import { type ArtifactStore, sanitizeImageAssetName } from "../storage/artifacts.js";
+import { type ArtifactStore, assignUniqueImageAssetNames } from "../storage/artifacts.js";
 import type { EvidenceStore } from "../storage/evidence-store.js";
 import { assertIndexCompatible as assertManifestCompatible } from "../storage/index-compat.js";
 import { canonicalJson } from "../storage/sqlite.js";
@@ -483,13 +483,8 @@ export class IngestionEngine {
     } = outcome;
     const filename = ref.filename;
     throwIfCancelled();
-    const imageAssetNames = new Map(
-      parseResult.imageAssets.map((asset) => [asset.blockId, sanitizeImageAssetName(asset.name)]),
-    );
-    const imageAssets = parseResult.imageAssets.map((asset) => ({
-      ...asset,
-      name: sanitizeImageAssetName(asset.name),
-    }));
+    const imageAssets = assignUniqueImageAssetNames(parseResult.imageAssets);
+    const imageAssetNames = new Map(imageAssets.map((asset) => [asset.blockId, asset.name]));
     const blocks = parseResult.blocks.map((block) => {
       const normalizedName = imageAssetNames.get(block.id);
       if (normalizedName === undefined || block.metadata.image_asset === undefined) return block;
@@ -504,6 +499,7 @@ export class IngestionEngine {
       documentFilename: filename,
       documentSourcePath: ref.path,
       imageAssets,
+      language: this.options.languageResource?.language ?? "en",
       ...(this.tableProjectionLabels === undefined
         ? {}
         : { tableProjectionLabels: this.tableProjectionLabels }),

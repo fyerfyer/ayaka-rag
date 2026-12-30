@@ -437,6 +437,102 @@ describe("chunkBlocks", () => {
     expect(deduped[0]?.embeddingText).toBe("report | /docs/report.pdf\nBody");
   });
 
+  it("keeps surrogate pairs intact when splitting chunks and truncating embeddingText", () => {
+    const hasLoneSurrogate = (text: string): boolean => {
+      for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = text.charCodeAt(index + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          index += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const original = "ab😀cd😀😀ef";
+    const split = chunkBlocks({
+      documentId,
+      blocks: [block({ id: "b-emoji", text: original, sectionPath: [] })],
+      maxChars: 4,
+    });
+    expect(split.map((chunk) => chunk.text).join("")).toBe(original);
+    for (const chunk of split) {
+      expect(hasLoneSurrogate(chunk.text), chunk.text).toBe(false);
+      expect(hasLoneSurrogate(chunk.embeddingText), chunk.embeddingText).toBe(false);
+    }
+    expect(split.some((chunk) => chunk.text.includes("😀"))).toBe(true);
+
+    const singleBudget = chunkBlocks({
+      documentId,
+      blocks: [block({ id: "b-emoji-one", text: "😀a", sectionPath: [] })],
+      maxChars: 1,
+    });
+    expect(singleBudget.map((chunk) => chunk.text)).toEqual(["😀", "a"]);
+    expect(singleBudget[0]?.text.length).toBe(2);
+    for (const chunk of singleBudget) {
+      expect(hasLoneSurrogate(chunk.text)).toBe(false);
+      expect(hasLoneSurrogate(chunk.embeddingText)).toBe(false);
+    }
+
+    const onlyEmoji = chunkBlocks({
+      documentId,
+      blocks: [block({ id: "b-emoji-only", text: "😀", sectionPath: [] })],
+      maxChars: 1,
+    });
+    expect(onlyEmoji.map((chunk) => chunk.text)).toEqual(["😀"]);
+
+    const truncated = chunkBlocks({
+      documentId,
+      blocks: [block({ id: "b-embedding-emoji", text: "😀😀", sectionPath: [] })],
+      maxChars: 10,
+      maxEmbeddingChars: 3,
+    });
+    expect(truncated[0]?.embeddingText).toBe("😀");
+    expect(hasLoneSurrogate(truncated[0]?.embeddingText ?? "")).toBe(false);
+
+    const singleEmbeddingBudget = chunkBlocks({
+      documentId,
+      blocks: [block({ id: "b-embedding-one", text: "😀abc", sectionPath: [] })],
+      maxChars: 10,
+      maxEmbeddingChars: 1,
+    });
+    expect(singleEmbeddingBudget[0]?.embeddingText).toBe("😀");
+    expect(hasLoneSurrogate(singleEmbeddingBudget[0]?.embeddingText ?? "")).toBe(false);
+  });
+
+  it("accepts explicit language locales for sentence splitting", () => {
+    const zh = chunkBlocks({
+      documentId,
+      language: "zh",
+      blocks: [
+        block({
+          id: "b-zh",
+          text: "第一句内容。第二句内容。第三句内容。",
+          sectionPath: [],
+        }),
+      ],
+      maxChars: 7,
+    });
+    expect(zh.map((chunk) => chunk.text)).toEqual(["第一句内容。", "第二句内容。", "第三句内容。"]);
+
+    const en = chunkBlocks({
+      documentId,
+      language: "en",
+      blocks: [
+        block({
+          id: "b-en",
+          text: "First sentence. Second sentence.",
+          sectionPath: [],
+        }),
+      ],
+      maxChars: 20,
+    });
+    expect(en.map((chunk) => chunk.text)).toEqual(["First sentence.", "Second sentence."]);
+  });
+
   it("computes language- and table-label-aware chunking hashes", () => {
     const en = loadLanguageResource("en");
     const zh = loadLanguageResource("zh");
@@ -444,6 +540,7 @@ describe("chunkBlocks", () => {
     expect(getChunkingHash("en")).toBe(getChunkingHash(en));
     expect(getChunkingHash("zh")).toBe(getChunkingHash(zh));
     expect(getChunkingHash(en)).not.toBe(getChunkingHash(zh));
+    expect(getChunkingHash(en)).not.toBe("5b73ee8854a2075126824709474bf609");
     expect(
       getChunkingHash({
         language: "en",
