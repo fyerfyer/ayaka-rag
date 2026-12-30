@@ -100,7 +100,9 @@ function stripCjkStopwordSegments(text: string, stopwords: ReadonlySet<string>):
   const flushHanRun = (): void => {
     if (hanRun.length === 0) return;
     for (const { segment } of CJK_SEGMENTER.segment(hanRun)) {
-      if (!stopwords.has(normalizeStopword(segment))) {
+      if (stopwords.has(normalizeStopword(segment))) {
+        output += " ";
+      } else {
         output += segment;
       }
     }

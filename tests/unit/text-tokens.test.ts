@@ -96,7 +96,6 @@ describe("prepareLexicalQuery", () => {
     ]);
     expect(prepareLexicalQuery("退款的政策", { stopwords: new Set(["的"]) })).toEqual([
       "退款",
-      "款政",
       "政策",
     ]);
     expect(prepareLexicalQuery("不确定退款政策", { stopwords: new Set(["不"]) })).toEqual([
@@ -106,6 +105,26 @@ describe("prepareLexicalQuery", () => {
       "款政",
       "政策",
     ]);
+  });
+
+  it("preserves token boundaries when deleting CJK stopwords between mixed tokens", () => {
+    const tokens = prepareLexicalQuery("YD/T 1258.2-2009 与 YD/T 1258.3-2009 的适用范围", {
+      stopwords: new Set(["与", "的"]),
+    });
+    expect(tokens).not.toContain("2009yd");
+    expect(tokens.some((token) => token.includes("2009yd"))).toBe(false);
+    for (const token of ["yd", "t", "1258", "2", "2009", "3"]) {
+      expect(tokens).toContain(token);
+    }
+    expect(tokens).toContain("ydt125822009");
+    expect(tokens).toContain("ydt125832009");
+  });
+
+  it("does not create bogus bigrams across deleted CJK stopwords", () => {
+    const stopwords = new Set(["的", "与"]);
+    expect(prepareLexicalQuery("引用 的 室内", { stopwords })).toEqual(["引用", "室内"]);
+    expect(prepareLexicalQuery("引用与室内", { stopwords })).toEqual(["引用", "室内"]);
+    expect(prepareLexicalQuery("引用 的 室内", { stopwords })).not.toContain("用室");
   });
 
   it("supports Han extension G characters via Unicode Script property", () => {
