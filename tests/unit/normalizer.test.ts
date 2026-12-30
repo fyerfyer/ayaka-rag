@@ -1,11 +1,17 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { PROJECTION_CONFIG } from "../../src/config/index.js";
+import { buildTableProjectionChunks } from "../../src/indexing/table-projections.js";
 import {
   NORMALIZER_VERSION,
   type NormalizeParsedInput,
   normalizeParsed,
 } from "../../src/ingestion/normalizer/index.js";
-import { parseHtmlTable, parseMarkdownTable } from "../../src/ingestion/tables.js";
+import {
+  computeTableCellHeaderPaths,
+  parseHtmlTable,
+  parseMarkdownTable,
+} from "../../src/ingestion/tables.js";
 import { makeBlockId, makeFigureId, makeTableCellId, makeTableId } from "../../src/models.js";
 
 const fixtureUrl = (name: string) => new URL(`../fixtures/${name}`, import.meta.url);
@@ -54,7 +60,7 @@ describe("normalizeParsed", () => {
       baseInput(structuredContent, { auxiliaryPayload: aux, genericTitlePrefixes: [] }),
     );
 
-    expect(NORMALIZER_VERSION).toBe("4");
+    expect(NORMALIZER_VERSION).toBe("5");
     expect(doc.title).toBe("Quarterly Review");
     expect(doc.metadata).toEqual({ schema: "docvortex.middle", schemaVersion: "2.0" });
     expect(doc.pages).toEqual([
@@ -877,5 +883,73 @@ describe("normalizeParsed", () => {
     expect(parseHtmlTable("<div>no table</div>")).toBeNull();
     expect(parseMarkdownTable("| A | B |\n| - | - |\n| 1 | 2 |\n")?.nRows).toBe(2);
     expect(parseMarkdownTable("plain text")).toBeNull();
+  });
+
+  it("keeps header paths when data cell text equals its header label", () => {
+    const doc = normalizeParsed(
+      baseInput({
+        pages: [
+          {
+            page_idx: 0,
+            blocks: [
+              {
+                type: "table",
+                content:
+                  "<table><thead><tr><td>Level</td><td>1</td><td>2</td><td>3</td></tr></thead><tbody><tr><td>3</td><td>1</td><td>2</td><td>3</td></tr></tbody></table>",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(doc.tables).toHaveLength(1);
+    const table = doc.tables[0];
+    if (table === undefined) throw new Error("expected table");
+    expect(table.headerRows).toBe(1);
+    const target = doc.cells.find((cell) => cell.rowIndex === 1 && cell.colIndex === 3);
+    expect(target?.text).toBe("3");
+    expect(target?.colHeaderPath).toEqual(["3"]);
+    expect(target?.rowHeaderPath).toEqual([]);
+
+    const drafts = buildTableProjectionChunks({
+      documentTitle: doc.title,
+      blocks: doc.blocks,
+      tables: doc.tables,
+      cells: doc.cells,
+      config: PROJECTION_CONFIG.table,
+    });
+    const row = drafts.find((draft) => draft.chunkType === "table_row");
+    expect(row?.text).toContain("3: 3");
+    expect(row?.text).not.toContain("col3:");
+  });
+
+  it("dedupes identical ancestor header labels while keeping distinct header cells", () => {
+    const grid = parseHtmlTable(
+      `<table>
+        <thead>
+          <tr><td>Group</td><td>Value</td></tr>
+          <tr><td>Group</td><td>Value</td></tr>
+        </thead>
+        <tbody><tr><td>x</td><td>y</td></tr></tbody>
+      </table>`,
+    );
+    if (grid === null) throw new Error("expected table");
+    expect(grid.headerRows).toBe(2);
+    const paths = computeTableCellHeaderPaths(grid);
+    const bodyX = paths.find((path) => path.rowIndex === 2 && path.colIndex === 0);
+    const bodyY = paths.find((path) => path.rowIndex === 2 && path.colIndex === 1);
+    expect(bodyX?.colHeaderPath).toEqual(["Group"]);
+    expect(bodyY?.colHeaderPath).toEqual(["Value"]);
+    const headerCell = paths.find((path) => path.rowIndex === 0 && path.colIndex === 0);
+    expect(headerCell?.colHeaderPath).toEqual(["Group"]);
+
+    const single = parseHtmlTable(
+      "<table><thead><tr><td>Group</td><td>Value</td></tr></thead><tbody><tr><td>x</td><td>y</td></tr></tbody></table>",
+    );
+    if (single === null) throw new Error("expected table");
+    const singleHeader = computeTableCellHeaderPaths(single).find(
+      (path) => path.rowIndex === 0 && path.colIndex === 0,
+    );
+    expect(singleHeader?.colHeaderPath).toEqual([]);
   });
 });

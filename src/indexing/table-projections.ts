@@ -239,12 +239,19 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
       for (const cell of rowDataCells) {
         lineEntries.push({ line: `${dataCellLabel(cell, labels)}: ${cell.text}`, cell });
       }
-      const seenLines = new Set<string>();
+      const seenMetadataLines = new Set<string>();
+      const seenCellIds = new Set<string>();
       const uniqueEntries: Array<{ line: string; cell: TableCell | null }> = [];
       for (const entry of lineEntries) {
         const key = entry.line.trim();
-        if (!key || seenLines.has(key)) continue;
-        seenLines.add(key);
+        if (!key) continue;
+        if (entry.cell === null) {
+          if (seenMetadataLines.has(key)) continue;
+          seenMetadataLines.add(key);
+        } else {
+          if (seenCellIds.has(entry.cell.id)) continue;
+          seenCellIds.add(entry.cell.id);
+        }
         uniqueEntries.push(entry);
       }
       const rawText = uniqueEntries.map((entry) => entry.line).join("\n");

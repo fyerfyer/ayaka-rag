@@ -124,9 +124,9 @@ function standardTableInput() {
 
 describe("table projections", () => {
   it("exposes fixed projection configuration and version", () => {
-    expect(PROJECTION_VERSION).toBe("2");
+    expect(PROJECTION_VERSION).toBe("3");
     expect(PROJECTION_CONFIG).toEqual({
-      version: "2",
+      version: "3",
       table: {
         strategy: "schema_row_cell",
         schemaMaxChars: 2400,
@@ -411,6 +411,77 @@ describe("table projections", () => {
       rowIndex: 1,
       colIndex: 3,
     });
+  });
+
+  it("keeps identical rendered cell lines for distinct cells in the same row", () => {
+    const cells: TableCell[] = [
+      makeCell(0, 0, "Dragon", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+      makeCell(0, 1, "Damage Type", {
+        isHeader: true,
+        rowHeaderPath: [],
+        colHeaderPath: [],
+      }),
+      makeCell(0, 2, "Dragon", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+      makeCell(0, 3, "Damage Type", {
+        isHeader: true,
+        rowHeaderPath: [],
+        colHeaderPath: [],
+      }),
+      makeCell(1, 0, "Brass", {
+        isHeader: false,
+        rowHeaderPath: [],
+        colHeaderPath: ["Dragon"],
+      }),
+      makeCell(1, 1, "Fire", {
+        isHeader: false,
+        rowHeaderPath: [],
+        colHeaderPath: ["Damage Type"],
+      }),
+      makeCell(1, 2, "Red", {
+        isHeader: false,
+        rowHeaderPath: [],
+        colHeaderPath: ["Dragon"],
+      }),
+      makeCell(1, 3, "Fire", {
+        isHeader: false,
+        rowHeaderPath: [],
+        colHeaderPath: ["Damage Type"],
+      }),
+    ];
+    const drafts = buildTableProjectionChunks({
+      documentTitle: "Dragons",
+      blocks: [makeTableBlock()],
+      tables: [
+        makeTable({
+          caption: "",
+          footnotes: [],
+          nRows: 2,
+          nCols: 4,
+          headerRows: 1,
+          headerCols: 0,
+        }),
+      ],
+      cells,
+      config: PROJECTION_CONFIG.table,
+    });
+    const row = drafts.find((draft) => draft.chunkType === "table_row");
+    if (row === undefined) throw new Error("expected row draft");
+    expect(row.text.split("\n")).toEqual([
+      "Dragon: Brass",
+      "Damage Type: Fire",
+      "Dragon: Red",
+      "Damage Type: Fire",
+    ]);
+    expect(row.text.split("\n").filter((line) => line === "Damage Type: Fire")).toHaveLength(2);
+    expect(row.cellIds).toEqual(cells.filter((cell) => cell.rowIndex === 1).map((cell) => cell.id));
+  });
+
+  it("dedupes repeated metadata caption and row label lines", () => {
+    const input = standardTableInput();
+    input.tables = [makeTable({ caption: "Revenue" })];
+    const drafts = buildTableProjectionChunks(input);
+    const row = drafts.find((draft) => draft.chunkType === "table_row");
+    expect(row?.text.split("\n").filter((line) => line === "Revenue")).toHaveLength(1);
   });
 
   it("handles empty tables and header-only tables deterministically", () => {

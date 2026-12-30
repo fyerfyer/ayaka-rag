@@ -54,6 +54,20 @@ describe("index compatibility", () => {
     ).toEqual([]);
   });
 
+  it("rejects manifests with the previous projection version 2", () => {
+    const legacy = manifest({
+      projections: { ...PROJECTION_CONFIG, version: "2" },
+    });
+    const issues = indexCompatibilityIssues(legacy, matchingInput);
+    expect(issues).toEqual([
+      expect.objectContaining({
+        code: "index_stale",
+        message: expect.stringContaining("projection version"),
+      }),
+    ]);
+    expect(() => assertIndexCompatible(legacy, matchingInput)).toThrow(IndexNotReadyError);
+  });
+
   it("rejects a non-positive manifest dimension when chunks are expected", () => {
     const invalidDimension = manifest({
       embedding: { model: "embed-model", normalize: true, dimension: 0 },

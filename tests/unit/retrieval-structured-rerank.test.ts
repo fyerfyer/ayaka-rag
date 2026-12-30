@@ -819,7 +819,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     ).rejects.toBeInstanceOf(IndexNotReadyError);
     const indexError = events.find((event) => event.stage === "index_check");
     expect(indexError).toMatchObject({ status: "error", code: "index_stale" });
-    expect(PROJECTION_VERSION).toBe("2");
+    expect(PROJECTION_VERSION).toBe("3");
   });
 
   it("does not measure time when onTrace is absent and emits skipped stages for empty filters", async () => {

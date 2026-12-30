@@ -68,7 +68,7 @@ export const CHUNKING_CONFIG = {
   maxEmbeddingChars: 12000,
 } as const;
 
-export const PROJECTION_VERSION = "2" as const;
+export const PROJECTION_VERSION = "3" as const;
 
 export const PROJECTION_CONFIG = {
   version: PROJECTION_VERSION,
