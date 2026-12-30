@@ -601,6 +601,8 @@ export class SqliteQueueBackend {
         this.retention(),
       );
       if (ok) {
+        // Cleanup is intentionally gated on persisted completion: if the lease/owner was
+        // lost, the job may be requeued and its staged inputs are still needed for retry.
         const parsed = parseIngestJobData(rawData);
         if (parsed.success) {
           this.engine.cleanupStagedInputs?.(parsed.data.entries);
