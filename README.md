@@ -8,7 +8,7 @@
 - 向量检索：Qdrant dense（`QdrantVectorStore`）
 - 词法检索：SQLite FTS5 word BM25（`better-sqlite3`）
 - 结构化证据：表格原始文本默认投影为 `table_schema/table_row` chunks（结构 header paths；行截断遗漏时才回退 `table_cell`；不做数值/货币/单位/scale 清洗）；图片 caption/description 按 `inline_neighbor` 绑定到同页同 section 文本 chunk 或生成独立 `image` chunk，Citation 可带 media/figure 元数据
-- 可选 Rerank：TEI-style HTTP `/rerank`；配置 `rerank.endpoint` 后默认启用，可按配置或每查询关闭；可选 `rerank.model` 配置后写入请求体；运行期失败经有界重试后抛公开 `RerankError`（fail fast，不静默降级）
+- 可选 Rerank：TEI-style HTTP `/rerank`；配置 `rerank.endpoint` 后默认启用，可按配置或每查询关闭；默认候选池 64（`maxCandidates` 可配置 1..100）；输入文本按 exact identifier 或正文 lexical coverage 决定是否附带文档 metadata；可选 `rerank.model` 配置后写入请求体；运行期失败经有界重试后抛公开 `RerankError`（fail fast，不静默降级）
 - Embedding：OpenAI-compatible HTTP endpoint（必需，配置完整 `endpoint` URL）；可选 `queryPrefix`/`documentPrefix` 分别用于查询与文档请求（先按 `maxInputChars` 截断原文再拼前缀）；`maxInputChars` 与前缀变化会被 manifest 兼容检查识别为 `index_stale`
 - 输入与 metadata filter：`submitDocuments()` 支持文件/目录路径、带 `metadata` 的路径对象（目录展开 metadata 继承）与内存 `Uint8Array` 字节输入（`{ data, filename, mimeType?, metadata? }`；不提供 URL 下载，宿主自行下载）；`Document.userMetadata` 为扁平 `Record<string, string | number | boolean>`（严格校验）；`SearchFilters.metadata` 在 lexical/exact/dense/neighbor 通道做 AND 精确匹配（宿主可写入 tenant/ACL 等字段，SDK 本身不做授权判断）
 - 入库任务：完全自动的内部 SQLite 持久任务层（`<dataDir>/ayaka.sqlite3` 的 `ingest_jobs` 表，schema v4）+ 首次 `submitDocuments()` 懒启动的进程内 worker；无需额外服务
@@ -42,7 +42,7 @@ const rag = await Rag.open({
     endpoint: "https://rerank.example.com/rerank",
     // model: "bge-reranker-v2",
     timeoutMs: 5000,
-    maxCandidates: 30,
+    maxCandidates: 64,
     maxTextChars: 4000,
   },
   retrieval: { topK: 10, maxContextChars: 14_000, rerank: true },
@@ -122,7 +122,7 @@ const rag = await Rag.open(
 
 ## 配置边界
 
-`RagConfig` 只包含 RAG 参数：`dataDir`、`language`、`embedding`（`endpoint`/`model` 必需；可选 `apiKey`/`apiKeyEnv`、`batchSize`、`timeoutMs`、`normalize`、`maxInputChars`、`queryPrefix`、`documentPrefix`，前缀默认 `""` 且保留原样）、`mineru`、`qdrant`、`rerank`（`endpoint` 必需为合法 http/https URL；`apiKey`/`apiKeyEnv` 互斥；可选 `model` 非空 trim string；`timeoutMs` 默认 5000；`maxCandidates` 默认 30，范围 1..100；`maxTextChars` 默认 4000）、`retrieval`（`topK` / `maxContextChars` / `rerank`）与 `ingest`（仅 `parseConcurrency` / `upsertBatchSize`）。`retrieval.rerank` 有 rerank 配置时默认 true，否则 false；未配置 `rerank` 却设置 `retrieval.rerank: true` 会在 `Rag.open` 前抛 `ConfigError(code="invalid_config")`，不创建数据目录/锁/数据库。未知配置字段（包括已移除的队列/外部服务/worker 配置等）会被严格拒绝并抛 `ConfigError(code="invalid_config")`。内部队列使用固定默认参数（attempts / backoff / lease / stalled / retention / poll 间隔），不作为公开配置项暴露。
+`RagConfig` 只包含 RAG 参数：`dataDir`、`language`、`embedding`（`endpoint`/`model` 必需；可选 `apiKey`/`apiKeyEnv`、`batchSize`、`timeoutMs`、`normalize`、`maxInputChars`、`queryPrefix`、`documentPrefix`，前缀默认 `""` 且保留原样）、`mineru`、`qdrant`、`rerank`（`endpoint` 必需为合法 http/https URL；`apiKey`/`apiKeyEnv` 互斥；可选 `model` 非空 trim string；`timeoutMs` 默认 5000；`maxCandidates` 默认 64，范围 1..100；`maxTextChars` 默认 4000）、`retrieval`（`topK` / `maxContextChars` / `rerank`）与 `ingest`（仅 `parseConcurrency` / `upsertBatchSize`）。`retrieval.rerank` 有 rerank 配置时默认 true，否则 false；未配置 `rerank` 却设置 `retrieval.rerank: true` 会在 `Rag.open` 前抛 `ConfigError(code="invalid_config")`，不创建数据目录/锁/数据库。未知配置字段（包括已移除的队列/外部服务/worker 配置等）会被严格拒绝并抛 `ConfigError(code="invalid_config")`。内部队列使用固定默认参数（attempts / backoff / lease / stalled / retention / poll 间隔），不作为公开配置项暴露。
 
 公开面收口：`RetrievedChunk`/`IngestEvent` 不再从包入口导出；`JobHandle` 只能由 `submitDocuments()` 返回，外部直接 `new JobHandle(...)` 运行时抛 `InvalidArgumentError`（TypeScript 也无法构造）；`Rag.open(config, deps?)` 只接受两个参数，运行时第三参数被忽略。`SearchFilters.chunkTypes`/`excludeChunkTypes` 类型为 `ChunkType[]`，运行期只接受 `text`、`table_row`、`table_cell`、`table_schema`、`image`，未知值抛 `InvalidArgumentError`。
 

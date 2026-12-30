@@ -94,7 +94,8 @@ const report = await rag.repairIndex();
 ## 6. 检索上下文边界
 
 - `search()` 返回的 `hits` 保持 top-K 排序；`context` 追加预算内 neighbor chunk/table row。
-- neighbor 不再跨 section 或跨投影类边界：文本 chunk 只邻接同 `sectionPath` 的文本 chunk；`image` fallback 只邻接同 section 的 image chunk；非 `table_row` 的表格投影只邻接同 section、同类型且同 `tableId` 的投影；`table_row` 继续只邻接同表格相邻行（`relation.kind = "neighbor_table_row"`）。
+- 同 section 内文本 chunk 仍邻接同 `sectionPath` 的文本 chunk；`image` fallback 只邻接同 section 的 image chunk；非 `table_row` 的表格投影只邻接同 section、同类型且同 `tableId` 的投影；`table_row` 继续只邻接同表格相邻行（`relation.kind = "neighbor_table_row"`）。
+- 文本 anchor 还可包含同文档中紧邻的前一个 canonical 文本 chunk（`chunkIndex - 1`），即使该 chunk 属于不同 section，但要求其 trim 后文本长度 ≥ 20 且通过 filters；仍记为 `relation.kind = "neighbor_chunk"`。后续跨 section chunk、短文本以及图片/表格投影不跨 section 扩展。context 预算为最多 14 个 chunks、最多 6 个 neighbor chunks。
 
 ## 7. Schema v4 与升级/回滚
 
