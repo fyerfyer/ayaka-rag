@@ -1,4 +1,9 @@
-import { type ParsedTableGrid, parseHtmlTable, parseMarkdownTable } from "../tables.js";
+import {
+  extractHtmlTableCaption,
+  type ParsedTableGrid,
+  parseHtmlTable,
+  parseMarkdownTable,
+} from "../tables.js";
 import { extractDeepText, isRecord } from "./text.js";
 
 const HTML_SEARCH_KEYS = [
@@ -75,15 +80,17 @@ function collectMarkdownCandidates(
 export function resolveTable(
   primary: Record<string, unknown>,
   aux: Record<string, unknown> | null,
-): { grid: ParsedTableGrid | null; html: string; markdown: string } {
+): { grid: ParsedTableGrid | null; html: string; markdown: string; caption: string } {
   const htmlCandidate = (aux ? findHtmlString(aux) : null) ?? findHtmlString(primary);
   let grid: ParsedTableGrid | null = null;
   let html = "";
+  let caption = "";
   if (htmlCandidate) {
     const parsed = parseHtmlTable(htmlCandidate);
     if (parsed) {
       grid = parsed;
       html = htmlCandidate;
+      caption = extractHtmlTableCaption(htmlCandidate);
     }
   }
 
@@ -99,7 +106,7 @@ export function resolveTable(
   }
 
   if (!grid && markdownGrid) grid = markdownGrid;
-  return { grid, html, markdown };
+  return { grid, html, markdown, caption };
 }
 
 export function gridToText(grid: ParsedTableGrid): string {

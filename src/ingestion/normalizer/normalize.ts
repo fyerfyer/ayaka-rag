@@ -179,8 +179,9 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
       if (type === "table") {
         const auxTable = auxTablesByPage.get(rawPageIndex)?.[rawTableIndex] ?? null;
         rawTableIndex += 1;
-        const { grid, html, markdown } = resolveTable(rawBlock, auxTable);
+        const { grid, html, markdown, caption: htmlCaption } = resolveTable(rawBlock, auxTable);
         const notes = collectTableNotes(rawBlock, auxTable);
+        const captions = uniqueNonEmpty([...notes.captions, htmlCaption]);
         const gridText = grid ? gridToText(grid) : "";
         const fallbackText = grid ? "" : extractBlockBody(rawBlock);
         const text = grid ? gridText : fallbackText;
@@ -196,7 +197,7 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
             documentId: input.documentId,
             pageIndex,
             bbox,
-            caption: notes.captions.join("\n"),
+            caption: captions.join("\n"),
             footnotes: notes.footnotes,
             nRows: grid.nRows,
             nCols: grid.nCols,

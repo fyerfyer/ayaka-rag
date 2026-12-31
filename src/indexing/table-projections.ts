@@ -84,12 +84,53 @@ function compareCells(left: TableCell, right: TableCell): number {
   return 0;
 }
 
+function compareRowCells(left: TableCell, right: TableCell): number {
+  if (left.colIndex !== right.colIndex) return left.colIndex - right.colIndex;
+  if (left.rowIndex !== right.rowIndex) return left.rowIndex - right.rowIndex;
+  if (left.id < right.id) return -1;
+  if (left.id > right.id) return 1;
+  return 0;
+}
+
+function buildRowCoverage(table: Table, cells: TableCell[]): TableCell[][] {
+  const nRows = Math.max(0, table.nRows);
+  const rows: TableCell[][] = Array.from({ length: nRows }, () => []);
+  for (const cell of cells) {
+    const startRow = Math.max(0, cell.rowIndex);
+    const endRow = Math.min(nRows, cell.rowIndex + Math.max(1, cell.rowSpan));
+    for (let rowIndex = startRow; rowIndex < endRow; rowIndex += 1) {
+      rows[rowIndex]?.push(cell);
+    }
+  }
+  return rows.map((row) => {
+    const seen = new Set<string>();
+    return row
+      .filter((cell) => {
+        if (seen.has(cell.id)) return false;
+        seen.add(cell.id);
+        return true;
+      })
+      .sort(compareRowCells);
+  });
+}
+
+function tableHeadingContext(sectionPath: readonly string[], documentTitle: string): string {
+  const titleKey = documentTitle.trim();
+  for (let index = sectionPath.length - 1; index >= 0; index -= 1) {
+    const heading = sectionPath[index]?.trim() ?? "";
+    if (!heading) continue;
+    if (titleKey && heading === titleKey) continue;
+    return heading;
+  }
+  return "";
+}
+
 function colLabel(cell: TableCell): string {
   return cell.colHeaderPath.join(" > ");
 }
 
 function rowLabelFor(table: Table, rowCells: TableCell[]): string {
-  const ordered = [...rowCells].sort(compareCells);
+  const ordered = [...rowCells].sort(compareRowCells);
   const headerLabels = ordered
     .filter(
       (cell) => cell.isHeader && cell.colIndex < table.headerCols && cell.text.trim().length > 0,
@@ -135,6 +176,8 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
     const cells = [...rawCells].sort(compareCells);
     const block = blocksById.get(table.blockId);
     const sectionPath = [...(block?.sectionPath ?? [])];
+    const heading = tableHeadingContext(sectionPath, documentTitle);
+    const coverageRows = buildRowCoverage(table, cells);
     const page = table.pageIndex;
     const base = {
       pageStart: page,
@@ -176,10 +219,9 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
           )
     ).slice(0, 40);
     const rowLabels = uniqueNonEmpty(
-      qualifyingRowIndexes.map((rowIndex) => {
-        const rowCells = dataRows.get(rowIndex) ?? [];
-        return rowLabelFor(table, rowCells);
-      }),
+      qualifyingRowIndexes.map((rowIndex) =>
+        rowLabelFor(table, coverageRows[rowIndex] ?? dataRows.get(rowIndex) ?? []),
+      ),
     ).slice(0, 80);
     if (rowLabels.length === 0) {
       rowLabels.push(
@@ -202,6 +244,7 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
       const rawPieces: string[] = [];
       if (documentTitle) rawPieces.push(documentTitle);
       if (caption.trim()) rawPieces.push(caption);
+      if (heading) rawPieces.push(heading);
       if (columnLabels.length > 0) {
         rawPieces.push(`${labels.columnsLabel}: ${columnLabels.join(" | ")}`);
       }
@@ -227,7 +270,7 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
     }
 
     for (const rowIndex of projectedRowIndexes) {
-      const rowCells = dataRows.get(rowIndex) ?? [];
+      const rowCells = coverageRows[rowIndex] ?? dataRows.get(rowIndex) ?? [];
       const rowLabel = rowLabelFor(table, rowCells);
       const rowDataCells = rowCells.filter((cell) => isQualifyingRowCell(table, cell));
       const rowHeaderColumnCells = rowCells.filter(
@@ -235,6 +278,7 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
       );
       const lineEntries: Array<{ line: string; cell: TableCell | null }> = [];
       if (caption.trim()) lineEntries.push({ line: caption, cell: null });
+      if (heading) lineEntries.push({ line: heading, cell: null });
       if (rowLabel) lineEntries.push({ line: rowLabel, cell: null });
       for (const cell of rowDataCells) {
         lineEntries.push({ line: `${dataCellLabel(cell, labels)}: ${cell.text}`, cell });
@@ -283,6 +327,7 @@ export function buildTableProjectionChunks(input: BuildTableProjectionInput): Ch
             const rawPieces = dedupePreservingRaw([
               documentTitle,
               caption,
+              heading,
               rowLabel,
               columnLabel,
               cell.text,

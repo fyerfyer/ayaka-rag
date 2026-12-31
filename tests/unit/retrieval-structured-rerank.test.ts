@@ -615,6 +615,42 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     }
   });
 
+  it("dedupes table_row heading metadata already present in the rerank candidate content", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-reranktable01", "Meta Doc", {
+        filename: "meta.pdf",
+        sourcePath: "/docs/meta.pdf",
+      });
+      const row = makeChunk(document.id, 0, "Heading Line\nalpha body", {
+        chunkType: "table_row",
+        sectionPath: ["Sec", "Heading Line"],
+        tableId: "t-1",
+        rowIndex: 1,
+        cellIds: ["cell-1"],
+      });
+      const text = makeChunk(document.id, 1, "Heading Line\nbeta body", {
+        sectionPath: ["Sec", "Heading Line"],
+      });
+      await commitDoc(document, [row, text]);
+      server.scoreForText = () => 0.5;
+      const client = makeRerankClient(url, { maxCandidates: 2, maxTextChars: 400 });
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      await pipeline.search("alpha beta gamma delta missing");
+
+      const texts = (server.requests[0]?.body as { texts?: string[] } | undefined)?.texts ?? [];
+      const rowText = texts.find((value) => value.includes("alpha body")) ?? "";
+      const textText = texts.find((value) => value.includes("beta body")) ?? "";
+      expect(rowText.match(/Heading Line/g)).toHaveLength(1);
+      expect(rowText).toBe("Meta Doc\nmeta.pdf\nSec\nHeading Line\nalpha body");
+      expect(textText.match(/Heading Line/g)).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+  });
+
   it("uses the default candidate depth of 64 for retrieval and rerank pools", async () => {
     const server = new FakeRerankServer();
     const { url } = await server.start();
@@ -887,7 +923,7 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     ).rejects.toBeInstanceOf(IndexNotReadyError);
     const indexError = events.find((event) => event.stage === "index_check");
     expect(indexError).toMatchObject({ status: "error", code: "index_stale" });
-    expect(PROJECTION_VERSION).toBe("3");
+    expect(PROJECTION_VERSION).toBe("4");
   });
 
   it("does not measure time when onTrace is absent and emits skipped stages for empty filters", async () => {

@@ -124,9 +124,9 @@ function standardTableInput() {
 
 describe("table projections", () => {
   it("exposes fixed projection configuration and version", () => {
-    expect(PROJECTION_VERSION).toBe("3");
+    expect(PROJECTION_VERSION).toBe("4");
     expect(PROJECTION_CONFIG).toEqual({
-      version: "3",
+      version: "4",
       table: {
         strategy: "schema_row_cell",
         schemaMaxChars: 2400,
@@ -467,6 +467,7 @@ describe("table projections", () => {
     const row = drafts.find((draft) => draft.chunkType === "table_row");
     if (row === undefined) throw new Error("expected row draft");
     expect(row.text.split("\n")).toEqual([
+      "Financial Highlights",
       "Dragon: Brass",
       "Damage Type: Fire",
       "Dragon: Red",
@@ -507,6 +508,212 @@ describe("table projections", () => {
     });
     expect(headerOnly.map((draft) => draft.chunkType)).toEqual(["table_schema"]);
     expect(headerOnly[0]?.text).toContain("Cap");
+  });
+
+  it("propagates rowSpan data labels to continuation table_row projections", () => {
+    const cells: TableCell[] = [
+      makeCell(0, 0, "Category", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+      makeCell(0, 1, "Name", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+      makeCell(0, 2, "Value", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+      makeCell(1, 0, "1.1.1", {
+        rowSpan: 2,
+        isHeader: false,
+        rowHeaderPath: [],
+        colHeaderPath: ["Category"],
+      }),
+      makeCell(1, 1, "Cable Name", {
+        rowSpan: 2,
+        isHeader: false,
+        rowHeaderPath: [],
+        colHeaderPath: ["Name"],
+      }),
+      makeCell(1, 2, "10D", {
+        isHeader: false,
+        rowHeaderPath: [],
+        colHeaderPath: ["Value"],
+      }),
+      makeCell(2, 2, "12.5D", {
+        isHeader: false,
+        rowHeaderPath: [],
+        colHeaderPath: ["Value"],
+      }),
+    ];
+    const snapshot = JSON.parse(JSON.stringify(cells)) as TableCell[];
+    const drafts = buildTableProjectionChunks({
+      documentTitle: "Spec",
+      blocks: [makeTableBlock({ sectionPath: ["Spec", "Section"] })],
+      tables: [
+        makeTable({
+          caption: "",
+          footnotes: [],
+          nRows: 3,
+          nCols: 3,
+          headerRows: 1,
+          headerCols: 0,
+        }),
+      ],
+      cells,
+      config: PROJECTION_CONFIG.table,
+    });
+    const rows = drafts.filter((draft) => draft.chunkType === "table_row");
+    expect(rows.map((draft) => draft.rowIndex)).toEqual([1, 2]);
+    expect(rows[0]?.text.split("\n")).toEqual([
+      "Section",
+      "Category: 1.1.1",
+      "Name: Cable Name",
+      "Value: 10D",
+    ]);
+    expect(rows[1]?.text.split("\n")).toEqual([
+      "Section",
+      "Category: 1.1.1",
+      "Name: Cable Name",
+      "Value: 12.5D",
+    ]);
+    expect(rows[1]?.cellIds).toEqual([
+      `${tableId}-r0001c0000`,
+      `${tableId}-r0001c0001`,
+      `${tableId}-r0002c0002`,
+    ]);
+    expect(cells).toEqual(snapshot);
+
+    const headerCellId = `${tableId}-r0001c0000`;
+    const headerRowSpanCells: TableCell[] = [
+      makeCell(0, 0, "Group", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+      makeCell(0, 1, "Metric", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+      makeCell(0, 2, "Value", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+      makeCell(1, 0, "G1", {
+        rowSpan: 2,
+        isHeader: true,
+        rowHeaderPath: [],
+        colHeaderPath: ["Group"],
+      }),
+      makeCell(1, 1, "A", { isHeader: false, rowHeaderPath: ["G1"], colHeaderPath: ["Metric"] }),
+      makeCell(1, 2, "1", { isHeader: false, rowHeaderPath: ["G1"], colHeaderPath: ["Value"] }),
+      makeCell(2, 1, "B", { isHeader: false, rowHeaderPath: ["G1"], colHeaderPath: ["Metric"] }),
+      makeCell(2, 2, "2", { isHeader: false, rowHeaderPath: ["G1"], colHeaderPath: ["Value"] }),
+    ];
+    const headerRowSpanDrafts = buildTableProjectionChunks({
+      documentTitle: "Spec",
+      blocks: [makeTableBlock({ sectionPath: ["Spec", "Section"] })],
+      tables: [
+        makeTable({
+          caption: "",
+          footnotes: [],
+          nRows: 3,
+          nCols: 3,
+          headerRows: 1,
+          headerCols: 1,
+        }),
+      ],
+      cells: headerRowSpanCells,
+      config: PROJECTION_CONFIG.table,
+    });
+    const headerRowSpanRows = headerRowSpanDrafts.filter(
+      (draft) => draft.chunkType === "table_row",
+    );
+    expect(headerRowSpanRows[1]?.text.split("\n")).toEqual([
+      "Section",
+      "G1",
+      "Metric: B",
+      "Value: 2",
+    ]);
+    expect(headerRowSpanRows[1]?.cellIds).toContain(headerCellId);
+
+    const clamped = buildTableProjectionChunks({
+      documentTitle: "Clamp",
+      blocks: [makeTableBlock({ sectionPath: ["Clamp"] })],
+      tables: [
+        makeTable({
+          caption: "",
+          footnotes: [],
+          nRows: 2,
+          nCols: 2,
+          headerRows: 1,
+          headerCols: 0,
+        }),
+      ],
+      cells: [
+        makeCell(0, 0, "A", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+        makeCell(0, 1, "B", { isHeader: true, rowHeaderPath: [], colHeaderPath: [] }),
+        makeCell(1, 0, "x", {
+          rowSpan: 99,
+          isHeader: false,
+          rowHeaderPath: [],
+          colHeaderPath: ["A"],
+        }),
+        makeCell(1, 1, "y", { isHeader: false, rowHeaderPath: [], colHeaderPath: ["B"] }),
+      ],
+      config: PROJECTION_CONFIG.table,
+    });
+    expect(
+      clamped.filter((draft) => draft.chunkType === "table_row").map((draft) => draft.rowIndex),
+    ).toEqual([1]);
+  });
+
+  it("includes nearest section heading and caption context in schema, row, and fallback cell chunks", () => {
+    const input = standardTableInput();
+    input.blocks = [makeTableBlock()];
+    input.tables = [makeTable({ caption: "Financial summary", footnotes: [] })];
+    const drafts = buildTableProjectionChunks(input);
+    const schema = drafts.find((draft) => draft.chunkType === "table_schema");
+    const row = drafts.find((draft) => draft.chunkType === "table_row");
+    expect(schema?.text).toContain("Quarterly Review | Financial summary | Financial Highlights");
+    expect(row?.text.split("\n").slice(0, 3)).toEqual([
+      "Financial summary",
+      "Financial Highlights",
+      "Revenue",
+    ]);
+
+    const deduped = buildTableProjectionChunks({
+      ...input,
+      blocks: [makeTableBlock({ sectionPath: ["Quarterly Review", "Financial summary"] })],
+      tables: [makeTable({ caption: "Financial summary", footnotes: [] })],
+    });
+    expect(
+      deduped
+        .find((draft) => draft.chunkType === "table_row")
+        ?.text.split("\n")
+        .filter((line) => line === "Financial summary"),
+    ).toHaveLength(1);
+
+    const noCaption = buildTableProjectionChunks({
+      ...input,
+      blocks: [makeTableBlock()],
+      tables: [makeTable({ caption: "", footnotes: [] })],
+    });
+    const noCaptionSchema = noCaption.find((draft) => draft.chunkType === "table_schema");
+    const noCaptionRow = noCaption.find((draft) => draft.chunkType === "table_row");
+    expect(noCaptionSchema?.text).toContain("Quarterly Review | Financial Highlights");
+    expect(noCaptionRow?.text.split("\n")[0]).toBe("Financial Highlights");
+
+    const headingDeduped = buildTableProjectionChunks({
+      ...input,
+      blocks: [makeTableBlock({ sectionPath: ["Quarterly Review"] })],
+      tables: [makeTable({ caption: "Financial summary", footnotes: [] })],
+    });
+    expect(headingDeduped.find((draft) => draft.chunkType === "table_row")?.text).not.toContain(
+      "Quarterly Review\n",
+    );
+
+    const longCell = "x".repeat(400);
+    const overflow = buildTableProjectionChunks({
+      ...input,
+      blocks: [makeTableBlock()],
+      tables: [makeTable({ caption: "Cap", footnotes: [] })],
+      cells: [
+        ...input.cells.filter((cell) => !(cell.rowIndex === 1 && cell.colIndex === 1)),
+        makeCell(1, 1, longCell, {
+          isHeader: false,
+          rowHeaderPath: ["Revenue"],
+          colHeaderPath: ["FY2024"],
+        }),
+      ],
+      config: { ...PROJECTION_CONFIG.table, rowMaxChars: 120, cellMaxChars: 600 },
+    });
+    const cellDraft = overflow.find((draft) => draft.chunkType === "table_cell");
+    expect(cellDraft?.text).toContain("Cap");
+    expect(cellDraft?.text).toContain("Financial Highlights");
+    expect(cellDraft?.text).toContain("Revenue");
   });
 
   it("orchestrates text, table, and final chunk ids/hashes via buildDocumentChunks", () => {

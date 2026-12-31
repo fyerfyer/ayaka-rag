@@ -37,6 +37,9 @@ const NUMERIC_LIKE_RE =
   /^[($¥€£]?[+-]?[<>≤≥~约±]?\d[\d,]*(?:\.\d+)*(?:\s*(?:%|‰|°|℃|\/|~|-|–|—|至|to)\s*[<>≤≥~约±+-]?\d[\d,]*(?:\.\d+)*)*(?:\s*[A-Za-zμµΩ°℃%‰/²³·.]+)?[)]?$/u;
 const CJK_UNIT_NUMERIC_RE =
   /^[¥￥$€£]?[+-]?[<>≤≥~约±]?\d[\d,]*(?:\.\d+)*(?:[ \t]*\p{Script=Han}{1,3}(?:[ \t]*\d[\d,]*(?:\.\d+)?[ \t]*\p{Script=Han}{1,2}){0,3})$/u;
+const SHORT_NUMERIC_LABEL_RE = /^[-–—]?\d[\d,.]*(?:\s*[-–—/]\s*\d[\d,.]*)?$/u;
+const MAX_HEADER_ROWS = 3;
+const HEADER_BODY_NUMERIC_RATIO_MIN = 0.2;
 
 function looksNumericLike(text: string): boolean {
   const trimmed = text.trim();
@@ -55,6 +58,13 @@ function looksLabelLike(text: string): boolean {
   if (looksNumericLike(trimmed)) return false;
   if (!/[\p{L}]/u.test(trimmed)) return false;
   return !/[。；;]$/u.test(trimmed);
+}
+
+function looksHeaderToken(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || trimmed.length > 80) return false;
+  if (looksLabelLike(trimmed) || looksYearLike(trimmed)) return true;
+  return SHORT_NUMERIC_LABEL_RE.test(trimmed);
 }
 
 function buildCoverage(
@@ -182,6 +192,143 @@ function inferHeaderRows(
   return Math.min(headerRows, nRows - 1);
 }
 
+function hasIncompleteHeaderCoverage(
+  coverage: Array<Array<ParsedTableGridCell | null>>,
+  headerRows: number,
+  nCols: number,
+): boolean {
+  for (let col = 0; col < nCols; col += 1) {
+    let hasLabel = false;
+    for (let row = 0; row < headerRows; row += 1) {
+      const cell = coverage[row]?.[col] ?? null;
+      if (cell !== null && cell.text.trim().length > 0) {
+        hasLabel = true;
+        break;
+      }
+    }
+    if (!hasLabel) return true;
+  }
+  return false;
+}
+
+function bodyNumericRatioFrom(
+  coverage: Array<Array<ParsedTableGridCell | null>>,
+  startRow: number,
+  nRows: number,
+): number {
+  const cells: ParsedTableGridCell[] = [];
+  for (let row = startRow; row < nRows; row += 1) {
+    cells.push(...uniqueCoveringCells(coverage[row] ?? []));
+  }
+  return numericRatio(cells);
+}
+
+function headerColumnHasLabel(
+  coverage: Array<Array<ParsedTableGridCell | null>>,
+  headerRows: number,
+  col: number,
+): boolean {
+  for (let row = 0; row < headerRows; row += 1) {
+    const cell = coverage[row]?.[col] ?? null;
+    if (cell !== null && cell.text.trim().length > 0) return true;
+  }
+  return false;
+}
+
+function isNumericLikeHeaderAlias(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    looksNumericLike(trimmed) || looksYearLike(trimmed) || SHORT_NUMERIC_LABEL_RE.test(trimmed)
+  );
+}
+
+function countNonEmptyHeaderCells(
+  coverage: Array<Array<ParsedTableGridCell | null>>,
+  headerRows: number,
+): number {
+  const seen = new Set<ParsedTableGridCell>();
+  let count = 0;
+  for (let row = 0; row < headerRows; row += 1) {
+    for (const cell of uniqueCoveringCells(coverage[row] ?? [])) {
+      if (seen.has(cell)) continue;
+      seen.add(cell);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function firstColumnNumericRatioFrom(
+  coverage: Array<Array<ParsedTableGridCell | null>>,
+  startRow: number,
+  nRows: number,
+): number {
+  let total = 0;
+  let numeric = 0;
+  for (let row = startRow; row < nRows; row += 1) {
+    const cell = coverage[row]?.[0] ?? null;
+    if (cell === null) continue;
+    const text = cell.text.trim();
+    if (!text) continue;
+    total += 1;
+    if (looksNumericLike(text)) numeric += 1;
+  }
+  return total === 0 ? 0 : numeric / total;
+}
+
+function inferAdditionalHeaderRows(
+  coverage: Array<Array<ParsedTableGridCell | null>>,
+  headerRows: number,
+  nRows: number,
+  nCols: number,
+): number {
+  if (headerRows <= 0) return headerRows;
+  const maxHeaderRows = Math.min(MAX_HEADER_ROWS, nRows - 1);
+  let current = headerRows;
+  while (current < maxHeaderRows && hasIncompleteHeaderCoverage(coverage, current, nCols)) {
+    const candidateCells = uniqueCoveringCells(coverage[current] ?? []);
+    if (candidateCells.length === 0) break;
+    if (!candidateCells.every((cell) => looksHeaderToken(cell.text))) break;
+    const filledUncoveredCols = new Set<number>();
+    let numericCollisionWithExistingHeader = false;
+    for (const cell of candidateCells) {
+      for (let col = cell.colIndex; col < cell.colIndex + cell.colSpan; col += 1) {
+        if (col >= nCols) break;
+        if (headerColumnHasLabel(coverage, current, col)) {
+          if (isNumericLikeHeaderAlias(cell.text)) numericCollisionWithExistingHeader = true;
+        } else {
+          filledUncoveredCols.add(col);
+        }
+      }
+    }
+    if (filledUncoveredCols.size === 0) break;
+    // An empty top-left header corner with a row-header first column is a data row,
+    // not a sub-header: only filling column 0 (or only colliding numerically with an
+    // existing header while filling one column) must not extend header rows.
+    if (![...filledUncoveredCols].some((col) => col > 0)) break;
+    if (numericCollisionWithExistingHeader && filledUncoveredCols.size === 1) break;
+    // A single-cell leading header is typically a table title above key-value rows.
+    // Never promote a numeric candidate row below such a title, and when it fills only
+    // one missing column require subsequent rows to look like data in the first column
+    // (e.g. title + column header row + numeric level rows).
+    if (countNonEmptyHeaderCells(coverage, current) === 1) {
+      if (candidateCells.some((cell) => isNumericLikeHeaderAlias(cell.text))) break;
+      if (
+        filledUncoveredCols.size === 1 &&
+        firstColumnNumericRatioFrom(coverage, current + 1, nRows) < HEADER_BODY_NUMERIC_RATIO_MIN
+      ) {
+        break;
+      }
+    }
+    if (current + 1 >= nRows) break;
+    if (bodyNumericRatioFrom(coverage, current + 1, nRows) < HEADER_BODY_NUMERIC_RATIO_MIN) {
+      break;
+    }
+    current += 1;
+  }
+  return current;
+}
+
 function inferHeaderCols(
   coverage: Array<Array<ParsedTableGridCell | null>>,
   headerRows: number,
@@ -288,13 +435,40 @@ function finalizeGrid(cells: ParsedTableGridCell[]): ParsedTableGrid | null {
     headerCols += 1;
   }
 
-  if (!sortedCells.some((cell) => cell.explicitHeader)) {
+  const hadExplicitHeaderCell = sortedCells.some((cell) => cell.explicitHeader);
+  const hasMeaningfulExplicitHeader = sortedCells.some(
+    (cell) => cell.explicitHeader && cell.text.trim().length > 0,
+  );
+
+  // Explicit header markup may contain empty placeholder rows/cells (e.g. generated
+  // from a blank Markdown header row). Ignore empty trailing header rows instead of
+  // turning them into phantom header labels.
+  while (headerRows > 0) {
+    const covering = uniqueCoveringCells(coverage[headerRows - 1] ?? []);
+    if (covering.length > 0) break;
+    headerRows -= 1;
+  }
+
+  if (!hadExplicitHeaderCell) {
     if (headerRows === 0) headerRows = inferHeaderRows(coverage, nRows);
+    headerRows = inferAdditionalHeaderRows(coverage, headerRows, nRows, nCols);
     if (headerCols === 0) headerCols = inferHeaderCols(coverage, headerRows, nRows, nCols);
+  } else if (hasMeaningfulExplicitHeader) {
+    headerRows = inferAdditionalHeaderRows(coverage, headerRows, nRows, nCols);
+    if (headerCols === 0 && hasIncompleteHeaderCoverage(coverage, headerRows, nCols)) {
+      headerCols = inferHeaderCols(coverage, headerRows, nRows, nCols);
+    }
+  } else if (headerRows === 0 && headerCols === 0) {
+    // Empty explicit header markup carries no semantic labels; still allow row-header
+    // inference for key-value tables without inventing a column header row.
+    headerCols = inferHeaderCols(coverage, headerRows, nRows, nCols);
   }
 
   for (const cell of sortedCells) {
-    cell.isHeader = cell.explicitHeader || cell.rowIndex < headerRows || cell.colIndex < headerCols;
+    cell.isHeader =
+      (cell.explicitHeader && cell.text.trim().length > 0) ||
+      cell.rowIndex < headerRows ||
+      cell.colIndex < headerCols;
   }
 
   return {
@@ -305,6 +479,14 @@ function finalizeGrid(cells: ParsedTableGridCell[]): ParsedTableGrid | null {
     headerRows,
     headerCols,
   };
+}
+
+export function extractHtmlTableCaption(html: string): string {
+  if (!/<caption/i.test(html)) return "";
+  const $ = cheerio.load(html);
+  const caption = $("caption").first();
+  if (caption.length === 0) return "";
+  return collapseWhitespace(caption.text());
 }
 
 export function parseHtmlTable(html: string): ParsedTableGrid | null {

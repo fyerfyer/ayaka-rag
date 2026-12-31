@@ -677,6 +677,7 @@ export class RetrievalPipeline {
             maxTextChars: rerankClient.maxTextChars,
             queryHasExactIdentifiers: plan.useExactChannel,
             queryTokens,
+            dedupeMetadataWithContent: candidate.chunkType === "table_row",
           }).text;
         });
         try {

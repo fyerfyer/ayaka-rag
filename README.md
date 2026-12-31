@@ -7,7 +7,7 @@
 - 默认解析器：MinerU HTTP（`MinerUAdapter`）
 - 向量检索：Qdrant dense（`QdrantVectorStore`）
 - 词法检索：SQLite FTS5 word BM25（`better-sqlite3`）
-- 结构化证据：表格原始文本默认投影为 `table_schema/table_row` chunks（结构 header paths；行截断遗漏时才回退 `table_cell`；不做数值/货币/单位/scale 清洗）；图片 caption/description 按 `inline_neighbor` 绑定到同页同 section 文本 chunk 或生成独立 `image` chunk，Citation 可带 media/figure 元数据；图片资产支持 png/jpg/jpeg/webp/bmp（normalizer 识别 `image/bmp`/`image/x-ms-bmp`、`.bmp` 来源与 `BM` magic bytes；自定义 Parser 同名资产确定性重命名为 `-2`/`-3` 不覆盖）；共享单一格式/MIME 表
+- 结构化证据：表格原始文本默认投影为 `table_schema/table_row` chunks（结构 header paths、rowSpan 续行标签与 caption/最近 heading 上下文；行截断遗漏时才回退 `table_cell`；不做数值/货币/单位/scale 清洗）；图片 caption/description 按 `inline_neighbor` 绑定到同页同 section 文本 chunk 或生成独立 `image` chunk，Citation 可带 media/figure 元数据；图片资产支持 png/jpg/jpeg/webp/bmp（normalizer 识别 `image/bmp`/`image/x-ms-bmp`、`.bmp` 来源与 `BM` magic bytes；自定义 Parser 同名资产确定性重命名为 `-2`/`-3` 不覆盖）；共享单一格式/MIME 表
 - 可选 Rerank：TEI-style HTTP `/rerank`；配置 `rerank.endpoint` 后默认启用，可按配置或每查询关闭；默认候选池 64（`maxCandidates` 可配置 1..100）；输入文本按 exact identifier 或正文 lexical coverage 决定是否附带文档 metadata；可选 `rerank.model` 配置后写入请求体；运行期失败经有界重试后抛公开 `RerankError`（fail fast，不静默降级）
 - Embedding：OpenAI-compatible HTTP endpoint（必需，配置完整 `endpoint` URL）；可选 `queryPrefix`/`documentPrefix` 分别用于查询与文档请求（先按 `maxInputChars` 截断原文再拼前缀）；`maxInputChars` 与前缀变化会被 manifest 兼容检查识别为 `index_stale`
 - 输入与 metadata filter：`submitDocuments()` 支持文件/目录路径、带 `metadata` 的路径对象（目录展开 metadata 继承）与内存 `Uint8Array` 字节输入（`{ data, filename, mimeType?, metadata? }`；不提供 URL 下载，宿主自行下载）；`Document.userMetadata` 为扁平 `Record<string, string | number | boolean>`（严格校验）；`SearchFilters.metadata` 在 lexical/exact/dense/neighbor 通道做 AND 精确匹配（宿主可写入 tenant/ACL 等字段，SDK 本身不做授权判断）

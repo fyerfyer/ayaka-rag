@@ -11,6 +11,7 @@ export interface RerankContextInput {
   maxTextChars: number;
   queryHasExactIdentifiers: boolean;
   queryTokens: readonly string[];
+  dedupeMetadataWithContent?: boolean;
 }
 
 export interface RerankContextResult {
@@ -42,18 +43,35 @@ export function buildRerankCandidateText(input: RerankContextInput): RerankConte
       bodyCoverage,
     };
   }
-  const metadataText = normalizeEmbeddingText(
-    [input.documentTitle, input.documentFilename, ...input.sectionPath, input.content]
-      .filter(Boolean)
-      .join("\n"),
+  const contentLines = new Set(
+    normalizeEmbeddingText(input.content)
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0),
   );
+  const filterMetadataParts = (parts: Array<string | undefined>): string[] =>
+    parts
+      .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+      .filter(
+        (part) =>
+          !input.dedupeMetadataWithContent ||
+          !contentLines.has(normalizeEmbeddingText(part).trim()),
+      );
+  const metadataParts = filterMetadataParts([
+    input.documentTitle,
+    input.documentFilename,
+    ...input.sectionPath,
+  ]);
+  const metadataText = normalizeEmbeddingText([...metadataParts, input.content].join("\n"));
   if (metadataText.length <= input.maxTextChars) {
     return { text: metadataText, usedDocumentMetadata, bodyCoverage };
   }
+  const fallbackMetadataParts = filterMetadataParts([input.documentTitle, ...input.sectionPath]);
   return {
-    text: normalizeEmbeddingText(
-      [input.documentTitle, ...input.sectionPath, input.content].filter(Boolean).join("\n"),
-    ).slice(0, input.maxTextChars),
+    text: normalizeEmbeddingText([...fallbackMetadataParts, input.content].join("\n")).slice(
+      0,
+      input.maxTextChars,
+    ),
     usedDocumentMetadata,
     bodyCoverage,
   };

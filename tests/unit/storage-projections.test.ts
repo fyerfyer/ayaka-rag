@@ -202,12 +202,12 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
         }),
       ).toThrow(IndexNotReadyError);
 
-      // A mismatched projection version (including the previous v2) is also stale.
+      // A mismatched projection version (including the previous v3) is also stale.
       const wrongVersion = {
         ...manifest,
         projections: {
           ...PROJECTION_CONFIG,
-          version: "2",
+          version: "3",
         },
       };
       db.prepare("UPDATE index_manifest SET manifest_json = ? WHERE id = 1").run(

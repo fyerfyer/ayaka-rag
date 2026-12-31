@@ -95,6 +95,40 @@ describe("rerank context policy", () => {
     expect(exactQuery.bodyCoverage).toBe(0);
   });
 
+  it("dedupes table metadata lines already present in the content when requested", () => {
+    const input = {
+      documentTitle: "Doc Title",
+      documentFilename: "doc.pdf",
+      sectionPath: ["Section", "Heading"],
+      content: "Heading\nalpha only",
+      maxTextChars: 400,
+      queryHasExactIdentifiers: false,
+      queryTokens: ["alpha", "beta", "gamma"],
+    };
+    const deduped = buildRerankCandidateText({
+      ...input,
+      dedupeMetadataWithContent: true,
+    });
+    expect(deduped.usedDocumentMetadata).toBe(true);
+    expect(deduped.text).toBe("Doc Title\ndoc.pdf\nSection\nHeading\nalpha only");
+    expect(deduped.text.split("Heading")).toHaveLength(2);
+
+    const withoutDedupe = buildRerankCandidateText(input);
+    expect(withoutDedupe.text).toBe("Doc Title\ndoc.pdf\nSection\nHeading\nHeading\nalpha only");
+
+    const fallback = buildRerankCandidateText({
+      documentTitle: "doc.pdf",
+      documentFilename: "doc.pdf",
+      sectionPath: ["Heading", "Section"],
+      content: "Heading\nalpha only",
+      maxTextChars: 18,
+      queryHasExactIdentifiers: false,
+      queryTokens: ["alpha", "missing", "gamma"],
+      dedupeMetadataWithContent: true,
+    });
+    expect(fallback.text).toBe("doc.pdf\nSection\nHe");
+  });
+
   it("falls back to metadata without filename and truncates when over budget", () => {
     const fallbackFull = "Doc Title\nSection\nalpha only";
     const result = buildRerankCandidateText({
@@ -110,6 +144,19 @@ describe("rerank context policy", () => {
     expect(result.text).toBe(fallbackFull.slice(0, 20));
     expect(result.text.length).toBe(20);
     expect(result.text).not.toContain("very-long-filename.pdf");
+
+    const sameTitleFilename = buildRerankCandidateText({
+      documentTitle: "doc.pdf",
+      documentFilename: "doc.pdf",
+      sectionPath: ["Section"],
+      content: "alpha only",
+      maxTextChars: 12,
+      queryHasExactIdentifiers: false,
+      queryTokens: ["alpha", "missing", "gamma", "delta"],
+      dedupeMetadataWithContent: true,
+    });
+    expect(sameTitleFilename.text.startsWith("doc.pdf\nSection".slice(0, 12))).toBe(true);
+    expect(sameTitleFilename.text).toBe("doc.pdf\nSect");
   });
 
   it("keeps metadata verbatim when it fits within budget", () => {
