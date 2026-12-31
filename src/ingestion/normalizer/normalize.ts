@@ -10,7 +10,7 @@ import {
   type Table,
   type TableCell,
 } from "../../models.js";
-import { computeTableCellHeaderPaths } from "../tables.js";
+import { computeTableCellHeaderPaths } from "../tables/index.js";
 import { extractImageAsset } from "./images.js";
 import { gridToText, resolveTable } from "./tables.js";
 import {

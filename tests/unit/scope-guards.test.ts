@@ -151,6 +151,7 @@ describe("scope guards", () => {
       "src/queue/logging.ts",
       "src/ingestion/parsers/mineru.ts",
       "src/ingestion/normalizer.ts",
+      "src/ingestion/tables.ts",
     ]) {
       expect(existsSync(path.join(root, removed)), `${removed} must not exist`).toBe(false);
     }
@@ -162,6 +163,9 @@ describe("scope guards", () => {
       "src/ingestion/embedding-vectors.ts",
       "src/ingestion/parsers/mineru/index.ts",
       "src/ingestion/normalizer/index.ts",
+      "src/ingestion/tables/index.ts",
+      "src/ingestion/tables/header-inference.ts",
+      "src/ingestion/tables/header-paths.ts",
     ]) {
       expect(existsSync(path.join(root, present)), `${present} must exist`).toBe(true);
     }

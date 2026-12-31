@@ -12,7 +12,7 @@ import {
   extractHtmlTableCaption,
   parseHtmlTable,
   parseMarkdownTable,
-} from "../../src/ingestion/tables.js";
+} from "../../src/ingestion/tables/index.js";
 import { makeBlockId, makeFigureId, makeTableCellId, makeTableId } from "../../src/models.js";
 
 const fixtureUrl = (name: string) => new URL(`../fixtures/${name}`, import.meta.url);

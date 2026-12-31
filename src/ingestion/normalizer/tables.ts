@@ -3,7 +3,7 @@ import {
   type ParsedTableGrid,
   parseHtmlTable,
   parseMarkdownTable,
-} from "../tables.js";
+} from "../tables/index.js";
 import { extractDeepText, isRecord } from "./text.js";
 
 const HTML_SEARCH_KEYS = [

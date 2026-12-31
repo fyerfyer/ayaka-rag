@@ -1,45 +1,27 @@
-import * as cheerio from "cheerio";
-import { marked } from "marked";
+import { uniqueCoveringCells } from "./coverage.js";
+import type { ParsedTableGridCell } from "./types.js";
 
-interface ParsedTableGridCell {
-  rowIndex: number;
-  colIndex: number;
-  rowSpan: number;
-  colSpan: number;
-  text: string;
-  isHeader: boolean;
-  explicitHeader: boolean;
-}
-
-export interface ParsedTableGrid {
-  rows: ParsedTableGridCell[][];
-  cells: ParsedTableGridCell[];
-  nRows: number;
-  nCols: number;
-  headerRows: number;
-  headerCols: number;
-}
-
-function collapseWhitespace(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
-}
-
-function parseSpan(value: string | undefined): number {
-  const parsed = Number.parseInt(value ?? "", 10);
-  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+export const HEADER_INFERENCE_POLICY = {
+  maxHeaderRows: 3,
+  maxHeaderLabelChars: 80,
+  shortLabelMaxChars: 24,
+  bodyNumericRatioMin: 0.2,
+  firstRowNumericRatioMax: 0.25,
+  firstRowLabelRatioMin: 0.8,
+  subheaderLabelRatioMin: 0.8,
+  subheaderYearNumericRatioMin: 0.25,
+  headerColumnLabelRatioMin: 0.8,
+  headerColumnNumericRatioMax: 0.2,
+  headerColumnBodyNumericRatioMin: 0.25,
+  headerColumnLengthRatioMin: 1.2,
+  firstRowLengthRatioMin: 1.5,
+} as const;
 
 const NUMERIC_LIKE_RE =
   /^[($¥€£]?[+-]?[<>≤≥~约±]?\d[\d,]*(?:\.\d+)*(?:\s*(?:%|‰|°|℃|\/|~|-|–|—|至|to)\s*[<>≤≥~约±+-]?\d[\d,]*(?:\.\d+)*)*(?:\s*[A-Za-zμµΩ°℃%‰/²³·.]+)?[)]?$/u;
 const CJK_UNIT_NUMERIC_RE =
   /^[¥￥$€£]?[+-]?[<>≤≥~约±]?\d[\d,]*(?:\.\d+)*(?:[ \t]*\p{Script=Han}{1,3}(?:[ \t]*\d[\d,]*(?:\.\d+)?[ \t]*\p{Script=Han}{1,2}){0,3})$/u;
 const SHORT_NUMERIC_LABEL_RE = /^[-–—]?\d[\d,.]*(?:\s*[-–—/]\s*\d[\d,.]*)?$/u;
-const MAX_HEADER_ROWS = 3;
-const HEADER_BODY_NUMERIC_RATIO_MIN = 0.2;
 
 function looksNumericLike(text: string): boolean {
   const trimmed = text.trim();
@@ -54,7 +36,9 @@ function looksYearLike(text: string): boolean {
 
 function looksLabelLike(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.length === 0 || trimmed.length > 80) return false;
+  if (trimmed.length === 0 || trimmed.length > HEADER_INFERENCE_POLICY.maxHeaderLabelChars) {
+    return false;
+  }
   if (looksNumericLike(trimmed)) return false;
   if (!/[\p{L}]/u.test(trimmed)) return false;
   return !/[。；;]$/u.test(trimmed);
@@ -62,42 +46,11 @@ function looksLabelLike(text: string): boolean {
 
 function looksHeaderToken(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.length === 0 || trimmed.length > 80) return false;
+  if (trimmed.length === 0 || trimmed.length > HEADER_INFERENCE_POLICY.maxHeaderLabelChars) {
+    return false;
+  }
   if (looksLabelLike(trimmed) || looksYearLike(trimmed)) return true;
   return SHORT_NUMERIC_LABEL_RE.test(trimmed);
-}
-
-function buildCoverage(
-  cells: readonly ParsedTableGridCell[],
-  nRows: number,
-  nCols: number,
-): Array<Array<ParsedTableGridCell | null>> {
-  const coverage: Array<Array<ParsedTableGridCell | null>> = Array.from({ length: nRows }, () =>
-    Array.from({ length: nCols }, () => null),
-  );
-  for (const cell of cells) {
-    for (let r = cell.rowIndex; r < cell.rowIndex + cell.rowSpan; r += 1) {
-      const coverageRow = coverage[r];
-      if (!coverageRow) continue;
-      for (let c = cell.colIndex; c < cell.colIndex + cell.colSpan; c += 1) {
-        if (c < nCols) coverageRow[c] = cell;
-      }
-    }
-  }
-  return coverage;
-}
-
-function uniqueCoveringCells(
-  coverageRow: Array<ParsedTableGridCell | null>,
-): ParsedTableGridCell[] {
-  const seen = new Set<ParsedTableGridCell>();
-  const result: ParsedTableGridCell[] = [];
-  for (const cell of coverageRow) {
-    if (cell === null || seen.has(cell) || cell.text.trim().length === 0) continue;
-    seen.add(cell);
-    result.push(cell);
-  }
-  return result;
 }
 
 function numericRatio(cells: readonly ParsedTableGridCell[]): number {
@@ -114,7 +67,7 @@ function inferHeaderRows(
   coverage: Array<Array<ParsedTableGridCell | null>>,
   nRows: number,
 ): number {
-  const maxHeaderRows = Math.min(3, nRows - 1);
+  const maxHeaderRows = Math.min(HEADER_INFERENCE_POLICY.maxHeaderRows, nRows - 1);
   if (maxHeaderRows <= 0) return 0;
   let headerRows = 0;
   let firstMergedRowCellCount = 0;
@@ -142,7 +95,8 @@ function inferHeaderRows(
       (cell) => looksLabelLike(cell.text) || looksYearLike(cell.text),
     );
     const firstRowLooksHeader =
-      (firstNumericRatio <= 0.25 && firstLabelLike >= 0.8) ||
+      (firstNumericRatio <= HEADER_INFERENCE_POLICY.firstRowNumericRatioMax &&
+        firstLabelLike >= HEADER_INFERENCE_POLICY.firstRowLabelRatioMin) ||
       (hasLabelCell && numericCellsAreYears);
     if (!firstRowLooksHeader) return 0;
 
@@ -154,11 +108,14 @@ function inferHeaderRows(
     const bodyNumericRatio = numericRatio(bodyCells);
     const firstAvgLen = averageTextLength(firstCells);
     const bodyAvgLen = averageTextLength(bodyCells);
-    const allShortLabels = firstCells.every((cell) => cell.text.trim().length <= 24);
+    const allShortLabels = firstCells.every(
+      (cell) => cell.text.trim().length <= HEADER_INFERENCE_POLICY.shortLabelMaxChars,
+    );
     if (
-      bodyNumericRatio >= 0.2 ||
+      bodyNumericRatio >= HEADER_INFERENCE_POLICY.bodyNumericRatioMin ||
       allShortLabels ||
-      (firstAvgLen <= 24 && bodyAvgLen >= firstAvgLen * 1.5)
+      (firstAvgLen <= HEADER_INFERENCE_POLICY.shortLabelMaxChars &&
+        bodyAvgLen >= firstAvgLen * HEADER_INFERENCE_POLICY.firstRowLengthRatioMin)
     ) {
       return 1;
     }
@@ -183,8 +140,11 @@ function inferHeaderRows(
     const remainingNumericRatio = numericRatio(remainingCells);
     if (
       nextHeaderLike &&
-      ((nextLabelLike >= 0.8 && remainingNumericRatio >= 0.2) ||
-        (nextHasYear && firstMergedRowCellCount > 1 && remainingNumericRatio >= 0.25))
+      ((nextLabelLike >= HEADER_INFERENCE_POLICY.subheaderLabelRatioMin &&
+        remainingNumericRatio >= HEADER_INFERENCE_POLICY.bodyNumericRatioMin) ||
+        (nextHasYear &&
+          firstMergedRowCellCount > 1 &&
+          remainingNumericRatio >= HEADER_INFERENCE_POLICY.subheaderYearNumericRatioMin))
     ) {
       headerRows += 1;
     }
@@ -283,7 +243,7 @@ function inferAdditionalHeaderRows(
   nCols: number,
 ): number {
   if (headerRows <= 0) return headerRows;
-  const maxHeaderRows = Math.min(MAX_HEADER_ROWS, nRows - 1);
+  const maxHeaderRows = Math.min(HEADER_INFERENCE_POLICY.maxHeaderRows, nRows - 1);
   let current = headerRows;
   while (current < maxHeaderRows && hasIncompleteHeaderCoverage(coverage, current, nCols)) {
     const candidateCells = uniqueCoveringCells(coverage[current] ?? []);
@@ -315,13 +275,17 @@ function inferAdditionalHeaderRows(
       if (candidateCells.some((cell) => isNumericLikeHeaderAlias(cell.text))) break;
       if (
         filledUncoveredCols.size === 1 &&
-        firstColumnNumericRatioFrom(coverage, current + 1, nRows) < HEADER_BODY_NUMERIC_RATIO_MIN
+        firstColumnNumericRatioFrom(coverage, current + 1, nRows) <
+          HEADER_INFERENCE_POLICY.bodyNumericRatioMin
       ) {
         break;
       }
     }
     if (current + 1 >= nRows) break;
-    if (bodyNumericRatioFrom(coverage, current + 1, nRows) < HEADER_BODY_NUMERIC_RATIO_MIN) {
+    if (
+      bodyNumericRatioFrom(coverage, current + 1, nRows) <
+      HEADER_INFERENCE_POLICY.bodyNumericRatioMin
+    ) {
       break;
     }
     current += 1;
@@ -374,71 +338,40 @@ function inferHeaderCols(
   const labelRatio = col0LabelCount / col0Count;
   const col0NumericRatio = col0NumericCount / col0Count;
   const restNumericRatio = restNumericCount / restCount;
-  if (labelRatio < 0.8 || col0NumericRatio > 0.2) return 0;
+  if (
+    labelRatio < HEADER_INFERENCE_POLICY.headerColumnLabelRatioMin ||
+    col0NumericRatio > HEADER_INFERENCE_POLICY.headerColumnNumericRatioMax
+  ) {
+    return 0;
+  }
   const col0Avg = col0LengthSum / col0Count;
   const restAvg = restLengthSum / restCount;
-  if (restNumericRatio >= 0.25 || (col0Avg <= 24 && restAvg >= col0Avg * 1.2)) return 1;
+  if (
+    restNumericRatio >= HEADER_INFERENCE_POLICY.headerColumnBodyNumericRatioMin ||
+    (col0Avg <= HEADER_INFERENCE_POLICY.shortLabelMaxChars &&
+      restAvg >= col0Avg * HEADER_INFERENCE_POLICY.headerColumnLengthRatioMin)
+  ) {
+    return 1;
+  }
   return 0;
 }
 
-function finalizeGrid(cells: ParsedTableGridCell[]): ParsedTableGrid | null {
-  if (cells.length === 0) return null;
+export interface HeaderInferenceInput {
+  coverage: Array<Array<ParsedTableGridCell | null>>;
+  nRows: number;
+  nCols: number;
+  headerRows: number;
+  headerCols: number;
+  hadExplicitHeaderCell: boolean;
+  hasMeaningfulExplicitHeader: boolean;
+}
 
-  let nRows = 0;
-  let nCols = 0;
-  for (const cell of cells) {
-    nRows = Math.max(nRows, cell.rowIndex + cell.rowSpan);
-    nCols = Math.max(nCols, cell.colIndex + cell.colSpan);
-  }
-  if (nRows <= 0 || nCols <= 0) return null;
-
-  const rows: ParsedTableGridCell[][] = Array.from({ length: nRows }, () => []);
-  for (const cell of cells) {
-    rows[cell.rowIndex]?.push(cell);
-  }
-  for (const row of rows) {
-    row.sort((a, b) => a.colIndex - b.colIndex);
-  }
-
-  const sortedCells = [...cells].sort((a, b) => a.rowIndex - b.rowIndex || a.colIndex - b.colIndex);
-  const coverage = buildCoverage(sortedCells, nRows, nCols);
-  const headerAt: boolean[][] = Array.from({ length: nRows }, () =>
-    Array.from({ length: nCols }, () => false),
-  );
-  for (const cell of sortedCells) {
-    for (let r = cell.rowIndex; r < cell.rowIndex + cell.rowSpan; r += 1) {
-      const headerRow = headerAt[r];
-      if (!headerRow) continue;
-      for (let c = cell.colIndex; c < cell.colIndex + cell.colSpan; c += 1) {
-        if (c < nCols) headerRow[c] = cell.explicitHeader;
-      }
-    }
-  }
-
-  let headerRows = 0;
-  for (let r = 0; r < nRows; r += 1) {
-    const headerRow = headerAt[r];
-    if (!headerRow?.every(Boolean)) break;
-    headerRows += 1;
-  }
-
-  let headerCols = 0;
-  for (let c = 0; c < nCols; c += 1) {
-    let allHeader = true;
-    for (let r = 0; r < nRows; r += 1) {
-      if (headerAt[r]?.[c] !== true) {
-        allHeader = false;
-        break;
-      }
-    }
-    if (!allHeader) break;
-    headerCols += 1;
-  }
-
-  const hadExplicitHeaderCell = sortedCells.some((cell) => cell.explicitHeader);
-  const hasMeaningfulExplicitHeader = sortedCells.some(
-    (cell) => cell.explicitHeader && cell.text.trim().length > 0,
-  );
+export function applyHeaderInference(input: HeaderInferenceInput): {
+  headerRows: number;
+  headerCols: number;
+} {
+  const { coverage, nRows, nCols, hadExplicitHeaderCell, hasMeaningfulExplicitHeader } = input;
+  let { headerRows, headerCols } = input;
 
   // Explicit header markup may contain empty placeholder rows/cells (e.g. generated
   // from a blank Markdown header row). Ignore empty trailing header rows instead of
@@ -463,217 +396,5 @@ function finalizeGrid(cells: ParsedTableGridCell[]): ParsedTableGrid | null {
     // inference for key-value tables without inventing a column header row.
     headerCols = inferHeaderCols(coverage, headerRows, nRows, nCols);
   }
-
-  for (const cell of sortedCells) {
-    cell.isHeader =
-      (cell.explicitHeader && cell.text.trim().length > 0) ||
-      cell.rowIndex < headerRows ||
-      cell.colIndex < headerCols;
-  }
-
-  return {
-    rows,
-    cells: sortedCells,
-    nRows,
-    nCols,
-    headerRows,
-    headerCols,
-  };
-}
-
-export function extractHtmlTableCaption(html: string): string {
-  if (!/<caption/i.test(html)) return "";
-  const $ = cheerio.load(html);
-  const caption = $("caption").first();
-  if (caption.length === 0) return "";
-  return collapseWhitespace(caption.text());
-}
-
-export function parseHtmlTable(html: string): ParsedTableGrid | null {
-  const $ = cheerio.load(html);
-  const cells: ParsedTableGridCell[] = [];
-  const occupied = new Set<string>();
-  let rowIndex = 0;
-
-  for (const tr of $("tr").toArray()) {
-    const cellElements = $(tr).children("th, td").toArray();
-    if (cellElements.length === 0) continue;
-
-    let colCursor = 0;
-
-    for (const cellElement of cellElements) {
-      while (occupied.has(`${rowIndex}:${colCursor}`)) colCursor += 1;
-
-      const $cell = $(cellElement);
-      const explicitHeader =
-        $cell.is("th") || $cell.closest("thead").length > 0 || $cell.attr("scope") !== undefined;
-      const rowSpan = parseSpan($cell.attr("rowspan"));
-      const colSpan = parseSpan($cell.attr("colspan"));
-      const text = collapseWhitespace($cell.text());
-
-      const cell: ParsedTableGridCell = {
-        rowIndex,
-        colIndex: colCursor,
-        rowSpan,
-        colSpan,
-        text,
-        isHeader: explicitHeader,
-        explicitHeader,
-      };
-      cells.push(cell);
-
-      for (let r = rowIndex; r < rowIndex + rowSpan; r += 1) {
-        for (let c = colCursor; c < colCursor + colSpan; c += 1) {
-          occupied.add(`${r}:${c}`);
-        }
-      }
-      colCursor += colSpan;
-    }
-
-    rowIndex += 1;
-  }
-
-  return finalizeGrid(cells);
-}
-
-interface MarkdownTableTokenLike {
-  type: "table";
-  header: unknown[];
-  rows: unknown[][];
-}
-
-function isMarkdownTableToken(value: unknown): value is MarkdownTableTokenLike {
-  return (
-    isRecord(value) &&
-    value.type === "table" &&
-    Array.isArray(value.header) &&
-    Array.isArray(value.rows)
-  );
-}
-
-function findTableToken(tokens: unknown[]): MarkdownTableTokenLike | null {
-  for (const token of tokens) {
-    if (isMarkdownTableToken(token)) return token;
-  }
-  for (const token of tokens) {
-    if (!isRecord(token)) continue;
-    const nested = token.tokens;
-    if (Array.isArray(nested)) {
-      const found = findTableToken(nested);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-function markdownCellText(cell: unknown): string {
-  if (typeof cell === "string") return collapseWhitespace(cell);
-  if (typeof cell === "number") return String(cell);
-  if (isRecord(cell)) {
-    if (typeof cell.text === "string") return collapseWhitespace(cell.text);
-    if (Array.isArray(cell.tokens)) {
-      const parts: string[] = [];
-      for (const token of cell.tokens) {
-        if (isRecord(token) && typeof token.text === "string") parts.push(token.text);
-        else if (isRecord(token) && typeof token.raw === "string") parts.push(token.raw);
-      }
-      if (parts.length > 0) return collapseWhitespace(parts.join(""));
-    }
-    if (typeof cell.raw === "string") return collapseWhitespace(cell.raw);
-  }
-  return "";
-}
-
-export interface TableCellHeaderPaths {
-  rowIndex: number;
-  colIndex: number;
-  isHeader: boolean;
-  rowHeaderPath: string[];
-  colHeaderPath: string[];
-}
-
-function appendUniquePath(
-  path: string[],
-  seen: Set<string>,
-  covering: ParsedTableGridCell,
-  cell: ParsedTableGridCell,
-): void {
-  if (covering === cell) return;
-  const trimmed = covering.text.trim();
-  if (!trimmed || seen.has(trimmed)) return;
-  seen.add(trimmed);
-  path.push(trimmed);
-}
-
-export function computeTableCellHeaderPaths(grid: ParsedTableGrid): TableCellHeaderPaths[] {
-  const coverage: Array<Array<ParsedTableGridCell | null>> = Array.from(
-    { length: grid.nRows },
-    () => Array.from({ length: grid.nCols }, () => null),
-  );
-  for (const cell of grid.cells) {
-    for (let r = cell.rowIndex; r < cell.rowIndex + cell.rowSpan; r += 1) {
-      const coverageRow = coverage[r];
-      if (!coverageRow) continue;
-      for (let c = cell.colIndex; c < cell.colIndex + cell.colSpan; c += 1) {
-        if (c < grid.nCols) coverageRow[c] = cell;
-      }
-    }
-  }
-
-  return grid.cells.map((cell) => {
-    const colHeaderPath: string[] = [];
-    const seenCol = new Set<string>();
-    for (let r = 0; r < grid.headerRows; r += 1) {
-      const covering = coverage[r]?.[cell.colIndex] ?? null;
-      if (covering === null) continue;
-      appendUniquePath(colHeaderPath, seenCol, covering, cell);
-    }
-    const rowHeaderPath: string[] = [];
-    const seenRow = new Set<string>();
-    for (let c = 0; c < grid.headerCols; c += 1) {
-      const covering = coverage[cell.rowIndex]?.[c] ?? null;
-      if (covering === null) continue;
-      appendUniquePath(rowHeaderPath, seenRow, covering, cell);
-    }
-    return {
-      rowIndex: cell.rowIndex,
-      colIndex: cell.colIndex,
-      isHeader: cell.isHeader || cell.rowIndex < grid.headerRows || cell.colIndex < grid.headerCols,
-      rowHeaderPath,
-      colHeaderPath,
-    };
-  });
-}
-
-export function parseMarkdownTable(markdown: string): ParsedTableGrid | null {
-  const tokens: unknown[] = marked.lexer(markdown);
-  const table = findTableToken(tokens);
-  if (!table) return null;
-
-  const cells: ParsedTableGridCell[] = [];
-  let rowIndex = 0;
-
-  const pushRow = (rawCells: unknown[], isHeader: boolean) => {
-    for (let colIndex = 0; colIndex < rawCells.length; colIndex += 1) {
-      cells.push({
-        rowIndex,
-        colIndex,
-        rowSpan: 1,
-        colSpan: 1,
-        text: markdownCellText(rawCells[colIndex]),
-        isHeader,
-        explicitHeader: isHeader,
-      });
-    }
-    rowIndex += 1;
-  };
-
-  if (table.header.length > 0) {
-    pushRow(table.header, true);
-  }
-  for (const row of table.rows) {
-    pushRow(row, false);
-  }
-
-  return finalizeGrid(cells);
+  return { headerRows, headerCols };
 }
