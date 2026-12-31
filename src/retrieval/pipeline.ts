@@ -13,6 +13,7 @@ import {
   CONTRACT_VERSION,
   type Document,
   type IndexManifest,
+  type RetrievedChunk,
   type SearchOptions,
   type SearchResult,
   type SearchTraceEvent,
@@ -24,10 +25,11 @@ import type { LanguageResource } from "../resources.js";
 import type { EvidenceStore } from "../storage/evidence-store.js";
 import { compactStructuredIdentifier } from "../text/identifiers.js";
 import { prepareLexicalQuery } from "../text/lexical-tokens.js";
-import { normalizeEmbeddingText } from "../text/normalize.js";
+import { normalizeEmbeddingText, normalizeSearchText } from "../text/normalize.js";
 import { buildContext } from "./context.js";
 import { materializeRetrievedChunks, relationFromChunk, toEvidenceItem } from "./evidence.js";
 import { type RankedItem, reciprocalRankFusion } from "./fusion.js";
+import { selectTopHits } from "./hit-selection.js";
 import { IndexReadinessGuard } from "./index-check.js";
 import { collectNeighbors } from "./neighbors.js";
 import type { RerankClient } from "./rerank.js";
@@ -343,11 +345,40 @@ export class RetrievalPipeline {
 
     const contextStart = startTrace();
     try {
-      const ranked = orderedCandidates.map((candidate, index) => ({
+      const tableGroupKeys = new Map<string, string>();
+      const tableRowGroupKey = (candidate: RetrievedChunk): string | null => {
+        if (candidate.chunkType !== "table_row") return null;
+        const tableId = candidate.tableId;
+        if (typeof tableId !== "string" || tableId.length === 0) return null;
+        const cached = tableGroupKeys.get(tableId);
+        if (cached !== undefined) return cached;
+        const table = this.options.store.getTable(tableId);
+        const caption = normalizeSearchText(table?.caption ?? "");
+        const section = normalizeSearchText(candidate.sectionPath.at(-1) ?? "");
+        const headerCells = this.options.store
+          .getTableCells(tableId)
+          .filter((cell) => cell.isHeader)
+          .map((cell) => normalizeSearchText(cell.text))
+          .filter((text) => text.length > 0);
+        const headers = [...new Set(headerCells)].sort().join("|");
+        const shape =
+          table === null ? "" : `${table.headerRows}:${table.headerCols}:${table.nCols}`;
+        const key =
+          caption && headers
+            ? `caption:${caption}|section:${section}|shape:${shape}|headers:${headers}`
+            : `table:${tableId}`;
+        tableGroupKeys.set(tableId, key);
+        return key;
+      };
+      const ranked = selectTopHits(orderedCandidates, {
+        topK,
+        maxTableRowsPerTable: RETRIEVAL_POLICY.maxTableRowsPerTableInHits,
+        tableRowGroupKey,
+      }).map((candidate, index) => ({
         ...candidate,
         rank: index + 1,
       }));
-      const hitsRetrieved = ranked.slice(0, topK);
+      const hitsRetrieved = ranked;
       const baseContext = buildContext(hitsRetrieved, {
         maxChunks: RETRIEVAL_POLICY.contextMaxChunks,
         maxChars: maxContextChars,

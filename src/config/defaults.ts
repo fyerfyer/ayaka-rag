@@ -98,6 +98,8 @@ export const RETRIEVAL_POLICY = {
   neighborPerAnchor: 2,
   neighborTotal: 6,
   sectionBoundaryMinChars: 20,
+  maxTableRowsPerTableInHits: 2,
+  smallTableMaxRows: 16,
 } as const;
 
 export const RERANK_HTTP_POLICY = {

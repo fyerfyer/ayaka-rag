@@ -16,6 +16,16 @@ function isTableProjectionType(chunkType: string): boolean {
   return chunkType === "table_schema" || chunkType === "table_row" || chunkType === "table_cell";
 }
 
+function neighborContentKey(chunk: { chunkType: string; text: string }): string | null {
+  if (chunk.chunkType !== "text" && chunk.chunkType !== "image") return null;
+  const key = chunk.text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+  return key.length === 0 ? null : `${chunk.chunkType}:${key}`;
+}
+
 function neighborMatchesAnchor(anchor: RetrievedChunk, neighbor: Chunk): boolean {
   if (!sameSectionPath(anchor.sectionPath, neighbor.sectionPath)) {
     if (anchor.chunkType !== "text" || neighbor.chunkType !== "text") return false;
@@ -47,44 +57,88 @@ export interface CollectNeighborsInput {
   metadataDocumentIds?: ReadonlySet<string>;
 }
 
+interface AnchorNeighborPlan {
+  anchor: RetrievedChunk;
+  adjacent: Chunk[];
+  kind: EvidenceRelation["kind"];
+  perAnchorLimit: number;
+  smallTableExpansion: boolean;
+}
+
+function buildAnchorPlan(anchor: RetrievedChunk, store: EvidenceStore): AnchorNeighborPlan {
+  const chunkIndex = anchor.metadata.chunkIndex;
+  const tableId = anchor.tableId ?? null;
+  const rowIndex = anchor.rowIndex ?? null;
+  if (anchor.chunkType === "table_row") {
+    if (typeof tableId === "string" && tableId.length > 0 && typeof rowIndex === "number") {
+      const table = store.getTable(tableId);
+      const dataRowCount =
+        table === null ? Number.POSITIVE_INFINITY : Math.max(0, table.nRows - table.headerRows);
+      const smallTable = dataRowCount <= RETRIEVAL_POLICY.smallTableMaxRows;
+      const window = smallTable
+        ? RETRIEVAL_POLICY.smallTableMaxRows
+        : RETRIEVAL_POLICY.neighborWindow;
+      return {
+        anchor,
+        adjacent: store.getTableRowChunks(tableId, rowIndex, window),
+        kind: "neighbor_table_row",
+        perAnchorLimit: smallTable
+          ? RETRIEVAL_POLICY.smallTableMaxRows
+          : RETRIEVAL_POLICY.neighborPerAnchor,
+        smallTableExpansion: smallTable,
+      };
+    }
+    return {
+      anchor,
+      adjacent: [],
+      kind: "neighbor_chunk",
+      perAnchorLimit: RETRIEVAL_POLICY.neighborPerAnchor,
+      smallTableExpansion: false,
+    };
+  }
+  return {
+    anchor,
+    adjacent: store
+      .getAdjacentChunks(anchor.documentId, chunkIndex, RETRIEVAL_POLICY.neighborWindow)
+      .filter((chunk) => neighborMatchesAnchor(anchor, chunk)),
+    kind: "neighbor_chunk",
+    perAnchorLimit: RETRIEVAL_POLICY.neighborPerAnchor,
+    smallTableExpansion: false,
+  };
+}
+
 export function collectNeighbors(input: CollectNeighborsInput): RetrievedChunk[] {
   const { anchors, store, filters, excludedIds, metadataDocumentIds } = input;
   if (anchors.length === 0) return [];
   const neighbors: RetrievedChunk[] = [];
   const seen = new Set(excludedIds);
-  let total = 0;
+  const seenContent = new Set<string>();
   for (const anchor of anchors) {
-    if (total >= RETRIEVAL_POLICY.neighborTotal) break;
-    const chunkIndex = anchor.metadata.chunkIndex;
-    const tableId = anchor.tableId ?? null;
-    const rowIndex = anchor.rowIndex ?? null;
-    let adjacent: Chunk[];
-    let kind: EvidenceRelation["kind"];
-    if (anchor.chunkType === "table_row") {
-      if (typeof tableId === "string" && tableId.length > 0 && typeof rowIndex === "number") {
-        adjacent = store.getTableRowChunks(tableId, rowIndex, RETRIEVAL_POLICY.neighborWindow);
-        kind = "neighbor_table_row";
-      } else {
-        adjacent = [];
-        kind = "neighbor_chunk";
-      }
-    } else {
-      adjacent = store
-        .getAdjacentChunks(anchor.documentId, chunkIndex, RETRIEVAL_POLICY.neighborWindow)
-        .filter((chunk) => neighborMatchesAnchor(anchor, chunk));
-      kind = "neighbor_chunk";
-    }
-    let perAnchor = 0;
-    for (const chunk of adjacent) {
-      if (
-        total >= RETRIEVAL_POLICY.neighborTotal ||
-        perAnchor >= RETRIEVAL_POLICY.neighborPerAnchor
-      )
-        break;
+    const anchorKey = neighborContentKey(anchor);
+    if (anchorKey !== null) seenContent.add(anchorKey);
+  }
+  let total = 0;
+  const plans = anchors.map((anchor) => buildAnchorPlan(anchor, store));
+  const states = plans.map((plan) => ({ plan, cursor: 0, added: 0 }));
+
+  const addNeighbors = (state: (typeof states)[number], maxAdded: number): void => {
+    const { plan } = state;
+    while (
+      total < RETRIEVAL_POLICY.neighborTotal &&
+      state.added < maxAdded &&
+      state.cursor < plan.adjacent.length
+    ) {
+      const chunk = plan.adjacent[state.cursor];
+      state.cursor += 1;
+      if (chunk === undefined) continue;
       if (seen.has(chunk.id)) continue;
       if (!matchesChunkFilters(chunk, filters, metadataDocumentIds)) continue;
       if (chunk.text.trim().length === 0) continue;
+      const contentKey = neighborContentKey(chunk);
+      if (contentKey !== null && seenContent.has(contentKey)) continue;
       seen.add(chunk.id);
+      if (contentKey !== null) seenContent.add(contentKey);
+      const anchor = plan.anchor;
       neighbors.push({
         rank: anchor.rank,
         chunkId: chunk.id,
@@ -106,14 +160,29 @@ export function collectNeighbors(input: CollectNeighborsInput): RetrievedChunk[]
           ...chunk.metadata,
           chunkIndex: chunk.chunkIndex,
           expansion: "neighbor",
-          neighborKind: kind,
+          neighborKind: plan.kind,
           anchorChunkId: anchor.chunkId,
           anchorRank: anchor.rank,
         },
       });
-      perAnchor += 1;
+      state.added += 1;
       total += 1;
     }
+  };
+
+  for (const state of states) {
+    if (total >= RETRIEVAL_POLICY.neighborTotal) break;
+    addNeighbors(
+      state,
+      state.plan.smallTableExpansion
+        ? state.plan.perAnchorLimit
+        : Math.min(1, state.plan.perAnchorLimit),
+    );
   }
+  for (const state of states) {
+    if (total >= RETRIEVAL_POLICY.neighborTotal) break;
+    if (!state.plan.smallTableExpansion) addNeighbors(state, state.plan.perAnchorLimit);
+  }
+  neighbors.sort((left, right) => left.rank - right.rank);
   return neighbors;
 }

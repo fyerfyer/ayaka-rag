@@ -18,6 +18,8 @@ import {
   makeChunkContentHash,
   makeChunkId,
   sha256Hex,
+  type Table,
+  type TableCell,
 } from "../../src/models.js";
 import { RetrievalPipeline, type RetrievalPipelineOptions } from "../../src/retrieval/pipeline.js";
 import { RerankClient } from "../../src/retrieval/rerank.js";
@@ -106,7 +108,12 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     if (db.open) db.close();
   });
 
-  async function commitDoc(document: Document, chunks: Chunk[]): Promise<void> {
+  async function commitDoc(
+    document: Document,
+    chunks: Chunk[],
+    tables: Table[] = [],
+    cells: TableCell[] = [],
+  ): Promise<void> {
     const vectors = await embedder.embed(chunks.map((chunk) => chunk.embeddingText));
     const records = buildVectorRecords(document.id, chunks, vectors);
     if (records.length > 0) await vectorStore.upsert(records);
@@ -114,8 +121,8 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       document,
       pages: [],
       blocks: [],
-      tables: [],
-      cells: [],
+      tables,
+      cells,
       chunks,
       chunking: { strategy: "section_max", maxChars: 1800, maxEmbeddingChars: 12000 },
       chunkingHash: getChunkingHash(),
@@ -123,6 +130,26 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
       projections: PROJECTION_CONFIG,
     });
+  }
+
+  function makeHeaderCells(tableId: string, documentId: string, labels: string[]): TableCell[] {
+    return labels.map((text, colIndex) => ({
+      id: `${tableId}-h-${colIndex}`,
+      tableId,
+      documentId,
+      rowIndex: 0,
+      colIndex,
+      rowSpan: 1,
+      colSpan: 1,
+      text,
+      isHeader: true,
+      rowHeaderPath: [],
+      colHeaderPath: [],
+      normalizedText: "",
+      numberValue: null,
+      unit: "",
+      scale: 1,
+    }));
   }
 
   function makePipeline(overrides: Partial<RetrievalPipelineOptions> = {}): RetrievalPipeline {
@@ -365,6 +392,99 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
     expect(tight.context[0]?.relation).toBeUndefined();
   });
 
+  it("deduplicates punctuation-variant neighbor content and preserves budget for later anchors", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const neighborTexts = [
+        "neighbor context one",
+        'Level 19: Epic Boon (see "Feats")',
+        "Level 19: Epic Boon (see “Feats”)",
+        "neighbor context four",
+        "neighbor context five",
+        "neighbor context six",
+        "neighbor context seven",
+      ];
+      const anchors: Chunk[] = [];
+      const neighbors: Chunk[] = [];
+      for (let index = 0; index < 7; index += 1) {
+        const documentId = `doc-nbd0000${index + 1}0000001`;
+        const document = makeDocument(documentId, `Neighbor Doc ${index + 1}`);
+        const anchor = makeChunk(document.id, 0, `alpha anchor ${index + 1}`, {
+          sectionPath: ["Main"],
+        });
+        const neighbor = makeChunk(document.id, 1, neighborTexts[index] ?? "", {
+          sectionPath: ["Main"],
+        });
+        anchors.push(anchor);
+        neighbors.push(neighbor);
+        await commitDoc(document, [anchor, neighbor]);
+      }
+      server.scoreForText = (text) => {
+        const match = /alpha anchor (\d+)/.exec(text);
+        return match ? 1 - Number(match[1]) / 20 : 0.01;
+      };
+      const client = makeRerankClient(url, { maxCandidates: 10, maxTextChars: 400 });
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      const result = await pipeline.search("alpha", { topK: 7 });
+      expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual(
+        anchors.map((anchor) => anchor.id),
+      );
+      const neighborEvidence = result.context.filter((item) => item.relation !== undefined);
+      expect(neighborEvidence.map((item) => item.relation?.anchorRank)).toEqual([1, 2, 4, 5, 6, 7]);
+      expect(neighborEvidence.map((item) => item.citation.chunkId)).toEqual([
+        neighbors[0]?.id,
+        neighbors[1]?.id,
+        neighbors[3]?.id,
+        neighbors[4]?.id,
+        neighbors[5]?.id,
+        neighbors[6]?.id,
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("gives each anchor a first neighbor before filling second neighbors", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const anchors: Chunk[] = [];
+      for (let index = 0; index < 6; index += 1) {
+        const documentId = `doc-nbf0000${index + 1}0000001`;
+        const document = makeDocument(documentId, `Fair Doc ${index + 1}`);
+        const before = makeChunk(document.id, 0, `context before ${index + 1}`, {
+          sectionPath: ["Main"],
+        });
+        const anchor = makeChunk(document.id, 1, `alpha fair anchor ${index + 1}`, {
+          sectionPath: ["Main"],
+        });
+        const after = makeChunk(document.id, 2, `context after ${index + 1}`, {
+          sectionPath: ["Main"],
+        });
+        anchors.push(anchor);
+        await commitDoc(document, [before, anchor, after]);
+      }
+      server.scoreForText = (text) => {
+        const match = /alpha fair anchor (\d+)/.exec(text);
+        return match ? 1 - Number(match[1]) / 20 : 0.01;
+      };
+      const client = makeRerankClient(url, { maxCandidates: 10, maxTextChars: 400 });
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      const result = await pipeline.search("alpha", { topK: 6 });
+      expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual(
+        anchors.map((anchor) => anchor.id),
+      );
+      const neighborEvidence = result.context.filter((item) => item.relation !== undefined);
+      expect(neighborEvidence).toHaveLength(6);
+      expect(neighborEvidence.map((item) => item.relation?.anchorRank)).toEqual([1, 2, 3, 4, 5, 6]);
+    } finally {
+      await server.close();
+    }
+  });
+
   it("adds adjacent table_row neighbors with neighbor_table_row relation", async () => {
     const document = makeDocument("doc-tableneighbor1");
     const tableId = "t-rows";
@@ -413,6 +533,295 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       expect(item.citation.locator.rowIndex).not.toBeNull();
     }
     expect(contextIds).not.toContain(otherTable.id);
+  });
+
+  it("treats duplicate table captions across documents as one table group for hit caps", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const oldDoc = makeDocument("doc-oldedition0001", "Old Edition");
+      const newDoc = makeDocument("doc-newedition0001", "New Edition");
+      const oldRows = [1, 2, 3].map((rowIndex) =>
+        makeChunk(oldDoc.id, rowIndex - 1, `alpha old row ${rowIndex}`, {
+          chunkType: "table_row",
+          tableId: "t-old-edition",
+          rowIndex,
+          cellIds: [`old-${rowIndex}`],
+          headerPath: ["Code", "Meaning"],
+        }),
+      );
+      const newRows = [1, 2].map((rowIndex) =>
+        makeChunk(newDoc.id, rowIndex - 1, `alpha new row ${rowIndex}`, {
+          chunkType: "table_row",
+          tableId: "t-new-edition",
+          rowIndex,
+          cellIds: [`new-${rowIndex}`],
+          headerPath: ["Code", "Meaning"],
+        }),
+      );
+      const anchor = makeChunk(oldDoc.id, 3, "alpha text anchor", {
+        embeddingText: "alpha",
+        headerPath: [],
+      });
+      const makeSmallTable = (id: string, documentId: string, rowCount: number): Table => ({
+        id,
+        blockId: `b-${id}`,
+        documentId,
+        pageIndex: 1,
+        bbox: null,
+        caption: "Summary Table",
+        footnotes: [],
+        nRows: rowCount + 1,
+        nCols: 2,
+        headerRows: 1,
+        headerCols: 0,
+        html: "",
+        markdown: "",
+        unit: "",
+        scale: 1,
+      });
+      await commitDoc(
+        oldDoc,
+        [...oldRows, anchor],
+        [makeSmallTable("t-old-edition", oldDoc.id, 3)],
+        makeHeaderCells("t-old-edition", oldDoc.id, ["Code", "Meaning"]),
+      );
+      await commitDoc(
+        newDoc,
+        newRows,
+        [makeSmallTable("t-new-edition", newDoc.id, 2)],
+        makeHeaderCells("t-new-edition", newDoc.id, ["Code", "Meaning"]),
+      );
+      server.scoreForText = (text) => {
+        if (text.includes("old row 1")) return 0.9;
+        if (text.includes("old row 2")) return 0.8;
+        if (text.includes("old row 3")) return 0.7;
+        if (text.includes("new row 1")) return 0.6;
+        if (text.includes("new row 2")) return 0.5;
+        if (text.includes("text anchor")) return 0.4;
+        return 0.1;
+      };
+      const client = makeRerankClient(url, { maxCandidates: 10, maxTextChars: 400 });
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      const result = await pipeline.search("alpha", { topK: 3 });
+      expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([
+        oldRows[0]?.id,
+        oldRows[1]?.id,
+        anchor.id,
+      ]);
+      expect(result.hits.filter((hit) => hit.chunkType === "table_row")).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("does not merge different tables that share a caption but have different headers", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const oldDoc = makeDocument("doc-firstheaders01", "First Doc");
+      const newDoc = makeDocument("doc-secondheader02", "Second Doc");
+      const oldRows = [1, 2, 3].map((rowIndex) =>
+        makeChunk(oldDoc.id, rowIndex - 1, `alpha first table row ${rowIndex}`, {
+          chunkType: "table_row",
+          tableId: "t-first-headers",
+          rowIndex,
+          cellIds: [`first-${rowIndex}`],
+          headerPath: ["Code", "Meaning"],
+        }),
+      );
+      const newRows = [1, 2].map((rowIndex) =>
+        makeChunk(newDoc.id, rowIndex - 1, `alpha second table row ${rowIndex}`, {
+          chunkType: "table_row",
+          tableId: "t-second-headers",
+          rowIndex,
+          cellIds: [`second-${rowIndex}`],
+          headerPath: ["Code", "Value"],
+        }),
+      );
+      const anchor = makeChunk(oldDoc.id, 3, "alpha text anchor", {
+        embeddingText: "alpha",
+      });
+      const makeTable = (id: string, documentId: string, rowCount: number): Table => ({
+        id,
+        blockId: `b-${id}`,
+        documentId,
+        pageIndex: 1,
+        bbox: null,
+        caption: "Summary Table",
+        footnotes: [],
+        nRows: rowCount + 1,
+        nCols: 2,
+        headerRows: 1,
+        headerCols: 0,
+        html: "",
+        markdown: "",
+        unit: "",
+        scale: 1,
+      });
+      await commitDoc(
+        oldDoc,
+        [...oldRows, anchor],
+        [makeTable("t-first-headers", oldDoc.id, 3)],
+        makeHeaderCells("t-first-headers", oldDoc.id, ["Code", "Meaning"]),
+      );
+      await commitDoc(
+        newDoc,
+        newRows,
+        [makeTable("t-second-headers", newDoc.id, 2)],
+        makeHeaderCells("t-second-headers", newDoc.id, ["Code", "Value"]),
+      );
+      server.scoreForText = (text) => {
+        if (text.includes("first table row 1")) return 0.9;
+        if (text.includes("first table row 2")) return 0.8;
+        if (text.includes("first table row 3")) return 0.7;
+        if (text.includes("second table row 1")) return 0.6;
+        if (text.includes("second table row 2")) return 0.5;
+        if (text.includes("text anchor")) return 0.4;
+        return 0.1;
+      };
+      const client = makeRerankClient(url, { maxCandidates: 10, maxTextChars: 400 });
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      const result = await pipeline.search("alpha", { topK: 3 });
+      expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([
+        oldRows[0]?.id,
+        oldRows[1]?.id,
+        newRows[0]?.id,
+      ]);
+      expect(result.hits.filter((hit) => hit.chunkType === "table_row")).toHaveLength(3);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("expands small table rows without starving a higher-ranked text anchor neighbor", async () => {
+    const document = makeDocument("doc-smallstarve001", "Small Table");
+    const tableId = "t-sixteen-rows";
+    const neighbor = makeChunk(document.id, 0, "neighbor before anchor", {
+      embeddingText: "other",
+      sectionPath: ["Main"],
+    });
+    const anchor = makeChunk(document.id, 1, "alpha text anchor", {
+      embeddingText: "alpha",
+      sectionPath: ["Main"],
+    });
+    const rows = Array.from({ length: 16 }, (_, index) => index + 1).map((rowIndex) =>
+      makeChunk(document.id, rowIndex + 1, `alpha layer ${rowIndex}`, {
+        chunkType: "table_row",
+        tableId,
+        rowIndex,
+        cellIds: [`c-${rowIndex}`],
+        headerPath: ["Layer"],
+      }),
+    );
+    const table: Table = {
+      id: tableId,
+      blockId: "b-sixteen-table",
+      documentId: document.id,
+      pageIndex: 1,
+      bbox: null,
+      caption: "Layers",
+      footnotes: [],
+      nRows: 17,
+      nCols: 2,
+      headerRows: 1,
+      headerCols: 0,
+      html: "",
+      markdown: "",
+      unit: "",
+      scale: 1,
+    };
+    await commitDoc(document, [neighbor, anchor, ...rows], [table]);
+    const result = await makePipeline({ defaultTopK: 2 }).search("alpha", { topK: 2 });
+    expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([anchor.id, rows[0]?.id]);
+    const contextIds = result.context.map((item) => item.citation.chunkId);
+    expect(contextIds).toContain(neighbor.id);
+    expect(
+      result.context.filter((item) => item.relation?.kind === "neighbor_table_row"),
+    ).toHaveLength(5);
+  });
+
+  it("keeps window1 table neighbors for tables above the small-table threshold", async () => {
+    const document = makeDocument("doc-largetable0001", "Large Table");
+    const tableId = "t-seventeen-rows";
+    const rows = Array.from({ length: 17 }, (_, index) => index + 1).map((rowIndex) =>
+      makeChunk(document.id, rowIndex - 1, `alpha layer ${rowIndex}`, {
+        chunkType: "table_row",
+        tableId,
+        rowIndex,
+        cellIds: [`c-${rowIndex}`],
+        headerPath: ["Layer"],
+      }),
+    );
+    const table: Table = {
+      id: tableId,
+      blockId: "b-seventeen-table",
+      documentId: document.id,
+      pageIndex: 1,
+      bbox: null,
+      caption: "Layers",
+      footnotes: [],
+      nRows: 18,
+      nCols: 2,
+      headerRows: 1,
+      headerCols: 0,
+      html: "",
+      markdown: "",
+      unit: "",
+      scale: 1,
+    };
+    await commitDoc(document, rows, [table]);
+    const result = await makePipeline().search("alpha", { topK: 1 });
+    expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([rows[0]?.id]);
+    const tableNeighbors = result.context.filter(
+      (item) => item.relation?.kind === "neighbor_table_row",
+    );
+    expect(tableNeighbors).toHaveLength(1);
+    expect(tableNeighbors[0]?.citation.locator.rowIndex).toBe(2);
+  });
+
+  it("expands remaining rows of a small table into context when a table row hits", async () => {
+    const document = makeDocument("doc-smalltable0001", "Small Table");
+    const tableId = "t-small-rows";
+    const rows = [1, 2, 3, 4, 5, 6, 7].map((rowIndex) =>
+      makeChunk(document.id, rowIndex - 1, `alpha layer ${rowIndex}`, {
+        chunkType: "table_row",
+        tableId,
+        rowIndex,
+        cellIds: [`c-${rowIndex}`],
+        headerPath: ["Layer"],
+      }),
+    );
+    const table: Table = {
+      id: tableId,
+      blockId: "b-small-table",
+      documentId: document.id,
+      pageIndex: 1,
+      bbox: null,
+      caption: "Layers",
+      footnotes: [],
+      nRows: 8,
+      nCols: 2,
+      headerRows: 1,
+      headerCols: 0,
+      html: "",
+      markdown: "",
+      unit: "",
+      scale: 1,
+    };
+    await commitDoc(document, rows, [table]);
+
+    const result = await makePipeline().search("alpha", { topK: 2 });
+    expect(result.hits).toHaveLength(2);
+    expect(result.hits.every((hit) => hit.chunkType === "table_row")).toBe(true);
+    const contextIds = result.context.map((item) => item.citation.chunkId);
+    expect(contextIds).toEqual(expect.arrayContaining(rows.map((row) => row.id)));
+    const tableNeighbors = result.context.filter(
+      (item) => item.relation?.kind === "neighbor_table_row",
+    );
+    expect(tableNeighbors).toHaveLength(5);
   });
 
   it("caps neighbors at six total", async () => {
@@ -538,6 +947,65 @@ describe("structured retrieval, rerank, neighbor context, and tracing", () => {
       expect(serializedEvents).not.toContain("alpha");
       expect(serializedEvents).not.toContain("rk-secret-token");
       expect(serializedEvents).not.toContain(url);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("caps same-table table_row hits and keeps a text anchor plus its neighbor", async () => {
+    const server = new FakeRerankServer();
+    const { url } = await server.start();
+    try {
+      const document = makeDocument("doc-tablediversity1", "Table Diversity Doc", {
+        filename: "table-diversity.pdf",
+        sourcePath: "/docs/table-diversity.pdf",
+      });
+      const rows = [1, 2, 3, 4].map((rowIndex) =>
+        makeChunk(document.id, rowIndex - 1, `alpha table row ${rowIndex} value ${rowIndex}`, {
+          chunkType: "table_row",
+          sectionPath: ["Main", "Metrics"],
+          tableId: "t-shared",
+          rowIndex,
+          cellIds: [`cell-${rowIndex}`],
+        }),
+      );
+      const anchor = makeChunk(document.id, 4, "alpha text anchor explains the rule", {
+        embeddingText: "alpha",
+        sectionPath: ["Main"],
+      });
+      const neighbor = makeChunk(document.id, 5, "neighbor context with the missing detail", {
+        embeddingText: "other",
+        sectionPath: ["Main"],
+      });
+      await commitDoc(document, [...rows, anchor, neighbor]);
+      server.scoreForText = (text) => {
+        if (text.includes("table row 1")) return 0.99;
+        if (text.includes("table row 2")) return 0.98;
+        if (text.includes("table row 3")) return 0.97;
+        if (text.includes("table row 4")) return 0.96;
+        if (text.includes("text anchor")) return 0.5;
+        return 0.1;
+      };
+      const client = makeRerankClient(url, { maxCandidates: 10, maxTextChars: 400 });
+      const pipeline = makePipeline({ rerankClient: client, rerankEnabled: true });
+
+      const result = await pipeline.search("alpha", { topK: 3 });
+      const hitIds = result.hits.map((hit) => hit.citation.chunkId);
+      expect(hitIds).toEqual([rows[0]?.id, rows[1]?.id, anchor.id]);
+      expect(result.hits.filter((hit) => hit.chunkType === "table_row")).toHaveLength(2);
+      expect(result.hits.find((hit) => hit.citation.chunkId === anchor.id)?.rank).toBe(3);
+      const contextIds = result.context.map((item) => item.citation.chunkId);
+      expect(contextIds).toEqual(
+        expect.arrayContaining([rows[0]?.id, rows[1]?.id, anchor.id, neighbor.id]),
+      );
+      const relation = result.context.find(
+        (item) => item.citation.chunkId === neighbor.id,
+      )?.relation;
+      expect(relation).toEqual({
+        kind: "neighbor_chunk",
+        anchorChunkId: anchor.id,
+        anchorRank: 3,
+      });
     } finally {
       await server.close();
     }

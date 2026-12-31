@@ -882,6 +882,31 @@ describe("RetrievalPipeline", () => {
     ).toBe(true);
   });
 
+  it("caps same-table table_row hits without rerank", async () => {
+    const document = makeDocument("doc-tablecapnorank1", "Table Cap No Rerank");
+    const rows = [1, 2, 3, 4].map((rowIndex) =>
+      makeChunk(document.id, rowIndex - 1, `alpha table row ${rowIndex}`, {
+        embeddingText: "alpha",
+        chunkType: "table_row",
+        tableId: "t-cap",
+        rowIndex,
+        cellIds: [`cell-${rowIndex}`],
+      }),
+    );
+    const anchor = makeChunk(document.id, 4, "alpha text anchor", {
+      embeddingText: "alpha",
+    });
+    await commitDoc(document, [...rows, anchor]);
+
+    const result = await pipeline.search("alpha", { topK: 3 });
+    expect(result.hits.map((hit) => hit.citation.chunkId)).toEqual([
+      rows[0]?.id,
+      rows[1]?.id,
+      anchor.id,
+    ]);
+    expect(result.hits.filter((hit) => hit.chunkType === "table_row")).toHaveLength(2);
+  });
+
   it("expands immediate previous-section text neighbors and excludes next-section boundaries", async () => {
     const document = makeDocument("doc-crosssection01", "Cross Section");
     const scope = makeChunk(document.id, 0, "General applicability statement for scopes.", {
