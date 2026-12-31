@@ -4,7 +4,7 @@ import {
   parseHtmlTable,
   parseMarkdownTable,
 } from "../tables/index.js";
-import { extractDeepText, isRecord } from "./text.js";
+import { extractDeepText, isRecord } from "./payload-text.js";
 
 const HTML_SEARCH_KEYS = [
   "html",

@@ -12,7 +12,6 @@ import {
 } from "../../models.js";
 import { computeTableCellHeaderPaths } from "../tables/index.js";
 import { extractImageAsset } from "./images.js";
-import { gridToText, resolveTable } from "./tables.js";
 import {
   collectAuxTableBlocks,
   collectImageNotes,
@@ -22,13 +21,13 @@ import {
   firstNonEmptyString,
   isRecord,
   mapBlockType,
-  normalizeTitleKey,
   readBbox,
   readLevel,
   readPageIndex,
-  resolveTitle,
   uniqueNonEmpty,
-} from "./text.js";
+} from "./payload-text.js";
+import { gridToText, resolveTable } from "./tables.js";
+import { normalizeTitleKey, resolveDocumentTitle } from "./title.js";
 import type { NormalizedDocument, NormalizeParsedInput } from "./types.js";
 
 export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument {
@@ -44,57 +43,11 @@ export function normalizeParsed(input: NormalizeParsedInput): NormalizedDocument
   const auxSizes = collectPageSizes(aux);
   const auxTablesByPage = collectAuxTableBlocks(aux);
 
-  const titleCandidates: string[] = [];
-  const asidePages = new Map<string, Set<number>>();
-  for (let pageOrdinal = 0; pageOrdinal < rawPages.length; pageOrdinal += 1) {
-    const rawPage = rawPages[pageOrdinal];
-    if (!isRecord(rawPage)) continue;
-    const rawBlocks = Array.isArray(rawPage.blocks) ? rawPage.blocks : [];
-    for (const rawBlock of rawBlocks) {
-      if (!isRecord(rawBlock) || typeof rawBlock.type !== "string") continue;
-      const type = mapBlockType(rawBlock.type);
-      if (type === "title") {
-        const candidate = extractBlockBody(rawBlock).trim();
-        if (candidate) titleCandidates.push(candidate);
-      } else if (type === "aside") {
-        const asideText = extractBlockBody(rawBlock).trim();
-        if (!asideText) continue;
-        const key = normalizeTitleKey(asideText);
-        const pagesForText = asidePages.get(key) ?? new Set<number>();
-        pagesForText.add(pageOrdinal);
-        asidePages.set(key, pagesForText);
-      }
-    }
-  }
-  const repeatedTexts = new Set<string>();
-  for (const [key, pageSet] of asidePages) {
-    if (pageSet.size >= 2) {
-      repeatedTexts.add(key);
-      repeatedTexts.add(key.replace(/\s+/g, ""));
-    }
-  }
-  const genericTitlePrefixes = input.genericTitlePrefixes ?? [];
-  const resolvedTitle = resolveTitle(
-    titleCandidates,
-    input.filename,
-    genericTitlePrefixes,
-    repeatedTexts,
-  );
-  const genericTitleKeys = new Set<string>();
-  for (const candidate of titleCandidates) {
-    const key = normalizeTitleKey(candidate);
-    const compact = key.replace(/\s+/g, "");
-    const genericPrefix = genericTitlePrefixes.some((prefix) => {
-      const normalizedPrefix = normalizeTitleKey(prefix);
-      if (normalizedPrefix.length === 0) return false;
-      return (
-        key.startsWith(normalizedPrefix) || compact.startsWith(normalizedPrefix.replace(/\s+/g, ""))
-      );
-    });
-    if (genericPrefix || repeatedTexts.has(key) || repeatedTexts.has(compact)) {
-      genericTitleKeys.add(key);
-    }
-  }
+  const { resolvedTitle, genericTitleKeys } = resolveDocumentTitle({
+    rawPages,
+    filename: input.filename,
+    genericTitlePrefixes: input.genericTitlePrefixes ?? [],
+  });
 
   const pages: Page[] = [];
   const blocks: Block[] = [];
