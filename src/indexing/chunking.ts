@@ -45,6 +45,7 @@ export function getChunkingHash(input?: ChunkingHashLanguage): string {
       projections: PROJECTION_CONFIG,
       tableProjection: resource.tableProjection,
       segmentationVersion: SEGMENTATION_SEMANTICS_VERSION,
+      embeddingSurfaceVersion: EMBEDDING_SURFACE_VERSION,
     }),
   );
 }
@@ -72,7 +73,11 @@ const CHUNKABLE_TYPES = new Set([
 
 const SPLITTABLE_TYPES = new Set(["text", "list", "code", "footnote"]);
 
-const SEGMENTATION_SEMANTICS_VERSION = 2;
+const HEADING_BLOCK_TYPES = new Set(["title", "heading"]);
+
+const SEGMENTATION_SEMANTICS_VERSION = 3;
+
+const EMBEDDING_SURFACE_VERSION = 2;
 
 const SENTENCE_SEGMENTERS = new Map<LanguageCode, Intl.Segmenter>();
 
@@ -84,18 +89,8 @@ function sentenceSegmenter(language: LanguageCode): Intl.Segmenter {
   return segmenter;
 }
 
-function splitByUtf16Budget(text: string, maxChars: number): string[] {
-  const pieces: string[] = [];
-  let current = "";
-  for (const char of text) {
-    if (current.length > 0 && current.length + char.length > maxChars) {
-      pieces.push(current);
-      current = "";
-    }
-    current += char;
-  }
-  if (current.length > 0) pieces.push(current);
-  return pieces;
+function isHeadingBlock(block: Block): boolean {
+  return HEADING_BLOCK_TYPES.has(block.type);
 }
 
 function truncateByUtf16Budget(text: string, maxChars: number): string {
@@ -115,19 +110,37 @@ function stripFinalExtension(filename: string): string {
   return filename.slice(0, dotIndex);
 }
 
-function buildDocumentContextParts(
+function buildBodySurfaceKeys(text: string): Set<string> {
+  const keys = new Set<string>();
+  for (const line of normalizeEmbeddingText(text).split("\n")) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine) continue;
+    const lineKey = normalizeSearchText(trimmedLine);
+    if (lineKey) keys.add(lineKey);
+    for (const segment of trimmedLine.split(/\s+\|\s+/)) {
+      const segmentKey = normalizeSearchText(segment);
+      if (segmentKey) keys.add(segmentKey);
+    }
+  }
+  return keys;
+}
+
+function buildEmbeddingContextParts(
   documentTitle: string | undefined,
   documentFilename: string | undefined,
   documentSourcePath: string | undefined,
+  sectionPath: readonly string[],
+  text: string,
 ): string[] {
   const parts: string[] = [];
   const seen = new Set<string>();
+  const bodyKeys = buildBodySurfaceKeys(text);
   const push = (value: string | undefined): void => {
     const trimmed = value?.trim() ?? "";
     if (!trimmed) return;
-    const key = normalizeSearchText(trimmed);
-    if (!key || seen.has(key)) return;
-    seen.add(key);
+    const searchKey = normalizeSearchText(trimmed);
+    if (!searchKey || seen.has(searchKey) || bodyKeys.has(searchKey)) return;
+    seen.add(searchKey);
     parts.push(trimmed);
   };
   push(documentTitle);
@@ -135,6 +148,7 @@ function buildDocumentContextParts(
     push(stripFinalExtension(documentFilename.trim()));
   }
   push(documentSourcePath);
+  for (const section of sectionPath) push(section);
   return parts;
 }
 
@@ -146,31 +160,51 @@ function sameSectionPath(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
-function splitTextBySentence(text: string, maxChars: number, language: LanguageCode): string[] {
-  const pieces: string[] = [];
-  for (const { segment } of sentenceSegmenter(language).segment(text)) {
-    if (segment.length <= maxChars) {
-      pieces.push(segment);
-    } else {
-      pieces.push(...splitByUtf16Budget(segment, maxChars));
-    }
-  }
-
+function splitTextBySentence(
+  text: string,
+  maxChars: number,
+  language: LanguageCode,
+  firstMaxChars: number = maxChars,
+): string[] {
   const packed: string[] = [];
   let current = "";
-  for (const piece of pieces) {
-    if (current.length === 0) {
-      current = piece;
-    } else if (current.length + piece.length <= maxChars) {
-      current += piece;
-    } else {
-      packed.push(current);
-      current = piece;
+  let isFirstChunk = true;
+  const currentBudget = (): number => (isFirstChunk ? firstMaxChars : maxChars);
+  const flush = (): void => {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) {
+      packed.push(trimmed);
+      isFirstChunk = false;
     }
+    current = "";
+  };
+  const appendSegment = (segment: string): void => {
+    let remaining = segment;
+    while (remaining.length > 0) {
+      const budget = currentBudget();
+      if (current.length > 0 && current.length + remaining.length > budget) {
+        flush();
+      }
+      if (remaining.length <= currentBudget()) {
+        current += remaining;
+        return;
+      }
+      const prefix = truncateByUtf16Budget(remaining, currentBudget());
+      if (prefix.length === 0) return;
+      current += prefix;
+      flush();
+      remaining = remaining.slice(prefix.length);
+    }
+  };
+  for (const { segment } of sentenceSegmenter(language).segment(text)) {
+    if (current.trim().length === 0 && segment.trim().length === 0) continue;
+    appendSegment(segment);
   }
-  if (current.length > 0) packed.push(current);
-
-  return packed.map((chunkText) => chunkText.trim()).filter((chunkText) => chunkText.length > 0);
+  if (current.length > 0) {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) packed.push(trimmed);
+  }
+  return packed;
 }
 
 function makeEmbeddingText(
@@ -181,12 +215,13 @@ function makeEmbeddingText(
   text: string,
   maxEmbeddingChars: number,
 ): string {
-  const context = [
-    ...buildDocumentContextParts(documentTitle, documentFilename, documentSourcePath),
-    ...sectionPath,
-  ]
-    .filter((part) => part.trim().length > 0)
-    .join(" | ");
+  const context = buildEmbeddingContextParts(
+    documentTitle,
+    documentFilename,
+    documentSourcePath,
+    sectionPath,
+    text,
+  ).join(" | ");
   const fullEmbeddingText = context ? `${context}\n${text}` : text;
   return truncateByUtf16Budget(normalizeEmbeddingText(fullEmbeddingText), maxEmbeddingChars);
 }
@@ -210,7 +245,7 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
       .filter((blockText) => blockText.length > 0)
       .join("\n\n")
       .trim();
-    if (!text) return;
+    if (!text || groupBlocks.every(isHeadingBlock)) return;
 
     const sectionPath = [...(groupBlocks[0]?.sectionPath ?? [])];
     let pageStart = Number.POSITIVE_INFINITY;
@@ -271,7 +306,37 @@ export function chunkBlocks(input: ChunkBlocksInput): Chunk[] {
 
   for (const block of eligibleBlocks) {
     if (SPLITTABLE_TYPES.has(block.type) && block.text.length > maxChars) {
-      flush();
+      if (
+        currentGroup.length > 0 &&
+        currentGroup.every(isHeadingBlock) &&
+        sameSectionPath(currentGroup[0]?.sectionPath ?? [], block.sectionPath)
+      ) {
+        const prefixBlocks = currentGroup;
+        currentGroup = [];
+        const prefixText = prefixBlocks
+          .map((item) => item.text)
+          .filter((blockText) => blockText.length > 0)
+          .join("\n\n")
+          .trim();
+        const firstBudget = maxChars - prefixText.length - 2;
+        if (firstBudget >= 1) {
+          const pieces = splitTextBySentence(block.text, maxChars, language, firstBudget);
+          const firstPiece = pieces[0];
+          if (firstPiece !== undefined && prefixText.length + 2 + firstPiece.length <= maxChars) {
+            for (const [index, piece] of pieces.entries()) {
+              emitChunk(
+                index === 0
+                  ? [...prefixBlocks, { ...block, text: piece }]
+                  : [{ ...block, text: piece }],
+                { split: true },
+              );
+            }
+            continue;
+          }
+        }
+      } else {
+        flush();
+      }
       const pieces = splitTextBySentence(block.text, maxChars, language);
       for (const piece of pieces) {
         emitChunk([{ ...block, text: piece }], { split: true });

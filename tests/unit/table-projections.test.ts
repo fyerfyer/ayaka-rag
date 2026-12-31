@@ -716,6 +716,35 @@ describe("table projections", () => {
     expect(cellDraft?.text).toContain("Revenue");
   });
 
+  it("drops heading-only text chunks while table projections keep heading context", () => {
+    const input = standardTableInput();
+    const headingBlock: Block = {
+      id: makeBlockId(documentId, 1, 1),
+      documentId,
+      pageIndex: 1,
+      orderIndex: 0,
+      type: "heading",
+      text: "Financial Highlights",
+      sectionPath: ["Quarterly Review", "Financial Highlights"],
+      bbox: null,
+      level: null,
+      metadata: {},
+    };
+    const chunks = buildDocumentChunks({
+      documentId,
+      blocks: [headingBlock, makeTableBlock({ orderIndex: 1 })],
+      tables: input.tables,
+      cells: input.cells,
+      documentTitle: "Quarterly Review",
+    });
+    expect(chunks.map((chunk) => chunk.chunkType)).toEqual(["table_schema", "table_row"]);
+    expect(chunks.every((chunk) => chunk.chunkType !== "text")).toBe(true);
+    const row = chunks.find((chunk) => chunk.chunkType === "table_row");
+    const schema = chunks.find((chunk) => chunk.chunkType === "table_schema");
+    expect(row?.text).toContain("Financial Highlights");
+    expect(schema?.sectionPath).toEqual(["Quarterly Review", "Financial Highlights"]);
+  });
+
   it("orchestrates text, table, and final chunk ids/hashes via buildDocumentChunks", () => {
     const input = standardTableInput();
     const chunks = buildDocumentChunks({
@@ -745,13 +774,17 @@ describe("table projections", () => {
       [0, 1, 2].map((index) => makeChunkId(documentId, index)),
     );
     expect(chunks[0]?.embeddingText).toBe(
-      "Quarterly Review | Quarterly Review | Financial Highlights\nRevenue grew. Body text.",
+      "Quarterly Review | Financial Highlights\nRevenue grew. Body text.",
     );
+    expect(chunks[1]?.embeddingText).toBe(chunks[1]?.text);
     expect(chunks[1]?.embeddingText).toContain("Quarterly Review | Financial summary");
     expect(chunks[1]?.contentHash).toBe(makeChunkContentHash(chunks[1]?.text ?? ""));
-    expect(chunks[2]?.embeddingText).toContain(
-      "Quarterly Review | Quarterly Review | Financial Highlights",
+    expect(chunks[2]?.embeddingText).toBe(
+      "Quarterly Review\nFinancial summary\nFinancial Highlights\nRevenue\nFY2024: $1,000\nFY2025: 25%",
     );
+    expect(chunks[2]?.text).toContain("Financial Highlights");
+    expect(chunks[2]?.embeddingText.match(/Financial Highlights/g)).toHaveLength(1);
+    expect(chunks[2]?.embeddingText.match(/Quarterly Review/g)).toHaveLength(1);
     expect(
       buildDocumentChunks({
         documentId,

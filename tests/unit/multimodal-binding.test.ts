@@ -252,6 +252,33 @@ describe("multimodal inline_neighbor binding", () => {
     expect(result.fallbackChunks).toEqual([]);
   });
 
+  it("drops heading-only text chunks while image fallback keeps section context", () => {
+    const heading = makeBlock({
+      pageIndex: 1,
+      orderIndex: 0,
+      type: "heading",
+      text: "Figure Section",
+      sectionPath: ["Figure Section"],
+    });
+    const image = makeImageBlock(1, 1, "Figure caption", { sectionPath: ["Figure Section"] });
+    const asset: ImageAsset = {
+      blockId: image.id,
+      name: `${image.id}.png`,
+      mimeType: "image/png",
+      data: new Uint8Array([1]),
+    };
+    const chunks = buildDocumentChunks({
+      documentId,
+      blocks: [heading, image],
+      tables: [],
+      cells: [],
+      imageAssets: [asset],
+    });
+    expect(chunks.map((chunk) => chunk.chunkType)).toEqual(["image"]);
+    expect(chunks[0]?.text).toBe("Figure caption");
+    expect(chunks[0]?.sectionPath).toEqual(["Figure Section"]);
+  });
+
   it("updates embeddingText/contentHash and orders image fallback chunks after table chunks", () => {
     const textBlock = makeBlock({ pageIndex: 1, orderIndex: 0, text: "Body text" });
     const boundImage = makeImageBlock(1, 1, "Bound caption");

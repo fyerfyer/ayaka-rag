@@ -134,32 +134,24 @@ describe("chunkBlocks", () => {
     expect(chunks.map((chunk) => chunk.text)).toEqual([
       "Intro\n\nBody B",
       "Next section\n\nitem\n\nx = 1\n\nconst y = 2;\n\nnote",
-      "Appendix",
       "Second page",
     ]);
-    expect(chunks.map((chunk) => chunk.chunkIndex)).toEqual([0, 1, 2, 3]);
+    expect(chunks.map((chunk) => chunk.chunkIndex)).toEqual([0, 1, 2]);
     expect(chunks.map((chunk) => chunk.id)).toEqual([
       makeChunkId(documentId, 0),
       makeChunkId(documentId, 1),
       makeChunkId(documentId, 2),
-      makeChunkId(documentId, 3),
     ]);
     expect(chunks.map((chunk) => chunk.blockIds)).toEqual([
       ["b-intro-heading", "b-intro-body"],
       ["b-next-text", "b-next-list", "b-next-formula", "b-next-code", "b-next-footnote"],
-      ["b-appendix"],
       ["b-page-two"],
     ]);
-    expect(chunks.map((chunk) => chunk.sectionPath)).toEqual([
-      ["Intro"],
-      ["Next"],
-      ["Appendix"],
-      ["Intro"],
-    ]);
+    expect(chunks.map((chunk) => chunk.sectionPath)).toEqual([["Intro"], ["Next"], ["Intro"]]);
     expect(chunks[0]).toMatchObject({
       documentId,
       text: "Intro\n\nBody B",
-      embeddingText: "Doc Title | Intro\nIntro\n\nBody B",
+      embeddingText: "Doc Title\nIntro\n\nBody B",
       pageStart: 1,
       pageEnd: 1,
       chunkType: "text",
@@ -174,8 +166,8 @@ describe("chunkBlocks", () => {
     expect(chunks[1]?.embeddingText).toBe(
       "Doc Title | Next\nNext section\n\nitem\n\nx = 1\n\nconst y = 2;\n\nnote",
     );
-    expect(chunks[3]?.pageStart).toBe(2);
-    expect(chunks[3]?.pageEnd).toBe(2);
+    expect(chunks[2]?.pageStart).toBe(2);
+    expect(chunks[2]?.pageEnd).toBe(2);
   });
 
   it("tracks min/max pages for a group spanning multiple pages", () => {
@@ -341,7 +333,7 @@ describe("chunkBlocks", () => {
     }
   });
 
-  it("does not split oversized title, heading, or formula blocks", () => {
+  it("does not split oversized title, heading, or formula blocks and drops heading-only chunks", () => {
     const headingText = "This heading is definitely longer than ten characters";
     const formulaText = "a + b + c + d + e + f";
     const chunks = chunkBlocks({
@@ -352,9 +344,176 @@ describe("chunkBlocks", () => {
       ],
       maxChars: 10,
     });
-    expect(chunks.map((chunk) => chunk.text)).toEqual([headingText, formulaText]);
+    expect(chunks.map((chunk) => chunk.text)).toEqual([formulaText]);
     expect(chunks.every((chunk) => chunk.metadata.split === undefined)).toBe(true);
     expect(chunks.every((chunk) => Object.keys(chunk.metadata).length === 0)).toBe(true);
+
+    expect(
+      chunkBlocks({
+        documentId,
+        blocks: [
+          block({ id: "b-only-h", type: "heading", text: "Only Heading", sectionPath: ["S"] }),
+        ],
+      }),
+    ).toEqual([]);
+    expect(
+      chunkBlocks({
+        documentId,
+        blocks: [
+          block({ id: "b-h1", type: "heading", text: "First Heading", sectionPath: ["S1"] }),
+          block({ id: "b-h2", type: "heading", text: "Second Heading", sectionPath: ["S2"] }),
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it("carries leading title/heading blocks into the first split piece of oversized text", () => {
+    const headingText = "Abstract";
+    const bodyText =
+      "First sentence gives the method and evidence in enough detail. Second sentence continues the explanation with more facts. Third sentence finishes the abstract with a conclusion.";
+    const chunks = chunkBlocks({
+      documentId,
+      blocks: [
+        block({ id: "b-h", type: "heading", text: headingText, sectionPath: ["Doc", "Abstract"] }),
+        block({ id: "b-body", type: "text", text: bodyText, sectionPath: ["Doc", "Abstract"] }),
+      ],
+      documentTitle: "Doc",
+      maxChars: 60,
+    });
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[0]?.text.startsWith(`${headingText}\n\n`)).toBe(true);
+    expect(chunks[0]?.text).toContain("First sentence");
+    expect(chunks.every((chunk) => chunk.text.length <= 60)).toBe(true);
+    expect(chunks.every((chunk) => chunk.metadata.split === true)).toBe(true);
+    expect(chunks[0]?.blockIds).toEqual(["b-h", "b-body"]);
+    expect(chunks.slice(1).every((chunk) => chunk.blockIds.length === 1)).toBe(true);
+    expect(chunks.map((chunk) => chunk.text).join(" ")).toContain("Third sentence finishes");
+    expect(chunks.some((chunk) => chunk.text.trim() === headingText)).toBe(false);
+    expect(chunks[0]?.embeddingText.match(/Abstract/g)).toHaveLength(1);
+
+    const titleCarry = chunkBlocks({
+      documentId,
+      blocks: [
+        block({ id: "b-title", type: "title", text: "Doc Title", sectionPath: ["Doc Title"] }),
+        block({
+          id: "b-body",
+          type: "text",
+          text: "First sentence gives enough detail. Second sentence completes the body.",
+          sectionPath: ["Doc Title"],
+        }),
+      ],
+      maxChars: 50,
+    });
+    expect(titleCarry[0]?.text.startsWith("Doc Title\n\n")).toBe(true);
+    expect(titleCarry.every((chunk) => chunk.text.length <= 50)).toBe(true);
+    expect(titleCarry.some((chunk) => chunk.text.trim() === "Doc Title")).toBe(false);
+  });
+
+  it("drops a heading-only prefix when the budget cannot fit it with body content", () => {
+    const chunks = chunkBlocks({
+      documentId,
+      blocks: [
+        block({
+          id: "b-h",
+          type: "heading",
+          text: "H".repeat(30),
+          sectionPath: ["Doc", "Long Heading"],
+        }),
+        block({
+          id: "b-body",
+          type: "text",
+          text: "Alpha beta gamma. Delta epsilon.",
+          sectionPath: ["Doc", "Long Heading"],
+        }),
+      ],
+      documentTitle: "Doc",
+      maxChars: 30,
+    });
+    expect(chunks.map((chunk) => chunk.text)).not.toContain("H".repeat(30));
+    expect(chunks.every((chunk) => chunk.text.length <= 30)).toBe(true);
+    expect(chunks.map((chunk) => chunk.text)).toEqual(["Alpha beta gamma.", "Delta epsilon."]);
+    expect(chunks.every((chunk) => chunk.blockIds.includes("b-h"))).toBe(false);
+  });
+
+  it("does not carry a heading across section boundaries into oversized text", () => {
+    const chunks = chunkBlocks({
+      documentId,
+      blocks: [
+        block({ id: "b-h", type: "heading", text: "Previous Heading", sectionPath: ["Prev"] }),
+        block({
+          id: "b-body",
+          type: "text",
+          text: "Alpha beta gamma. Delta epsilon zeta. Eta theta.",
+          sectionPath: ["Next"],
+        }),
+      ],
+      maxChars: 22,
+    });
+    expect(chunks.every((chunk) => !chunk.text.includes("Previous Heading"))).toBe(true);
+    expect(chunks.every((chunk) => chunk.sectionPath[0] === "Next")).toBe(true);
+    expect(chunks.every((chunk) => chunk.text.length <= 22)).toBe(true);
+  });
+
+  it("keeps heading carry within maxChars when the body starts with whitespace", () => {
+    const chunks = chunkBlocks({
+      documentId,
+      blocks: [
+        block({ id: "b-h", type: "heading", text: "H", sectionPath: ["Doc", "Long Heading"] }),
+        block({
+          id: "b-body",
+          type: "text",
+          text: "       abcdefghijklmnopqrstuvwxyz",
+          sectionPath: ["Doc", "Long Heading"],
+        }),
+      ],
+      maxChars: 10,
+    });
+    expect(chunks.every((chunk) => chunk.text.length <= 10)).toBe(true);
+    expect(chunks[0]?.text).toBe("H\n\nabcdefg");
+    expect(chunks.some((chunk) => chunk.text.trim() === "H")).toBe(false);
+    expect(
+      chunks.map((chunk, index) => (index === 0 ? chunk.text.slice(3) : chunk.text)).join(""),
+    ).toBe("abcdefghijklmnopqrstuvwxyz");
+  });
+
+  it("drops heading carry when a surrogate first code point would exceed maxChars", () => {
+    const chunks = chunkBlocks({
+      documentId,
+      blocks: [
+        block({ id: "b-h", type: "heading", text: "H", sectionPath: ["Doc", "Long Heading"] }),
+        block({
+          id: "b-body",
+          type: "text",
+          text: "😀abcdef",
+          sectionPath: ["Doc", "Long Heading"],
+        }),
+      ],
+      documentTitle: "Doc",
+      maxChars: 4,
+    });
+    expect(chunks.every((chunk) => chunk.text.length <= 4)).toBe(true);
+    expect(chunks.map((chunk) => chunk.text)).toEqual(["😀ab", "cdef"]);
+    expect(chunks.every((chunk) => chunk.sectionPath.includes("Long Heading"))).toBe(true);
+    expect(chunks[0]?.embeddingText).toContain("Long Heading");
+  });
+
+  it("carries a heading with exactly one character of first-piece budget", () => {
+    const chunks = chunkBlocks({
+      documentId,
+      blocks: [
+        block({ id: "b-h", type: "heading", text: "H", sectionPath: ["Doc", "Long Heading"] }),
+        block({
+          id: "b-body",
+          type: "text",
+          text: "abcdef",
+          sectionPath: ["Doc", "Long Heading"],
+        }),
+      ],
+      maxChars: 4,
+    });
+    expect(chunks.map((chunk) => chunk.text)).toEqual(["H\n\na", "bcde", "f"]);
+    expect(chunks.every((chunk) => chunk.text.length <= 4)).toBe(true);
+    expect(chunks[0]?.blockIds).toEqual(["b-h", "b-body"]);
   });
 
   it("builds and truncates embeddingText from document title and section path", () => {
@@ -435,6 +594,61 @@ describe("chunkBlocks", () => {
       documentSourcePath: "/docs/report.pdf",
     });
     expect(deduped[0]?.embeddingText).toBe("report | /docs/report.pdf\nBody");
+  });
+
+  it("dedupes cross-context parts and body surface duplicates without changing text", () => {
+    const chunks = chunkBlocks({
+      documentId,
+      blocks: [
+        block({
+          id: "b-dup",
+          type: "text",
+          text: "Section Two\n\nBody with Section Two mentioned again.",
+          sectionPath: ["Doc Title", "Section Two"],
+        }),
+      ],
+      documentTitle: "Doc Title",
+      documentFilename: "Doc Title.pdf",
+      documentSourcePath: "/docs/doc-title.pdf",
+    });
+    const chunk = chunks[0];
+    expect(chunk?.text).toBe("Section Two\n\nBody with Section Two mentioned again.");
+    expect(chunk?.embeddingText).toBe(
+      "Doc Title | /docs/doc-title.pdf\nSection Two\n\nBody with Section Two mentioned again.",
+    );
+    expect(
+      chunk?.embeddingText.startsWith("Doc Title | /docs/doc-title.pdf\nSection Two\n\n"),
+    ).toBe(true);
+    expect(chunk?.embeddingText.split("\n")[1]).toBe("Section Two");
+
+    const normalized = chunkBlocks({
+      documentId,
+      blocks: [
+        block({
+          id: "b-norm",
+          text: "  HEADING   one\n\nbody",
+          sectionPath: ["heading one"],
+        }),
+      ],
+      documentTitle: " heading  ONE ",
+      documentFilename: "file.pdf",
+      documentSourcePath: "/docs/file.pdf",
+    });
+    expect(normalized[0]?.embeddingText).toBe("file | /docs/file.pdf\nHEADING one\n\nbody");
+
+    const pipeSegments = chunkBlocks({
+      documentId,
+      blocks: [
+        block({
+          id: "b-pipe",
+          type: "text",
+          text: "Doc | Cap | Heading | columns: A | rows: x",
+          sectionPath: ["Doc", "Heading"],
+        }),
+      ],
+      documentTitle: "Doc",
+    });
+    expect(pipeSegments[0]?.embeddingText).toBe("Doc | Cap | Heading | columns: A | rows: x");
   });
 
   it("keeps surrogate pairs intact when splitting chunks and truncating embeddingText", () => {
@@ -541,6 +755,8 @@ describe("chunkBlocks", () => {
     expect(getChunkingHash("zh")).toBe(getChunkingHash(zh));
     expect(getChunkingHash(en)).not.toBe(getChunkingHash(zh));
     expect(getChunkingHash(en)).not.toBe("5b73ee8854a2075126824709474bf609");
+    expect(getChunkingHash(en)).toBe("4419172da09c0d954bf92e9c2e7efef1");
+    expect(getChunkingHash(zh)).toBe("a4c6085e327c960d2c7a24dcccf1399f");
     expect(
       getChunkingHash({
         language: "en",
