@@ -7,3 +7,32 @@ export function isAbortSignalLike(value: unknown): value is AbortSignal {
     typeof candidate.removeEventListener === "function"
   );
 }
+
+export function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  createError: () => Error,
+): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(createError());
+  return new Promise<T>((resolve, reject) => {
+    function cleanup(): void {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    function onAbort(): void {
+      cleanup();
+      reject(createError());
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
