@@ -19,13 +19,14 @@ export type IngestTargetDecision =
 
 export function resolveIngestTarget(input: ResolveIngestTargetInput): IngestTargetDecision {
   const { documentId, sourceHash, fingerprint, existingByHash, existingByPath } = input;
-  if (existingByHash !== null && existingByPath.length === 0) {
-    // Same content at a different path keeps sourceHash dedupe semantics and
-    // never relocates the existing document (even with force: true).
-    return { kind: "skip", documentId: existingByHash.id };
-  }
   const samePathDocument =
     existingByPath.find((document) => document.sourceHash === sourceHash) ?? null;
+  if (existingByHash !== null && samePathDocument === null) {
+    // Same content at a different path keeps sourceHash dedupe semantics and
+    // never relocates or deletes the existing document (even with force: true),
+    // including when the target path already holds a different document version.
+    return { kind: "skip", documentId: existingByHash.id };
+  }
   if (
     existingByHash !== null &&
     samePathDocument !== null &&

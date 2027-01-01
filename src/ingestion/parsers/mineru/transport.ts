@@ -1,17 +1,10 @@
 import pRetry from "p-retry";
+import { isAbortLike, isTimeoutLike, raceWithAbort } from "../../../abort-signal.js";
 import type { ResolvedMineruConfig } from "../../../config/index.js";
 import { ParserError } from "../../../errors.js";
-import { clipText } from "../../../logging.js";
+import { clipText, errorText } from "../../../logging.js";
 import { RETRIES } from "./constants.js";
-import {
-  abortedParserError,
-  errorText,
-  isAbortLike,
-  isSuccessStatus,
-  isTimeoutLike,
-  raceWithAbort,
-  responseStatus,
-} from "./protocol.js";
+import { abortedParserError, isSuccessStatus, responseStatus } from "./protocol.js";
 
 interface RequestContext {
   method: "GET" | "POST" | "PUT";

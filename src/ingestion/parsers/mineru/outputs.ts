@@ -1,8 +1,8 @@
 import { gunzipSync } from "node:zlib";
 import { ParserError } from "../../../errors.js";
-import { clipText } from "../../../logging.js";
+import { clipText, errorText } from "../../../logging.js";
 import { MAX_DETAIL_CHARS } from "./constants.js";
-import { errorText, isRecord } from "./protocol.js";
+import { isRecord } from "./protocol.js";
 
 export interface OutputData {
   bytes: Uint8Array;

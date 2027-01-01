@@ -27,6 +27,7 @@ export interface IngestEngineLike {
     },
   ): Promise<IngestReport>;
   cleanupStagedInputs?(inputs: readonly IngestInput[]): void;
+  cleanupOrphanedStagedInputs?(referencedReadPaths: ReadonlySet<string>): void;
 }
 
 export interface ExecuteIngestJobInput {

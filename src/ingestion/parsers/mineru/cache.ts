@@ -4,10 +4,10 @@ import path from "node:path";
 import type { ParserSource } from "../../../adapters.js";
 import { sha256Hex } from "../../../domain/ids.js";
 import { ParserError } from "../../../errors.js";
-import { clipText } from "../../../logging.js";
+import { clipText, errorText } from "../../../logging.js";
 import { MAX_DETAIL_CHARS } from "./constants.js";
 import type { OutputData } from "./outputs.js";
-import { errorText, isRecord } from "./protocol.js";
+import { isRecord } from "./protocol.js";
 
 export interface CacheMetadata {
   taskId: string;

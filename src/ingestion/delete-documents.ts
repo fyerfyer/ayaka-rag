@@ -72,12 +72,13 @@ export async function deleteDocuments(
         return { deleted: [], missing };
       }
       const result = store.deleteDocuments(found.map((document) => document.id));
+      let firstError: unknown;
       try {
         if (result.vectorRefs.length > 0) {
           await vectorStore.delete(result.vectorRefs);
         }
       } catch (error) {
-        throw new VectorStoreError(
+        firstError = new VectorStoreError(
           `Failed to delete vector points for deleted documents: ${errorMessage(error)}`,
           { code: "cleanup_failed", retryable: false, cause: error },
         );
@@ -86,13 +87,18 @@ export async function deleteDocuments(
         try {
           artifacts.removeDocumentArtifacts(document.id);
         } catch (error) {
-          if (error instanceof StorageError) throw error;
-          throw new StorageError(
-            `Failed to remove artifacts for document ${document.id}: ${errorMessage(error)}`,
-            { code: "artifact_error", cause: error },
-          );
+          if (firstError === undefined) {
+            firstError =
+              error instanceof StorageError
+                ? error
+                : new StorageError(
+                    `Failed to remove artifacts for document ${document.id}: ${errorMessage(error)}`,
+                    { code: "artifact_error", cause: error },
+                  );
+          }
         }
       }
+      if (firstError !== undefined) throw firstError;
       return {
         deleted: result.deleted.map((document) => ({
           documentId: document.id,

@@ -1,20 +1,18 @@
+import { isAbortLike, raceWithAbort } from "../../../abort-signal.js";
 import type { ParserSource } from "../../../adapters.js";
 import type { ResolvedMineruConfig } from "../../../config/index.js";
 import { ParserError } from "../../../errors.js";
-import { clipText } from "../../../logging.js";
+import { clipText, errorText } from "../../../logging.js";
 import { REQUIRED_OUTPUTS, TERMINAL_STATUSES } from "./constants.js";
 import { decodeOutputBytes, decodeUtf8, type OutputData } from "./outputs.js";
 import {
   abortedParserError,
   describeTaskFailure,
-  errorText,
-  isAbortLike,
   isRecord,
   parseCompleteFileId,
   parseTaskCreated,
   parseTaskPoll,
   parseUploadInfo,
-  raceWithAbort,
   type UploadInfo,
 } from "./protocol.js";
 import type { MineruTransport } from "./transport.js";

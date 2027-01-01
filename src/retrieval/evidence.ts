@@ -9,19 +9,11 @@ import type {
 } from "../contracts/retrieval.js";
 import type { Chunk, RetrievedChunk } from "../domain/chunks.js";
 import type { StoredDocument } from "../domain/documents.js";
+import { pageRange } from "../domain/pages.js";
 import { IndexNotReadyError, StorageError } from "../errors.js";
 import type { EvidenceStore } from "../storage/evidence/index.js";
 import type { FusedHit } from "./fusion.js";
 import { isRecord } from "./search-validation.js";
-
-export function pageRange(pageStart: number, pageEnd: number): number[] {
-  if (pageEnd < pageStart) return [];
-  const pages: number[] = [];
-  for (let page = pageStart; page <= pageEnd; page += 1) {
-    pages.push(page);
-  }
-  return pages;
-}
 
 function mediaFromMetadata(metadata: Record<string, unknown>): MediaReference[] | undefined {
   if (metadata.media === undefined) return undefined;

@@ -291,6 +291,7 @@ export async function cleanupReplacedDocuments(
   replacedDocumentIds: string[],
 ): Promise<void> {
   if (replacedDocumentIds.length === 0) return;
+  let firstError: unknown;
   if (replacedOldChunks.length > 0) {
     try {
       await vectorStore.delete(
@@ -301,15 +302,20 @@ export async function cleanupReplacedDocuments(
         })),
       );
     } catch (error) {
-      throw new VectorStoreError(
+      firstError = new VectorStoreError(
         `Failed to delete stale vector points for replaced documents ${replacedDocumentIds.join(", ")}: ${errorMessage(error)}`,
         { code: "cleanup_failed", retryable: false, cause: error },
       );
     }
   }
   for (const documentId of replacedDocumentIds) {
-    artifacts.removeDocumentArtifacts(documentId);
+    try {
+      artifacts.removeDocumentArtifacts(documentId);
+    } catch (error) {
+      if (firstError === undefined) firstError = error;
+    }
   }
+  if (firstError !== undefined) throw firstError;
 }
 
 export async function cleanupOldChunks(

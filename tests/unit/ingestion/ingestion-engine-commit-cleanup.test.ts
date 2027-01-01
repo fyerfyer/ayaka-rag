@@ -5,6 +5,7 @@ import { makeDocumentId, sha256Hex } from "../../../src/domain/ids.js";
 import { IndexNotReadyError, StorageError, VectorStoreError } from "../../../src/errors.js";
 import { getChunkingHash } from "../../../src/indexing/chunking/index.js";
 import { LexicalIndex } from "../../../src/indexing/lexical.js";
+import { cleanupReplacedDocuments } from "../../../src/ingestion/document-upsert.js";
 import type { IngestionEngine } from "../../../src/ingestion/engine.js";
 import { RetrievalPipeline } from "../../../src/retrieval/pipeline.js";
 import type { ArtifactStore } from "../../../src/storage/artifacts.js";
@@ -312,6 +313,31 @@ describe("IngestionEngine", () => {
     expect(newDoc?.version).toBe(2);
     expect(store.getChunks(newDoc?.id ?? "")).toHaveLength(1);
     expect(vectorStore.points.size).toBe(oldChunkCount + 1);
+    expect(existsSync(path.join(artifacts.dataDir, "artifacts", "sources", oldId))).toBe(false);
+    expect(existsSync(path.join(artifacts.dataDir, "artifacts", "sources", newDoc?.id ?? ""))).toBe(
+      true,
+    );
+  });
+
+  it("attempts artifact cleanup for every replaced document even after one artifact error", async () => {
+    const attempted: string[] = [];
+    const fakeArtifacts = {
+      removeDocumentArtifacts(documentId: string): void {
+        attempted.push(documentId);
+        if (documentId === "doc-first") {
+          throw new StorageError("first artifact removal failed", { code: "artifact_error" });
+        }
+      },
+    } as unknown as ArtifactStore;
+    const error = await cleanupReplacedDocuments(
+      fakeArtifacts,
+      vectorStore,
+      [],
+      ["doc-first", "doc-second"],
+    ).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(StorageError);
+    expect((error as StorageError).code).toBe("artifact_error");
+    expect(attempted).toEqual(["doc-first", "doc-second"]);
   });
 
   it("surfaces artifact cleanup failures explicitly after a replacement commit", async () => {

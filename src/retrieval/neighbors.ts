@@ -1,12 +1,12 @@
 import { RETRIEVAL_POLICY } from "../config/index.js";
 import type { EvidenceRelation, SearchFilters } from "../contracts/retrieval.js";
 import type { Chunk, RetrievedChunk } from "../domain/chunks.js";
+import { pageRange } from "../domain/pages.js";
 import type {
   AdjacentChunkRequest,
   EvidenceStore,
   TableRowChunkRequest,
 } from "../storage/evidence/index.js";
-import { pageRange } from "./evidence.js";
 import { matchesChunkFilters } from "./filters.js";
 
 function sameSectionPath(left: readonly string[], right: readonly string[]): boolean {

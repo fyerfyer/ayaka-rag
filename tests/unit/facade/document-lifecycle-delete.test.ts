@@ -6,8 +6,10 @@ import {
   IndexNotReadyError,
   IngestLockedError,
   InvalidArgumentError,
+  StorageError,
   VectorStoreError,
 } from "../../../src/errors.js";
+import { ArtifactStore } from "../../../src/storage/artifacts.js";
 import { IngestWriteLock } from "../../../src/storage/write-lock.js";
 import type { FakeParser } from "../../fakes/fake-parser.js";
 import type { FakeVectorStore } from "../../fakes/fake-vector-store.js";
@@ -262,7 +264,86 @@ describe("document lifecycle and resolution APIs", () => {
     expect((error as VectorStoreError).retryable).toBe(false);
     expect(error.cause).toBe(cause);
     expect(await instance.getDocument(documentId)).toBeNull();
+    expect(existsSync(path.join(dataDir, "artifacts", "sources", documentId))).toBe(false);
     expect(sqliteCounts(dataDir)).toEqual({ documents: 0, chunks: 0, fts: 0, manifest: 0 });
+    vectorStore.deleteError = null;
+    await expectError(instance.repairIndex(), IndexNotReadyError, "index_missing");
+  });
+
+  it("cleans up remaining artifacts when one artifact removal fails and surfaces artifact_error", async () => {
+    const firstPath = writeDoc("artifact-fail-a.pdf", "artifact-fail-a");
+    const secondPath = writeDoc("artifact-fail-b.pdf", "artifact-fail-b");
+    parser.result = (source) => textResult(source, `artifact failure content ${source.filename}`);
+    const instance = await openRag();
+    const first = await submit(instance, firstPath);
+    const second = await submit(instance, secondPath);
+    const firstId = first.items[0]?.documentId;
+    const secondId = second.items[0]?.documentId;
+    if (firstId === undefined || secondId === undefined) throw new Error("expected document ids");
+
+    const originalRemove = ArtifactStore.prototype.removeDocumentArtifacts;
+    const attempted: string[] = [];
+    ArtifactStore.prototype.removeDocumentArtifacts = function (documentId: string): void {
+      attempted.push(documentId);
+      if (documentId === firstId) {
+        throw new StorageError("cannot remove artifacts", { code: "artifact_error" });
+      }
+      originalRemove.call(this, documentId);
+    };
+    try {
+      const error = await expectError(
+        instance.deleteDocuments({ documentIds: [firstId, secondId] }),
+        StorageError,
+        "artifact_error",
+      );
+      expect(error).toBeInstanceOf(StorageError);
+    } finally {
+      ArtifactStore.prototype.removeDocumentArtifacts = originalRemove;
+    }
+    expect(attempted).toEqual([firstId, secondId]);
+    expect(existsSync(path.join(dataDir, "artifacts", "sources", secondId))).toBe(false);
+    expect(await instance.listDocuments()).toEqual([]);
+    expect(sqliteCounts(dataDir)).toEqual({ documents: 0, chunks: 0, fts: 0, manifest: 0 });
+  });
+
+  it("reconciles orphaned vectors with repairIndex after a non-last deletion cleanup failure", async () => {
+    const firstPath = writeDoc("repair-a.pdf", "repair-a");
+    const secondPath = writeDoc("repair-b.pdf", "repair-b");
+    parser.result = (source) => textResult(source, `repair cleanup content ${source.filename}`);
+    const instance = await openRag();
+    const first = await submit(instance, firstPath);
+    const second = await submit(instance, secondPath);
+    const firstId = first.items[0]?.documentId;
+    const secondId = second.items[0]?.documentId;
+    if (firstId === undefined || secondId === undefined) throw new Error("expected document ids");
+    const cause = new VectorStoreError("delete failed", {
+      code: "operation_failed",
+      retryable: false,
+    });
+    vectorStore.deleteError = cause;
+    await expectError(
+      instance.deleteDocuments({ documentIds: [firstId] }),
+      VectorStoreError,
+      "cleanup_failed",
+    );
+    expect(await instance.getDocument(firstId)).toBeNull();
+    expect(await instance.getDocument(secondId)).not.toBeNull();
+    expect(vectorStore.points.size).toBe(2);
+    vectorStore.deleteError = null;
+
+    const beforeStatus = await instance.status();
+    expect(beforeStatus.state).toBe("not_ready");
+    expect(beforeStatus.issues.map((issue) => issue.code)).toContain("vector_count_mismatch");
+    const repair = await instance.repairIndex();
+    expect(repair).toMatchObject({
+      expectedPoints: 1,
+      existingPoints: 2,
+      orphanPointsDeleted: 1,
+      missingPointsReembedded: 0,
+    });
+    expect(vectorStore.points.size).toBe(1);
+    expect([...vectorStore.points.values()][0]?.documentId).toBe(secondId);
+    expect((await instance.status()).state).toBe("ready");
   });
 
   it("validates delete targets strictly", async () => {

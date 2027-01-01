@@ -1,7 +1,8 @@
 import pRetry from "p-retry";
+import { abortReason, isAbortLike, isTimeoutLike, raceWithAbort } from "../abort-signal.js";
 import type { ResolvedEmbeddingConfig } from "../config/index.js";
 import { EmbeddingError } from "../errors.js";
-import { clipText, redactSecrets } from "../logging.js";
+import { clipText, errorText, redactionSecrets, redactSecrets } from "../logging.js";
 
 interface EmbeddingClientOptions {
   fetchImpl?: typeof fetch;
@@ -19,51 +20,6 @@ interface ParsedEmbeddingItem {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function errorText(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  return "unknown error";
-}
-
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-}
-
-function isTimeoutLike(error: unknown): boolean {
-  if (error instanceof Error) {
-    return error.name === "TimeoutError" || /timed?\s*out|timeout/i.test(error.message);
-  }
-  return false;
-}
-
-function isAbortLike(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
-}
-
-async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) throw abortReason(signal);
-  return await new Promise<T>((resolve, reject) => {
-    function cleanup() {
-      signal.removeEventListener("abort", onAbort);
-    }
-    function onAbort() {
-      cleanup();
-      reject(abortReason(signal));
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        cleanup();
-        resolve(value);
-      },
-      (error: unknown) => {
-        cleanup();
-        reject(error);
-      },
-    );
-  });
 }
 
 function l2Normalize(vector: number[]): number[] {
@@ -172,12 +128,16 @@ export class EmbeddingClient {
       if (signal?.aborted) {
         if (error instanceof EmbeddingError && error.code === "aborted") throw error;
         throw new EmbeddingError(
-          `embedding request aborted: ${clipText(redactSecrets(errorText(error), [this.config.apiKey]))}`,
+          `embedding request aborted: ${clipText(this.redactEndpoint(errorText(error)))}`,
           { code: "aborted", retryable: false, cause: error },
         );
       }
       throw error;
     }
+  }
+
+  private redactEndpoint(text: string): string {
+    return redactSecrets(text, redactionSecrets(this.config.apiKey, this.config.endpoint));
   }
 
   private async requestBatch(
@@ -228,7 +188,9 @@ export class EmbeddingClient {
     if (status < 200 || status >= 300) {
       const retryable = status === 429 || status >= 500;
       throw new EmbeddingError(
-        `embedding request POST ${url} failed with status ${status} (attempt ${attemptNumber}): ${clipText(redactSecrets(bodyText, [this.config.apiKey]))}`,
+        this.redactEndpoint(
+          `embedding request POST ${url} failed with status ${status} (attempt ${attemptNumber}): ${clipText(bodyText)}`,
+        ),
         { code: "http_error", retryable, status },
       );
     }
@@ -244,25 +206,31 @@ export class EmbeddingClient {
   ): EmbeddingError {
     if (externalSignal?.aborted) {
       return new EmbeddingError(
-        `embedding request POST ${url} aborted (attempt ${attemptNumber})`,
+        this.redactEndpoint(`embedding request POST ${url} aborted (attempt ${attemptNumber})`),
         { code: "aborted", retryable: false, cause: error },
       );
     }
-    const detail = clipText(redactSecrets(errorText(error), [this.config.apiKey]));
+    const detail = clipText(this.redactEndpoint(errorText(error)));
     if (timeoutSignal.aborted || isTimeoutLike(error)) {
       return new EmbeddingError(
-        `embedding request POST ${url} timed out after ${this.config.timeoutMs}ms (attempt ${attemptNumber}): ${detail}`,
+        this.redactEndpoint(
+          `embedding request POST ${url} timed out after ${this.config.timeoutMs}ms (attempt ${attemptNumber}): ${detail}`,
+        ),
         { code: "timeout", retryable: true, cause: error },
       );
     }
     if (isAbortLike(error)) {
       return new EmbeddingError(
-        `embedding request POST ${url} aborted (attempt ${attemptNumber}): ${detail}`,
+        this.redactEndpoint(
+          `embedding request POST ${url} aborted (attempt ${attemptNumber}): ${detail}`,
+        ),
         { code: "aborted", retryable: false, cause: error },
       );
     }
     return new EmbeddingError(
-      `embedding request POST ${url} failed with network error (attempt ${attemptNumber}): ${detail}`,
+      this.redactEndpoint(
+        `embedding request POST ${url} failed with network error (attempt ${attemptNumber}): ${detail}`,
+      ),
       { code: "network_error", retryable: true, cause: error },
     );
   }
@@ -273,10 +241,12 @@ export class EmbeddingClient {
     url: string,
     attemptNumber: number,
   ): number[][] {
-    const redactedBody = clipText(redactSecrets(bodyText, [this.config.apiKey]));
+    const redactedBody = clipText(this.redactEndpoint(bodyText));
     const invalid = (detail: string, cause?: unknown): EmbeddingError =>
       new EmbeddingError(
-        `embedding response from POST ${url} ${detail} (attempt ${attemptNumber}): ${redactedBody}`,
+        this.redactEndpoint(
+          `embedding response from POST ${url} ${detail} (attempt ${attemptNumber}): ${redactedBody}`,
+        ),
         { code: "invalid_response", retryable: false, cause },
       );
 
@@ -340,7 +310,9 @@ export class EmbeddingClient {
     for (const row of rows) {
       if (row.embedding.length !== expectedDimension) {
         throw new EmbeddingError(
-          `embedding dimension mismatch from POST ${url}: expected ${expectedDimension}, received ${row.embedding.length} (attempt ${attemptNumber})`,
+          this.redactEndpoint(
+            `embedding dimension mismatch from POST ${url}: expected ${expectedDimension}, received ${row.embedding.length} (attempt ${attemptNumber})`,
+          ),
           { code: "dimension_mismatch", retryable: false },
         );
       }

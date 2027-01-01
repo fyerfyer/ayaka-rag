@@ -260,6 +260,7 @@ describe("scope guards", () => {
       "errors.ts",
       "index.ts",
       "job-execution.ts",
+      "staged-sweep.ts",
       "store-internals.ts",
       "store.ts",
       "types.ts",

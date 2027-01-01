@@ -407,6 +407,76 @@ describe("EmbeddingClient", () => {
     expect(error.message).not.toContain("e".repeat(600));
   });
 
+  it("redacts endpoint credentials, query tokens and API keys from errors", async () => {
+    const endpoint = "https://user:secret-pass@embed.test/v1/embeddings?token=endpoint-token";
+    const apiKey = "sk-secret-key";
+    const http = createFetch(
+      async () =>
+        new Response(`failed ${endpoint} token=endpoint-token key=${apiKey}`, { status: 500 }),
+    );
+    const httpClient = new EmbeddingClient(embeddingConfig({ endpoint, apiKey }), {
+      fetchImpl: http.fetchImpl,
+      retry: fastRetry(),
+    });
+    const httpError = await captureError(() => httpClient.embed(["hello"]));
+    for (const leaked of [endpoint, "secret-pass", "endpoint-token", apiKey]) {
+      expect(httpError.message).not.toContain(leaked);
+    }
+
+    const network = createFetch(async () => {
+      throw new TypeError(`connect failed to ${endpoint} with ${apiKey}`);
+    });
+    const networkClient = new EmbeddingClient(embeddingConfig({ endpoint, apiKey }), {
+      fetchImpl: network.fetchImpl,
+      retry: fastRetry(),
+    });
+    const networkError = await captureError(() => networkClient.embed(["hello"]));
+    for (const leaked of [endpoint, "secret-pass", "endpoint-token", apiKey]) {
+      expect(networkError.message).not.toContain(leaked);
+    }
+
+    const invalid = createFetch(
+      async () => new Response(`not json ${endpoint} ${apiKey}`, { status: 200 }),
+    );
+    const invalidClient = new EmbeddingClient(embeddingConfig({ endpoint, apiKey }), {
+      fetchImpl: invalid.fetchImpl,
+      retry: fastRetry(),
+    });
+    const invalidError = await captureError(() => invalidClient.embed(["hello"]));
+    expect(invalidError.code).toBe("invalid_response");
+    for (const leaked of [endpoint, "secret-pass", "endpoint-token", apiKey]) {
+      expect(invalidError.message).not.toContain(leaked);
+    }
+
+    const timeout = createFetch(async () => await new Promise<Response>(() => {}));
+    const timeoutClient = new EmbeddingClient(embeddingConfig({ endpoint, apiKey, timeoutMs: 5 }), {
+      fetchImpl: timeout.fetchImpl,
+      retry: fastRetry(),
+    });
+    const timeoutError = await captureError(() => timeoutClient.embed(["hello"]));
+    expect(timeoutError.code).toBe("timeout");
+    for (const leaked of [endpoint, "secret-pass", "endpoint-token", apiKey]) {
+      expect(timeoutError.message).not.toContain(leaked);
+    }
+
+    const controller = new AbortController();
+    const abort = createFetch(async () => {
+      queueMicrotask(() => controller.abort());
+      return await new Promise<Response>(() => {});
+    });
+    const abortClient = new EmbeddingClient(embeddingConfig({ endpoint, apiKey }), {
+      fetchImpl: abort.fetchImpl,
+      retry: fastRetry(),
+    });
+    const abortError = await captureError(() =>
+      abortClient.embed(["hello"], { signal: controller.signal }),
+    );
+    expect(abortError.code).toBe("aborted");
+    for (const leaked of [endpoint, "secret-pass", "endpoint-token", apiKey]) {
+      expect(abortError.message).not.toContain(leaked);
+    }
+  });
+
   it("does not retry or call fetch when already aborted", async () => {
     const { fetchImpl, calls } = createFetch(async () =>
       jsonResponse({ data: [{ embedding: [1] }] }),

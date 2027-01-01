@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import type { Dirent } from "node:fs";
 import {
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -159,6 +161,48 @@ export class ArtifactStore {
         `Failed to remove staged submission ${stagedPath}: ${errorMessage(error)}`,
         { code: "artifact_error", cause: error },
       );
+    }
+  }
+
+  sweepUnreferencedStagedSubmissions(referencedReadPaths: ReadonlySet<string>): void {
+    const submissionsRoot = path.resolve(this.dataDir, "cache", "submissions");
+    const referencedDirs = new Set<string>();
+    for (const stagedPath of referencedReadPaths) {
+      const target = path.resolve(stagedPath);
+      const relative = path.relative(submissionsRoot, target);
+      if (
+        relative.length === 0 ||
+        relative === ".." ||
+        relative.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relative)
+      ) {
+        continue;
+      }
+      const firstSegment = relative.split(path.sep)[0];
+      if (firstSegment !== undefined && firstSegment.length > 0) {
+        referencedDirs.add(firstSegment);
+      }
+    }
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(submissionsRoot, { withFileTypes: true });
+    } catch (error) {
+      if (isErrnoCode(error, "ENOENT")) return;
+      throw new StorageError(
+        `Failed to scan staged submissions ${submissionsRoot}: ${errorMessage(error)}`,
+        { code: "artifact_error", cause: error },
+      );
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || referencedDirs.has(entry.name)) continue;
+      try {
+        rmSync(path.join(submissionsRoot, entry.name), { recursive: true, force: true });
+      } catch (error) {
+        throw new StorageError(
+          `Failed to remove unreferenced staged submission ${entry.name}: ${errorMessage(error)}`,
+          { code: "artifact_error", cause: error },
+        );
+      }
     }
   }
 

@@ -8,6 +8,12 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return "unknown error";
+}
+
 export function sanitizeErrorMessage(error: unknown, maxLength = 500): string {
   const raw = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   return clipText(raw.replace(/\s+/g, " ").trim(), maxLength);
@@ -20,6 +26,28 @@ export function redactSecrets(text: string, secrets: readonly (string | undefine
     redacted = redacted.split(secret).join("[REDACTED]");
   }
   return redacted;
+}
+
+export function redactionSecrets(apiKey: string | undefined, endpoint: string): readonly string[] {
+  const secrets = new Set<string>();
+  if (apiKey) secrets.add(apiKey);
+  if (endpoint) {
+    secrets.add(endpoint);
+    try {
+      const url = new URL(endpoint);
+      if (url.username) secrets.add(url.username);
+      if (url.password) secrets.add(url.password);
+      if (url.search) {
+        secrets.add(url.search);
+        for (const value of url.searchParams.values()) {
+          if (value) secrets.add(value);
+        }
+      }
+    } catch {
+      // Non-URL strings are only redacted as a whole via the endpoint entry.
+    }
+  }
+  return [...secrets];
 }
 
 export interface LogEntry {

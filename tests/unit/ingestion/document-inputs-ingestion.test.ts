@@ -289,4 +289,142 @@ describe("document inputs end to end", () => {
     expect(updatedSearch.hits[0]?.citation.documentId).toBe(newId);
     expect(updatedSearch.hits[0]?.citation.source.version).toBe(2);
   });
+
+  it("keeps indexVersion for metadata-only updates and same-content forced re-parses", async () => {
+    const instance = await openRag();
+    const content = bytes("index version stable content");
+    const first = await (
+      await instance.submitDocuments({
+        data: content,
+        filename: "version-stable.pdf",
+        metadata: { tenant: "v1" },
+      })
+    ).wait({ timeoutMs: 5000 });
+    const documentId = first.items[0]?.documentId;
+    if (documentId === undefined) throw new Error("expected documentId");
+    const before = await instance.status();
+    expect(before.state).toBe("ready");
+
+    const metadataReport = await (
+      await instance.submitDocuments({
+        data: content,
+        filename: "version-stable.pdf",
+        metadata: { tenant: "v2" },
+      })
+    ).wait({ timeoutMs: 5000 });
+    expect(metadataReport).toMatchObject({ total: 1, ingested: 1, skipped: 0, failed: 0 });
+    const afterMetadata = await instance.status();
+    expect(afterMetadata.indexVersion).toBe(before.indexVersion);
+    expect(afterMetadata.counts).toEqual(before.counts);
+    expect(await instance.getDocument(documentId)).toMatchObject({
+      version: 1,
+      userMetadata: { tenant: "v2" },
+    });
+
+    const forcedReport = await (
+      await instance.submitDocuments(
+        { data: content, filename: "version-stable.pdf", metadata: { tenant: "v2" } },
+        { force: true },
+      )
+    ).wait({ timeoutMs: 5000 });
+    expect(forcedReport).toMatchObject({ total: 1, ingested: 1, skipped: 0, failed: 0 });
+    const afterForce = await instance.status();
+    expect(afterForce.indexVersion).toBe(before.indexVersion);
+    expect(await instance.getDocument(documentId)).toMatchObject({
+      version: 1,
+      userMetadata: { tenant: "v2" },
+    });
+  });
+
+  it("skips duplicate content within the same batch and preserves the first path", async () => {
+    const instance = await openRag();
+    const docsDir = path.join(tempDir, "same-batch");
+    mkdirSync(docsDir, { recursive: true });
+    const firstPath = path.join(docsDir, "first.pdf");
+    const secondPath = path.join(docsDir, "second.pdf");
+    const sameContent = "same-batch duplicate content alpha";
+    writeFileSync(firstPath, sameContent);
+    writeFileSync(secondPath, sameContent);
+
+    const report = await (await instance.submitDocuments([firstPath, secondPath])).wait({
+      timeoutMs: 5000,
+    });
+    expect(report).toMatchObject({ total: 2, ingested: 1, skipped: 1, failed: 0 });
+    expect(report.items[0]).toMatchObject({
+      path: firstPath,
+      status: "ingested",
+      filename: "first.pdf",
+    });
+    const firstId = report.items[0]?.documentId;
+    if (firstId === undefined) throw new Error("expected first document id");
+    expect(report.items[1]).toMatchObject({
+      path: secondPath,
+      status: "skipped",
+      documentId: firstId,
+      reason: "already_ingested",
+    });
+
+    const documents = await instance.listDocuments();
+    expect(documents).toHaveLength(1);
+    expect(documents[0]).toMatchObject({
+      id: firstId,
+      sourcePath: firstPath,
+      filename: "first.pdf",
+      version: 1,
+    });
+    expect(stagedFiles(dataDir)).toEqual([]);
+  });
+
+  it("does not relocate or delete existing documents when a path changes to another path's content", async () => {
+    const instance = await openRag();
+    const docsDir = path.join(tempDir, "cross-path");
+    mkdirSync(docsDir, { recursive: true });
+    const pathA = path.join(docsDir, "a.pdf");
+    const pathB = path.join(docsDir, "b.pdf");
+    writeFileSync(pathA, "content H1 alpha");
+    writeFileSync(pathB, "content H2 beta");
+
+    const first = await (await instance.submitDocuments([pathA, pathB])).wait({ timeoutMs: 5000 });
+    expect(first).toMatchObject({ total: 2, ingested: 2, skipped: 0, failed: 0 });
+    const idA = first.items[0]?.documentId;
+    const idB = first.items[1]?.documentId;
+    if (idA === undefined || idB === undefined) throw new Error("expected document ids");
+
+    writeFileSync(pathB, "content H1 alpha");
+    for (const force of [false, true]) {
+      const collision = await (await instance.submitDocuments([pathB], { force })).wait({
+        timeoutMs: 5000,
+      });
+      expect(collision).toMatchObject({ total: 1, ingested: 0, skipped: 1, failed: 0 });
+      expect(collision.items[0]).toMatchObject({
+        path: pathB,
+        status: "skipped",
+        documentId: idA,
+        reason: "already_ingested",
+      });
+    }
+
+    const documents = await instance.listDocuments();
+    expect(
+      documents
+        .map((document) => ({
+          id: document.id,
+          sourcePath: document.sourcePath,
+          sourceHash: document.sourceHash,
+          version: document.version,
+        }))
+        .sort((left, right) => (left.sourcePath < right.sourcePath ? -1 : 1)),
+    ).toEqual([
+      { id: idA, sourcePath: pathA, sourceHash: sha256Hex("content H1 alpha"), version: 1 },
+      { id: idB, sourcePath: pathB, sourceHash: sha256Hex("content H2 beta"), version: 1 },
+    ]);
+    expect(await instance.getDocument(idA)).toMatchObject({
+      sourcePath: pathA,
+      filename: "a.pdf",
+    });
+    expect(await instance.getDocument(idB)).toMatchObject({
+      sourcePath: pathB,
+      filename: "b.pdf",
+    });
+  });
 });

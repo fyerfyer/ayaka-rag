@@ -3,19 +3,13 @@ import type { UserMetadata } from "../contracts/documents.js";
 import type { Chunk } from "../domain/chunks.js";
 import type { StoredDocument } from "../domain/documents.js";
 import { sha256Hex, utcNow } from "../domain/ids.js";
+import { pageRange } from "../domain/pages.js";
 import { EmbeddingError } from "../errors.js";
 
 function stripFinalExtension(filename: string): string {
   const dotIndex = filename.lastIndexOf(".");
   if (dotIndex <= 0) return filename;
   return filename.slice(0, dotIndex);
-}
-
-function pageRange(pageStart: number, pageEnd: number): number[] {
-  const pages: number[] = [];
-  if (pageEnd < pageStart) return pages;
-  for (let page = pageStart; page <= pageEnd; page += 1) pages.push(page);
-  return pages;
 }
 
 export function buildDocument(input: {

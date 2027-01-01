@@ -3,6 +3,7 @@ import os from "node:os";
 import { sanitizeErrorMessage } from "../../logging.js";
 import { toWaitError } from "./errors.js";
 import { processClaimedJob } from "./job-execution.js";
+import { sweepOrphanedStagedInputs } from "./staged-sweep.js";
 import { claimNextJob, recoverStalled } from "./store.js";
 import type { QueueContext } from "./types.js";
 
@@ -50,6 +51,13 @@ export class SqliteQueueWorker {
       wake: null,
       wakeListener,
     };
+    const sweepStagedInputs = (): void => {
+      try {
+        sweepOrphanedStagedInputs(ctx.db, ctx.engine);
+      } catch (error) {
+        onError(toWaitError(error));
+      }
+    };
     ctx.emitter.on("wake", wakeListener);
 
     try {
@@ -62,6 +70,7 @@ export class SqliteQueueWorker {
         ctx.emitter.emit(`job:${id}`);
       }
       if (recovered.requeued.length > 0) ctx.emitter.emit("wake");
+      sweepStagedInputs();
     } catch (error) {
       ctx.emitter.off("wake", wakeListener);
       throw toWaitError(error);
@@ -79,6 +88,7 @@ export class SqliteQueueWorker {
           ctx.emitter.emit(`job:${id}`);
         }
         if (recovered.requeued.length > 0) ctx.emitter.emit("wake");
+        sweepStagedInputs();
       } catch (error) {
         onError(toWaitError(error));
       }
@@ -115,6 +125,8 @@ export class SqliteQueueWorker {
           await processClaimedJob(ctx, claim.job, runtime.ownerId, onError);
         } catch (error) {
           onError(toWaitError(error));
+        } finally {
+          sweepStagedInputs();
         }
       }
     };

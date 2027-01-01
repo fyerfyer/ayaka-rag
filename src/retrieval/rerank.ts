@@ -1,7 +1,8 @@
 import pRetry from "p-retry";
+import { abortReason, isAbortLike, isTimeoutLike, raceWithAbort } from "../abort-signal.js";
 import { RERANK_HTTP_POLICY, type ResolvedRerankConfig } from "../config/index.js";
 import { RerankError } from "../errors.js";
-import { clipText, redactSecrets } from "../logging.js";
+import { clipText, errorText, redactionSecrets, redactSecrets } from "../logging.js";
 
 export interface RerankHit {
   index: number;
@@ -21,51 +22,6 @@ const MAX_ERROR_DETAIL_CHARS = 400;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function errorText(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  return "unknown error";
-}
-
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-}
-
-function isTimeoutLike(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error.name === "TimeoutError" || /timed?\s*out|timeout/i.test(error.message))
-  );
-}
-
-function isAbortLike(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
-}
-
-async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) throw abortReason(signal);
-  return await new Promise<T>((resolve, reject) => {
-    function cleanup(): void {
-      signal.removeEventListener("abort", onAbort);
-    }
-    function onAbort(): void {
-      cleanup();
-      reject(abortReason(signal));
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        cleanup();
-        resolve(value);
-      },
-      (error: unknown) => {
-        cleanup();
-        reject(error);
-      },
-    );
-  });
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -147,7 +103,7 @@ export class RerankClient {
       const attempts = Math.max(1, lastAttempt);
       throw new RerankError(
         clipText(
-          `rerank request failed: ${clipText(redactSecrets(errorText(error), [this.config.apiKey, this.config.endpoint]), MAX_ERROR_DETAIL_CHARS)}`,
+          `rerank request failed: ${clipText(this.sanitizeDetail(errorText(error)), MAX_ERROR_DETAIL_CHARS)}`,
           500,
         ),
         {
@@ -166,7 +122,7 @@ export class RerankClient {
 
   private sanitizeDetail(bodyText: string): string {
     return clipText(
-      redactSecrets(bodyText, [this.config.apiKey, this.config.endpoint])
+      redactSecrets(bodyText, redactionSecrets(this.config.apiKey, this.config.endpoint))
         .replace(/\s+/g, " ")
         .trim(),
       MAX_ERROR_DETAIL_CHARS,
@@ -174,7 +130,10 @@ export class RerankClient {
   }
 
   private sanitizeErrorMessage(message: string): string {
-    return clipText(redactSecrets(message, [this.config.apiKey, this.config.endpoint]), 500);
+    return clipText(
+      redactSecrets(message, redactionSecrets(this.config.apiKey, this.config.endpoint)),
+      500,
+    );
   }
 
   private async request(

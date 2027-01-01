@@ -4,6 +4,7 @@ import { PROJECTION_CONFIG } from "../../../src/config/index.js";
 import type { Chunk } from "../../../src/domain/chunks.js";
 import type { StoredDocument } from "../../../src/domain/documents.js";
 import { makeChunkContentHash, makeChunkId, sha256Hex } from "../../../src/domain/ids.js";
+import { pageRange } from "../../../src/domain/pages.js";
 import { LexicalIndex } from "../../../src/indexing/lexical.js";
 import {
   RetrievalPipeline,
@@ -29,12 +30,6 @@ export function makeKeywordEmbedder(): FakeEmbedder {
     dimension: 4,
     response: (texts) => texts.map(keywordVector),
   });
-}
-
-export function pageRange(pageStart: number, pageEnd: number): number[] {
-  const pages: number[] = [];
-  for (let page = pageStart; page <= pageEnd; page += 1) pages.push(page);
-  return pages;
 }
 
 export function makeDocument(

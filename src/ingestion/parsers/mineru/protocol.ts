@@ -1,3 +1,4 @@
+import { abortReason } from "../../../abort-signal.js";
 import { ParserError } from "../../../errors.js";
 import { clipText } from "../../../logging.js";
 import { MAX_DETAIL_CHARS } from "./constants.js";
@@ -12,16 +13,6 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function errorText(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  return "unknown error";
-}
-
-export function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-}
-
 export function abortedParserError(
   context: string,
   signal: AbortSignal,
@@ -32,41 +23,6 @@ export function abortedParserError(
     code: "aborted",
     retryable: false,
     cause: reason,
-  });
-}
-
-export function isTimeoutLike(error: unknown): boolean {
-  if (error instanceof Error) {
-    return error.name === "TimeoutError" || /timed?\s*out|timeout/i.test(error.message);
-  }
-  return false;
-}
-
-export function isAbortLike(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
-}
-
-export async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) throw abortReason(signal);
-  return await new Promise<T>((resolve, reject) => {
-    function cleanup() {
-      signal.removeEventListener("abort", onAbort);
-    }
-    function onAbort() {
-      cleanup();
-      reject(abortReason(signal));
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        cleanup();
-        resolve(value);
-      },
-      (error: unknown) => {
-        cleanup();
-        reject(error);
-      },
-    );
   });
 }
 

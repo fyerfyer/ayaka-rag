@@ -9,13 +9,14 @@ import type {
 } from "../../contracts/jobs.js";
 import { JobError } from "../../errors.js";
 import type { IngestInput } from "../../ingestion/inputs.js";
-import { type LogSink, writeDefaultLog } from "../../logging.js";
+import { type LogSink, sanitizeErrorMessage, writeDefaultLog } from "../../logging.js";
 import type { Db } from "../../storage/sqlite.js";
 import { CANCEL_REASON_PREFIX, DEFAULT_CANCEL_REASON, INGEST_JOB_NAME } from "../constants.js";
 import { autoJobId, buildIngestJobData } from "../job-data.js";
 import { parseIngestReportJson, parseJobProgressJson } from "../progress.js";
 import type { IngestEngineLike } from "../worker-core.js";
 import { toWaitError } from "./errors.js";
+import { sweepOrphanedStagedInputs } from "./staged-sweep.js";
 import { cancelJob, enqueueJob, getJob, retryJob } from "./store.js";
 import type { RetentionConfig } from "./types.js";
 import { waitForJob } from "./wait.js";
@@ -32,6 +33,8 @@ export interface SqliteQueueBackendOptions {
 export class SqliteQueueBackend {
   private readonly db: Db;
   private readonly queueConfig: ResolvedQueueConfig;
+  private readonly engine: IngestEngineLike;
+  private readonly logger: LogSink;
   private readonly now: () => number;
   private readonly emitter = new EventEmitter();
   private readonly waiters = new Set<(error: Error) => void>();
@@ -42,18 +45,35 @@ export class SqliteQueueBackend {
   constructor(options: SqliteQueueBackendOptions) {
     this.db = options.db;
     this.queueConfig = options.queueConfig;
+    this.engine = options.engine;
+    this.logger = options.logger ?? writeDefaultLog;
     this.now = options.now ?? Date.now;
-    const engine = options.engine;
-    const logger = options.logger ?? writeDefaultLog;
     this.worker = new SqliteQueueWorker({
       db: this.db,
       queueConfig: this.queueConfig,
-      engine,
+      engine: this.engine,
       now: this.now,
-      logger,
+      logger: this.logger,
       emitter: this.emitter,
       retention: () => this.retention(),
     });
+  }
+
+  private sweepStagedSubmissions(): void {
+    try {
+      sweepOrphanedStagedInputs(this.db, this.engine);
+    } catch (error) {
+      try {
+        this.logger({
+          level: "error",
+          scope: "queue",
+          message: sanitizeErrorMessage(error),
+          error,
+        });
+      } catch {
+        // A faulty internal log sink must not break queue operations.
+      }
+    }
   }
 
   private retention(): RetentionConfig {
@@ -99,6 +119,7 @@ export class SqliteQueueBackend {
         retryable: false,
       });
     }
+    this.sweepStagedSubmissions();
     this.emitter.emit("wake");
     this.emitter.emit(`job:${id}`);
     return { id };
@@ -160,6 +181,7 @@ export class SqliteQueueBackend {
       { id, reason: reasonText, now: this.now() },
       this.retention(),
     );
+    this.sweepStagedSubmissions();
     if (outcome === "removed") {
       this.emitter.emit("wake");
       this.emitter.emit(`cancel:${id}`);

@@ -40,18 +40,20 @@ function validateHttpEndpoint(value: string, label: string): string {
   let parsed: URL;
   try {
     parsed = new URL(value);
-  } catch (error) {
-    throw new ConfigError(
-      `${label} must be a valid http(s) URL (received ${JSON.stringify(value)})`,
-      { code: "invalid_config", cause: error },
-    );
+  } catch {
+    // Never echo the raw value or attach the native URL TypeError as cause:
+    // Node's TypeError.input contains the raw URL including userinfo/query tokens.
+    throw new ConfigError(`${label} must be a valid http(s) URL`, {
+      code: "invalid_config",
+      cause: Object.assign(new Error("Invalid http(s) URL"), { code: "ERR_INVALID_URL" }),
+    });
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new ConfigError(
-      `${label} must use http or https protocol (received ${JSON.stringify(parsed.protocol)})`,
-      { code: "invalid_config" },
-    );
+    throw new ConfigError(`${label} must use http or https protocol`, {
+      code: "invalid_config",
+    });
   }
+  // URL parsing normalizes hostname; a non-empty hostname is required.
   if (parsed.hostname.length === 0) {
     throw new ConfigError(`${label} must include a hostname`, { code: "invalid_config" });
   }

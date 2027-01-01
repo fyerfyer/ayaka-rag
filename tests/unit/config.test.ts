@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
 import type { Parser, VectorStore } from "../../src/adapters.js";
 import { resolveConfig } from "../../src/config/index.js";
@@ -166,6 +167,42 @@ describe("resolveConfig", () => {
       expect(() =>
         resolveConfig({ ...baseConfig(), embedding: oldEmbedding } as unknown as RagConfig, {}),
       ).toThrow(ConfigError);
+    }
+  });
+
+  it("does not echo credential-bearing endpoint values in endpoint validation errors", () => {
+    const rawEndpoint = "http://user:secret-pass@bad host/v1/embeddings?token=secret-token";
+    try {
+      resolveConfig(
+        { ...baseConfig(), embedding: { endpoint: rawEndpoint, model: "fake-model" } },
+        {},
+      );
+      throw new Error("expected ConfigError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      const message = (error as ConfigError).message;
+      expect(message).toContain("embedding.endpoint");
+      expect(message).not.toContain("user:secret-pass");
+      expect(message).not.toContain("secret-pass");
+      expect(message).not.toContain("secret-token");
+      const inspected = inspect(error, { depth: 10 });
+      expect(inspected).not.toContain("user:secret-pass");
+      expect(inspected).not.toContain("secret-pass");
+      expect(inspected).not.toContain("secret-token");
+    }
+    for (const invalid of [
+      "ftp://user:secret-pass@embed.test/v1/embeddings?token=secret-token",
+      "file:///tmp/secret-token",
+    ]) {
+      try {
+        resolveConfig({ ...baseConfig(), embedding: { endpoint: invalid, model: "m" } }, {});
+        throw new Error("expected ConfigError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(ConfigError);
+        const message = (error as ConfigError).message;
+        expect(message).not.toContain("secret-pass");
+        expect(message).not.toContain("secret-token");
+      }
     }
   });
 

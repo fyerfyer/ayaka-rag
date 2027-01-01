@@ -4,6 +4,7 @@ import type { Parser, VectorStore } from "../adapters.js";
 import { PROJECTION_CONFIG, PROJECTION_VERSION } from "../config/index.js";
 import type { IngestItemReport, IngestReport } from "../contracts/jobs.js";
 import type { AddDocumentsOptions, IngestEvent } from "../domain/ingest.js";
+import { NORMALIZER_VERSION } from "../domain/versions.js";
 import { InvalidArgumentError } from "../errors.js";
 import { getChunkingHash } from "../indexing/chunking/index.js";
 import type { TableProjectionLabels } from "../indexing/table-projections.js";
@@ -21,6 +22,7 @@ import { embeddingCompatibilityInput } from "./embedding-config.js";
 import { emitFailedItem, emitSkippedItem, parseWave } from "./engine-parse.js";
 import { type IngestInput, validateIngestInputs } from "./inputs.js";
 import { validateInputPaths } from "./paths.js";
+import { resolveIngestTarget } from "./versioning.js";
 
 export interface IngestionEngineOptions {
   store: EvidenceStore;
@@ -207,7 +209,29 @@ export class IngestionEngine {
             items.push(emitSkippedItem(outcome.ref.path, outcome.documentId, emit));
             continue;
           }
-          const item = await this.documentProcessor.process(outcome.ref, outcome, {
+          // Re-resolve against the current store before committing: concurrent
+          // parsing in this wave may have committed another entry with the same
+          // content hash at a different path, or changed the same-path state.
+          const refreshedTarget = resolveIngestTarget({
+            documentId: outcome.documentId,
+            sourceHash: outcome.sourceHash,
+            fingerprint: outcome.fingerprint,
+            expectedNormalizerVersion: this.options.parser.normalizerVersion ?? NORMALIZER_VERSION,
+            metadata: outcome.metadata,
+            force: opts.force === true,
+            existingByHash: this.options.store.getDocumentByHash(outcome.sourceHash),
+            existingByPath: this.options.store.getDocumentsBySourcePath(outcome.ref.path),
+          });
+          if (refreshedTarget.kind === "skip") {
+            items.push(emitSkippedItem(outcome.ref.path, refreshedTarget.documentId, emit));
+            continue;
+          }
+          const refreshedOutcome = {
+            ...outcome,
+            version: refreshedTarget.version,
+            replaceDocumentIds: refreshedTarget.replaceDocumentIds,
+          };
+          const item = await this.documentProcessor.process(outcome.ref, refreshedOutcome, {
             emit,
             signal: controller.signal,
             externalSignal,
@@ -269,6 +293,10 @@ export class IngestionEngine {
     for (const input of inputs) {
       this.cleanupStaged(input.readPath, input.staged);
     }
+  }
+
+  cleanupOrphanedStagedInputs(referencedReadPaths: ReadonlySet<string>): void {
+    this.options.artifacts.sweepUnreferencedStagedSubmissions(referencedReadPaths);
   }
 
   private cleanupStaged(readPath: string, staged: boolean): void {
