@@ -38,7 +38,7 @@ const result = await rag.search("what is the refund policy?", {
 
 - 首次 `search()`（或进程内首次遇到某个 `manifest.indexVersion`）执行完整深度校验：manifest、corpus/chunk/dense-text hashes、index 兼容性（embedding model/normalize/`maxInputChars`/`queryPrefix`/`documentPrefix`、chunking/projection/vectorStore；旧 manifest 缺新字段按默认 `maxInputChars=12000` 与空前缀解释）、lexical projection、manifest counts、vector store count。`chunkingHash` 包含 segmentation 语义版本（当前 3）与 embedding surface 语义版本（当前 2），旧分块语义建立的索引会报 `IndexNotReadyError(code="index_stale")`，需重新入库。
 - 同一 `manifest.indexVersion` 的后续 `search()` 只做 O(1) manifest 读取，不重复全库 hash 扫描、COUNT 或 `vectorStore.count()` 网络调用。
-- 入库、同路径替换、`deleteDocuments()` 等变更都会写入新的 `manifest.indexVersion`，下一次 `search()` 自动重新深度校验；校验失败不会被缓存，下一次会重试。
+- 入库、同路径替换、`deleteDocuments()` 等改变索引内容哈希的变更会写入新的 `manifest.indexVersion`，下一次 `search()` 自动重新深度校验；metadata-only 更新或同内容重解析且索引哈希不变时 `indexVersion` 保持稳定（`builtAt` 更新），索引校验缓存仍然安全。校验失败不会被缓存，下一次会重试。
 - `status()` 始终执行深度校验并读取 vector store count；返回精简摘要 `KBStatus`（`state`/`issues`/`dataDir`/`indexVersion`/`builtAt`/`counts`/`configuration`/`vectorStore`，不暴露内部 manifest；`configuration.embedding` 含 `model`/`dimension`/`normalize`/`maxInputChars`/`queryPrefix`/`documentPrefix`）。`status().issues` 为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`），`message` 为人类可读文案。索引是进程内单写者假设：如果绕过 SDK 直接篡改 SQLite 而不改变 manifest，`search()` 缓存不会察觉，需通过 `status()` 或重新 `Rag.open()` 暴露。
 
 ### `Citation.source.uri` 隐私与可移植性边界

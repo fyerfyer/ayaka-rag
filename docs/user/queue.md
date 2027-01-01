@@ -1,6 +1,6 @@
 # 入库任务与自动持久化（SDK 内置 SQLite 队列）
 
-ayaka-rag 是轻量、可嵌入的 RAG SDK：用户只配置 RAG 参数（`embedding`/`mineru`/`qdrant`/`retrieval`/`ingest`），调用 `Rag.open()`、`submitDocuments()`、`search()`、`status()`、`close()`（以及文档生命周期/回解/修复 API `listDocuments/getDocument/deleteDocuments/getTable/getMedia/repairIndex`）。入库任务默认持久化在 `<dataDir>/ayaka.sqlite3` 的 `ingest_jobs` 表（schema v5），由完全自动的进程内 worker 执行；**不需要也不提供**公开 worker API/配置、独立 worker 进程、CLI、队列 driver 选择或自定义任务 ID。`Rag.open` 不联网、不启动 worker、不创建定时器；首次 `submitDocuments()` 懒启动内部 worker。
+ayaka-rag 是轻量、可嵌入的 RAG SDK：用户只配置 RAG 参数（`embedding`/`mineru`/`qdrant`/`rerank`/`retrieval`/`ingest`），调用 `Rag.open()`、`submitDocuments()`、`search()`、`status()`、`close()`（以及文档生命周期/回解/修复 API `listDocuments/getDocument/deleteDocuments/getTable/getMedia/repairIndex`）。入库任务默认持久化在 `<dataDir>/ayaka.sqlite3` 的 `ingest_jobs` 表（schema v5），由完全自动的进程内 worker 执行；**不需要也不提供**公开 worker API/配置、独立 worker 进程、CLI、队列 driver 选择或自定义任务 ID。`Rag.open` 不联网、不启动 worker、不创建定时器；首次 `submitDocuments()` 懒启动内部 worker。
 
 > 公开 API 不提供 `Rag.addDocuments`。入库唯一公开入口是 `submitDocuments()` + `JobHandle`（`snapshot/wait/cancel/retry`）。`JobHandle` 只能由 `submitDocuments()` 返回，直接 `new JobHandle(...)` 会抛 `InvalidArgumentError`（constructor 需内部 token）。`JobHandle.id` 为内部自动生成的 `job-<uuid>`（只读），不接受用户指定或用于跨重启取回句柄。
 
@@ -141,11 +141,9 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
 | `pollIntervalMs` | `500` | worker 空闲认领与 wait 轮询间隔（本地事件会立即唤醒） |
 | `cancelPollIntervalMs` | `500` | active job 取消请求轮询间隔 |
 
-测试使用 `tests/helpers/queue-timing.ts` 调用不进包入口的内部入口覆盖时间参数，使测试毫秒级且确定性；该入口不属于公开 API。
-
 ## 6. 重试、退避、stalled 恢复与永久失败
 
-- **可重试失败**：`EmbeddingError` / `VectorStoreError` / `ParserError` 中 `retryable=true` 的错误、非 `schema_mismatch` 的 `StorageError`、`IngestLockedError`、未知异常。失败时 `attempts+1`；若 `attempts < max_attempts` 则进入 `delayed`，`run_at = now + backoffDelayMs * 2^(attempts-1)`，lease 清空，到期后重新 claim；达到 `max_attempts` 后进入 `failed`，`failedReason` 为 `ErrorName[code]: message`（截断到 ≤500 字符）。重试会重新开始该 job 的剩余文件；已经成功提交的文档在重试时会被 `sourceHash` 跳过。字节输入的 staging 仅在 job 的 `completed` 状态成功持久化后（包括 per-file 失败/unsupported 的 partial report）统一清理；若完成持久化前 lease/owner 已丢失或 job 被重排则不清理，job 级失败与取消保留 staging 以便重试，重试成功持久化后再清理（清理异常不覆盖原错误）。同批重复 `memory:<filename>` 输入在提交前拒绝。
+- **可重试失败**：`EmbeddingError` / `VectorStoreError` / `ParserError` 中 `retryable=true` 的错误、非 `schema_mismatch` 的 `StorageError`、`IngestLockedError`、未知异常。失败时 `attempts+1`；若 `attempts < max_attempts` 则进入 `delayed`，`run_at = now + backoffDelayMs * 2^(attempts-1)`，lease 清空，到期后重新 claim；达到 `max_attempts` 后进入 `failed`，`failedReason` 为 `ErrorName[code]: message`（截断到 ≤500 字符）。重试会重新开始该 job 的剩余文件；已经成功提交的文档在重试时会被 `sourceHash` 跳过。字节输入的 staging 仅在 job 的 `completed` 状态成功持久化后（包括 per-file 失败/unsupported 的 partial report）统一清理；若完成持久化前 lease/owner 已丢失或 job 被重排则不清理，job 级失败与取消保留 staging 以便重试，重试成功持久化后再清理（清理异常不覆盖原错误）；failed job 行被 retention 淘汰后，不再被任何现存 job 引用的 staged 目录会被清理。同批重复 `memory:<filename>` 输入在提交前拒绝。
 - **永久失败（不重试，首次失败即 failed，attempts=1）**：
   - `ConfigError`、`InvalidArgumentError`、`IndexNotReadyError`、`AyakaRagError(code="closed")`；
   - `StorageError(code="schema_mismatch")`；

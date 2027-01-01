@@ -1,6 +1,6 @@
 # 文档版本、删除与 Citation 回解
 
-ayaka-rag 的 canonical evidence 以 SQLite 单一事实源保存，`Document` 带 `version`（从 1 开始）与 `userMetadata`（扁平字符串/有限数字/布尔键值），`Citation.source.version` 返回对应版本。schema 当前为 v5（v4 的 `documents.version` + `idx_documents_source_path` + `documents.user_metadata_json`，加上 v5 的增量维护投影/摘要状态与索引），旧 v0/v1/v2/v3/v4 数据目录在 `Rag.open` 时自动事务迁移。
+ayaka-rag 的 canonical evidence 以 SQLite 单一事实源保存，`Document` 带 `version`（从 1 开始）与 `userMetadata`（扁平字符串/有限数字/布尔键值），`Citation.source.version` 返回对应版本。schema 当前为 v5（v3 增加 `documents.version` + `idx_documents_source_path`，v4 增加 `documents.user_metadata_json`，v5 增加增量维护投影/摘要状态与索引），旧 v0/v1/v2/v3/v4 数据目录在 `Rag.open` 时自动事务迁移。
 
 ## 1. 输入形态、user metadata 与 staging
 
@@ -30,10 +30,10 @@ job data v2 为 `{ version: 2, force, entries: [{ sourceKey, readPath, filename,
   - `force: true`（或 fingerprint/normalizer 变化）：原地重新解析并替换 chunks，`documentId` / 版本保持不变，旧 chunks/向量点清理。
   - 仅 `userMetadata` 变化（同路径同内容同 parser）：不跳过，重解析并原位提交同一 `documentId`，版本保持当前 `maxPathVersion` 不变，更新 `userMetadata`；旧 metadata 过滤立即不再命中。
 - **同路径 + 不同内容**：生成新 `documentId`（`doc-<新 sourceHash 前 16 位>`），`version = old.version + 1`。在单个 SQLite 事务内提交新文档与投影、删除旧文档（FK cascade）并更新 manifest；成功后清理旧版本的 Qdrant 点与 `<dataDir>/artifacts/{sources,assets}/<oldDocumentId>`。失败时旧版本保持完整可查，本次已写入的新向量点回滚清理。
-- **不同路径 + 相同内容**：沿用既有 `sourceHash` 去重语义——跳过并返回首次入库的文档（保留其 `sourcePath`/版本，不创建新版本；即使 `force: true` 也不会移动既有文档的 `sourcePath`）。如需改变路径归属，先 `deleteDocuments()` 删除旧文档再重新提交。
+- **不同路径 + 相同内容**：沿用既有 `sourceHash` 去重语义——跳过并返回首次入库的文档（保留其 `sourcePath`/版本，不创建新版本；即使 `force: true` 也不会移动既有文档的 `sourcePath`，目标路径原有的其他文档也不会被删除）。同一批提交中不同路径的相同内容遵循同一规则：仅首篇入库，后续条目返回 `skipped`（处理每个条目时会按当前索引状态重新判定）。如需改变路径归属，先 `deleteDocuments()` 删除旧文档再重新提交。
 - **向量写入可见性**：默认 Qdrant adapter 在入库中间批使用 `wait:false`、文档最后一批使用 `wait:true` 作为可见性 barrier，因此入库 job 完成后的下一次 `search()` 可立即命中新点。`VectorStore.upsert(records, options?: { wait?: boolean })` 的 `wait` 缺省为 `true`，自定义实现可忽略该可选参数；失败/取消会等待在途写入后清理本次新点并保留旧版本。中间批 `wait:false` 的异步写入失败若未被即时发现，后续 `status()`/`search()` 会以 `vector_count_mismatch` 等索引问题显式暴露，可用 `repairIndex()` 对账修复，不会静默返回错误证据。
 
-> 成功提交新版本后若旧向量或 artifacts 清理失败，会显式抛错（`VectorStoreError(code="cleanup_failed")` / `StorageError(code="artifact_error")`）；新版本已提交，不会静默隐藏清理失败。
+> 成功提交新版本后若旧向量或 artifacts 清理失败，会显式抛错（`VectorStoreError(code="cleanup_failed")` / `StorageError(code="artifact_error")`）；新版本已提交，不会静默隐藏清理失败。向量删除与 artifact 清理相互独立尝试（抛出的第一个错误为准）；残留的孤儿向量可在 manifest 仍存在时用 `repairIndex()` 对账清理，单个 artifact 清理失败可能需要人工处理。
 
 ## 3. 查询与引用回解 API
 
@@ -69,9 +69,9 @@ const result = await rag.deleteDocuments({
 - `targets` 必须是对象且只包含 `documentIds` / `paths`；至少一个非空数组；数组元素必须是非空字符串；未知字段/非法类型抛 `InvalidArgumentError`。
 - 不存在或重复命中的目标按项处理：找不到的 `documentId`/路径记录在 `missing`；重复命中同一文档只删除一次。字节输入文档的逻辑路径为 `memory:<filename>`，请通过 `documentIds` 删除（`paths` 会按文件系统路径 `path.resolve()` 处理）。
 - 删除写入持有 `<dataDir>/.ingest.lock`（与入库串行化；锁冲突抛 `IngestLockedError(code="ingest_locked")`）。
-- 顺序：解析目标 → 在单个 SQLite 事务内删除文档（FK cascade）、增量清理受影响文档的 FTS 投影并更新 manifest → 删除对应 Qdrant 点 → 删除该文档的 source/image artifacts 目录。
-  - 向量删除失败显式抛 `VectorStoreError(code="cleanup_failed", retryable=false)`（此时 canonical 已删除，Qdrant 可能残留孤儿点，可调用 `repairIndex()` 对账清理）。
-  - artifact 清理失败显式抛 `StorageError(code="artifact_error")`。
+- 顺序：解析目标 → 在单个 SQLite 事务内删除文档（FK cascade）、增量清理受影响文档的 FTS 投影并更新 manifest → 尝试删除对应 Qdrant 点，并独立尝试删除每个文档的 source/image artifacts 目录（两部分都会尝试，最后抛第一个错误）。
+  - 向量删除失败显式抛 `VectorStoreError(code="cleanup_failed", retryable=false)`（此时 canonical 已删除；若仍有其他文档/索引 manifest，可调用 `repairIndex()` 对账清理孤儿点；若删除的是最后一份带 chunks 的文档导致 manifest 已移除，`repairIndex()` 会报 `index_missing`，需先重新入库任一文档生成 manifest 后再对账，或手动清理向量库）。
+  - artifact 清理失败显式抛 `StorageError(code="artifact_error")`；其他文档的 artifact 仍会被尝试清理。
 - 删除后若剩余 chunks 非空：沿用原 manifest 配置更新 `corpusHash`/`chunkHash`/`denseTextHash`/`counts`/`indexVersion`/`builtAt`，检索可继续使用。
 - 删除最后一份带 chunks 的文档后删除 `index_manifest` 行：若同时没有其他文档，`status().state === "empty"`；若仍存在无 chunk 的文档（如纯无文本图片），`status().builtAt === null`、`status().configuration.embedding.dimension === null`、`state === "not_ready"`（`KBStatus` 不暴露内部 manifest 字段）；两种情况 `search()` 均抛 `IndexNotReadyError(code="index_missing")`。
 - **v2/v3 升级旧数据**：历史版本可能在同一 `sourcePath` 下遗留多条文档（旧实现不自动删除旧版本）。`migrate` 不直接删行（避免产生未知向量孤儿点）；`deleteDocuments({ paths })` 会删除该路径下全部文档，再次 `submitDocuments` 该路径也会替换全部旧文档并递增 `version`。
@@ -87,7 +87,7 @@ const report = await rag.repairIndex();
 
 行为与约束：
 
-- 先校验索引存在与一致性：manifest 缺失或 chunks 数为 0 抛 `IndexNotReadyError(code="index_missing")`；manifest hashes（corpus/chunk/denseText）或 counts 与 canonical 不一致抛 `IndexNotReadyError(code="index_stale")`，需先重新入库。
+- 先校验索引存在与一致性：manifest 缺失或 chunks 数为 0 抛 `IndexNotReadyError(code="index_missing")`；manifest hashes（corpus/chunk/denseText）或 counts 与 canonical 不一致抛 `IndexNotReadyError(code="index_stale")`，需先重新入库。`repairIndex()` 只能处理 manifest/canonical 仍存在的索引；删除最后一份带 chunks 文档后 manifest 已被移除，无法直接 repair（先重新入库生成 manifest 或手动清理向量库）。
 - 持有 `<dataDir>/.ingest.lock`（与入库/删除串行化；冲突抛 `IngestLockedError(code="ingest_locked")`）。
 - 在 manifest/hashes/counts/index 兼容校验之后、任何向量库读写之前校验 lexical projection（FTS5 投影/meta/hash）：损坏或不一致时 fail fast 抛 `IndexNotReadyError(code="projection_missing")`，不调用向量库 delete/upsert/listPointRefs/count，也不隐式重建 FTS；需重新入库修复 FTS 投影后再调用 `repairIndex()`。
 - 需要 vector store 支持 `VectorStore.listPointRefs()`：默认 Qdrant adapter 通过分页 `scroll` 实现并严格读取 payload 的 `document_id`/`chunk_id`/`vector_hash`；自定义 vectorStore 未实现时显式抛 `VectorStoreError(code="operation_failed", retryable=false)`。
