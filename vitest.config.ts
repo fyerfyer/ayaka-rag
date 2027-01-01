@@ -4,7 +4,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   resolve: {
     alias: {
-      "ayaka-rag": path.resolve(import.meta.dirname, "src/index.ts"),
+      "@ayaka-rag/core": path.resolve(import.meta.dirname, "src/index.ts"),
     },
   },
   test: {

@@ -1,8 +1,8 @@
 # ayaka-rag Architecture
 
-`ayaka-rag` is an evidence-first, retrieval-only TypeScript RAG SDK. It turns documents into canonical evidence in SQLite, builds rebuildable lexical and dense projections, and returns cited `SearchResult` evidence for host applications and agents.
+`@ayaka-rag/core` (the `ayaka-rag` project) is an evidence-first, retrieval-only TypeScript RAG SDK. It turns documents into canonical evidence in SQLite, builds rebuildable lexical and dense projections, and returns cited `SearchResult` evidence for host applications and agents.
 
-It does **not** include an LLM, answer generation, built-in tool wrappers / `asTool`, MCP/HTTP servers, or an agent framework. An optional standalone package, `ayaka-rag-tools` (in `packages/tools` of the repository), provides read-only tool descriptors built on the public API.
+It does **not** include an LLM, answer generation, built-in tool wrappers / `asTool`, MCP/HTTP servers, or an agent framework. An optional standalone package, `@ayaka-rag/tools` (in `packages/tools` of the repository), provides read-only tool descriptors built on the public API.
 
 ## Public API
 
@@ -25,12 +25,12 @@ class Rag {
 }
 ```
 
-The root package `ayaka-rag` exports only the curated SDK API and public contract types (`Rag`, `JobHandle`, errors, `CONTRACT_VERSION = "5"`, documents, retrieval/job/status/config contracts). Adapter SPI types (`Parser`, `ParserSource`, `SourceRef`, `ParseContext`, `ParseResult`, `Page`, `Block`, `ImageAsset`, `VectorStore`, `CollectionSpec`, `VectorPayload`, `VectorRecord`, `VectorFilters`, `VectorQuery`, `VectorHit`, `VectorPointRef`) live on the `ayaka-rag/adapters` subpath.
+The root package `@ayaka-rag/core` exports only the curated SDK API and public contract types (`Rag`, `JobHandle`, errors, `CONTRACT_VERSION = "5"`, documents, retrieval/job/status/config contracts). Adapter SPI types (`Parser`, `ParserSource`, `SourceRef`, `ParseContext`, `ParseResult`, `Page`, `Block`, `ImageAsset`, `VectorStore`, `CollectionSpec`, `VectorPayload`, `VectorRecord`, `VectorFilters`, `VectorQuery`, `VectorHit`, `VectorPointRef`) live on the `@ayaka-rag/core/adapters` subpath.
 
 ## Packages
 
-- `ayaka-rag` (repository root): the core SDK package described in this document; it has the 8 runtime dependencies and no framework/LLM dependencies.
-- `ayaka-rag-tools` (`packages/tools`): optional standalone package depending only on the `ayaka-rag` peer public API. It exposes framework-agnostic, read-only JSON Schema tool descriptors (`search`, `get_document`, `get_table`, `get_media`) with no framework or LLM dependencies and does not add any core API. It never exposes write operations (`submitDocuments`, `deleteDocuments`, `repairIndex`, `close`).
+- `@ayaka-rag/core` (repository root): the core SDK package described in this document; it has the 8 runtime dependencies and no framework/LLM dependencies.
+- `@ayaka-rag/tools` (`packages/tools`): optional standalone package depending only on the `@ayaka-rag/core` peer public API. It exposes framework-agnostic, read-only JSON Schema tool descriptors (`search`, `get_document`, `get_table`, `get_media`) with no framework or LLM dependencies and does not add any core API. It never exposes write operations (`submitDocuments`, `deleteDocuments`, `repairIndex`, `close`).
 
 - `Rag.open(config, deps?)` performs local validation, acquires a per-`dataDir` instance lock, opens/migrates SQLite (schema v5), and constructs adapters. It accepts only two parameters (any runtime third argument is ignored) and does not make network requests or start the internal worker.
 - `submitDocuments` accepts strings (file/directory paths), path objects `{ path, metadata? }`, or in-memory bytes objects `{ data: Uint8Array, filename, mimeType?, metadata? }` (mixed arrays allowed; empty array is a no-op job). Paths resolve to absolute logical `sourcePath`; bytes inputs stage atomically under `<dataDir>/cache/submissions/<uuid>/<sanitizedFilename>` with logical `sourcePath` `memory:<filename>`, and directory metadata is inherited by expanded files. It validates metadata/options strictly (fail fast `InvalidArgumentError`), enqueues a persisted job (job data v2 with a backward-compatible reader for legacy v1 path jobs), and returns a `JobHandle` (`id`, `snapshot`, `wait`, `cancel`, `retry`). `JobHandle` requires an internal construction token: calling `new JobHandle(...)` directly throws `InvalidArgumentError` at runtime and is not constructible from package types. The internal in-process worker starts lazily on the first submit; staged bytes are cleaned only after the job `completed` state is successfully persisted (including per-file failure/unsupported partial reports), never when the lease/owner was lost before completion persistence, and are retained on job failure/cancel for job retry. URL download is intentionally not provided (the host downloads bytes and passes them in). Supported document/media formats share one internal MIME/extension table (pdf/doc/docx/ppt/pptx/xls/xlsx/rtf/odt/ods/odp/epub/ofd/html/htm/mhtml/csv/tsv/png/jpg/jpeg/webp/bmp plus parser MIME aliases such as `text/rtf`, `application/csv`, `message/rfc822`, `application/x-mimearchive`, `image/x-ms-bmp`).
@@ -48,7 +48,7 @@ The root package `ayaka-rag` exports only the curated SDK API and public contrac
 Host / Agent
    │  Rag API + structured SearchResult
    ▼
-ayaka-rag core (TypeScript SDK)
+@ayaka-rag/core (TypeScript SDK)
    ├── Canonical evidence store (SQLite WAL, schema v5; incremental lexical/digest projection maintenance)
    │     documents(version, user_metadata_json) / pages / blocks / tables / table_cells / chunks / artifacts
    │     (document-scoped commit/delete updates lexical projection and manifest state incrementally;
@@ -100,7 +100,7 @@ ayaka-rag core (TypeScript SDK)
 - `Document { id, version, sourcePath, sourceHash, filename, title, pageCount, parserVersion, createdAt, userMetadata }`; `MetadataValue = string | number | boolean`; `UserMetadata = Record<string, MetadataValue>`; `SubmitDocumentInput = string | { path, metadata? } | { data: Uint8Array, filename, mimeType?, metadata? }`. `Document.userMetadata` is required and defaults to `{}` for legacy/migrated v3/v4 documents.
 - `MediaAsset { documentId, name, mimeType, data: Uint8Array }`; `DeleteDocumentsTargets { documentIds?: string[]; paths?: string[] }`; `DeleteDocumentsResult { deleted: Array<{ documentId, sourcePath, version }>, missing: Array<{ kind: "documentId" | "path", value }> }`.
 - `Table`/`TableCell` keep their canonical fields (including header paths and `unit`/`scale`/`normalizedText`/`numberValue` placeholders); `getTable` returns them unchanged.
-- `IndexRepairReport { expectedPoints, existingPoints, orphanPointsDeleted, missingPointsReembedded }`; `SearchOptions.signal?: AbortSignal`; `SearchOptions.onTrace?: (event: SearchTraceEvent) => void | Promise<void>`; `VectorStore.upsert(records, options?: { wait?: boolean })` (default `wait: true`) and `VectorStore.listPointRefs?(): Promise<VectorPointRef[]>` with `VectorPointRef { documentId, chunkId, vectorHash }` (SPI types on `ayaka-rag/adapters`).
+- `IndexRepairReport { expectedPoints, existingPoints, orphanPointsDeleted, missingPointsReembedded }`; `SearchOptions.signal?: AbortSignal`; `SearchOptions.onTrace?: (event: SearchTraceEvent) => void | Promise<void>`; `VectorStore.upsert(records, options?: { wait?: boolean })` (default `wait: true`) and `VectorStore.listPointRefs?(): Promise<VectorPointRef[]>` with `VectorPointRef { documentId, chunkId, vectorHash }` (SPI types on `@ayaka-rag/core/adapters`).
 - `KBStatusIssueCode = "manifest_missing" | "no_chunks" | "index_stale" | "projection_missing" | "vector_count_mismatch" | "vector_store_unavailable"`; `KBStatusIssue { code: KBStatusIssueCode; message: string }`; `KBStatus.issues` is `KBStatusIssue[]` (type-only exports `KBStatusIssue`/`KBStatusIssueCode`).
 - `context` contains budgeted evidence in hit order; canonical neighbor chunks/table rows may be appended with `relation { kind, anchorChunkId, anchorRank }` (hits themselves are unchanged).
 - `KBStatus { state, issues, dataDir, indexVersion, builtAt, counts, configuration, vectorStore }`; `configuration.embedding` includes runtime `model`/`dimension`/`normalize`/`maxInputChars`/`queryPrefix`/`documentPrefix` (`dimension` from manifest, `null` when absent). Internal manifests and projection details are not exposed.
@@ -176,5 +176,5 @@ Rules:
 - No LLM/generation/`ask`/prompt/judge/query decomposition/query rewrite.
 - No VL embedding, image vector collection, page-as-image, or automatic VLM captions.
 - No table arithmetic/negative-evidence inference or data cleaning; raw table evidence is returned for the host/LLM to interpret.
-- No built-in tool wrapper/`asTool`, MCP/HTTP/CLI service, framework binding, RBAC/multi-tenant routing, metadata query DSL, URL download/fetching (hosts download and pass bytes), distributed locking, or multi-host shared `dataDir`. Read-only tool descriptors are provided by the optional standalone `ayaka-rag-tools` package rather than the core. Root package types do not export `Chunk`, `Page`, `Block`, `ImageAsset`, `IndexManifest`, `IndexProjectionInfo`, `RetrievedChunk`, `IngestEvent`, `AddDocumentsOptions`, or adapter SPI types (see `ayaka-rag/adapters`); `JobHandle` is returned by `submitDocuments` only.
+- No built-in tool wrapper/`asTool`, MCP/HTTP/CLI service, framework binding, RBAC/multi-tenant routing, metadata query DSL, URL download/fetching (hosts download and pass bytes), distributed locking, or multi-host shared `dataDir`. Read-only tool descriptors are provided by the optional standalone `@ayaka-rag/tools` package rather than the core. Root package types do not export `Chunk`, `Page`, `Block`, `ImageAsset`, `IndexManifest`, `IndexProjectionInfo`, `RetrievedChunk`, `IngestEvent`, `AddDocumentsOptions`, or adapter SPI types (see `@ayaka-rag/core/adapters`); `JobHandle` is returned by `submitDocuments` only.
 - Gated integration tests require externally supplied service URLs and are not part of the default test suite.

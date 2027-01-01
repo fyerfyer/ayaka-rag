@@ -1,22 +1,22 @@
-# ayaka-rag-tools
+# @ayaka-rag/tools
 
-Framework-agnostic read-only tool wrappers for [`ayaka-rag`](https://www.npmjs.com/package/ayaka-rag).
+Framework-agnostic read-only tool wrappers for [`@ayaka-rag/core`](https://www.npmjs.com/package/@ayaka-rag/core).
 
 The package exposes four read-only tools with JSON Schema 2020-12 input schemas and typed async `execute` handlers. It has no framework or LLM dependencies; map the descriptors to your host (MCP, AI SDK, function calling, etc.).
 
 ## Install
 
 ```bash
-npm install ayaka-rag ayaka-rag-tools
+npm install @ayaka-rag/core @ayaka-rag/tools
 ```
 
-`ayaka-rag` is a peer dependency (compatible range `^0.1.0` for this release).
+`@ayaka-rag/core` is a peer dependency (compatible range `^0.1.0` for this release).
 
 ## Usage
 
 ```ts
-import { Rag } from "ayaka-rag";
-import { createRagTools } from "ayaka-rag-tools";
+import { Rag } from "@ayaka-rag/core";
+import { createRagTools } from "@ayaka-rag/tools";
 
 const rag = await Rag.open({
   dataDir: "./kb",
@@ -87,7 +87,7 @@ interface RagTool<Input, Output> {
 ## Boundaries and errors
 
 - **Read-only**: only `search`, `getDocument`, `getTable`, and `getMedia` are accessed. No write APIs (`submitDocuments`, `deleteDocuments`, `repairIndex`, `close`) are exposed.
-- **Validation**: tool boundaries reject non-object input, unknown fields and wrong types with `InvalidArgumentError` before calling `ayaka-rag`. Field-level filter rules (metadata constraints, chunk types, empty arrays) continue to be validated by `ayaka-rag`'s public API (single source of truth).
+- **Validation**: tool boundaries reject non-object input, unknown fields and wrong types with `InvalidArgumentError` before calling `@ayaka-rag/core`. Field-level filter rules (metadata constraints, chunk types, empty arrays) continue to be validated by `@ayaka-rag/core`'s public API (single source of truth).
 - **Errors propagate**: `IndexNotReadyError`, `RerankError`, `EmbeddingError`, `StorageError`, `AyakaRagError(closed)`, etc. are re-thrown unchanged; there is no silent fallback or empty-result substitution.
 - **Missing resources**: `get_document`, `get_table`, and `get_media` return `null` when not found.
 - **Media**: `get_media` returns base64 plus `byteLength` so results stay JSON-serializable. Large images can produce large strings; control output size in the host or use `Rag.getMedia` directly.

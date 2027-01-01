@@ -1,5 +1,5 @@
-import type { SearchOptions } from "ayaka-rag";
-import { InvalidArgumentError } from "ayaka-rag";
+import type { SearchOptions } from "@ayaka-rag/core";
+import { InvalidArgumentError } from "@ayaka-rag/core";
 import { buildToolInputSchemas, TOOL_DESCRIPTIONS } from "./schemas.js";
 import type { RagMediaResult, RagToolAnnotations, RagTools, RagToolsSource } from "./types.js";
 import {

@@ -58,7 +58,7 @@ importers:
 
   packages/tools:
     dependencies:
-      ayaka-rag:
+      '@ayaka-rag/core':
         specifier: workspace:^0.1.0
         version: link:../..
 

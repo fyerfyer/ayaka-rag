@@ -1,7 +1,7 @@
 {
-  "name": "ayaka-rag-tools",
+  "name": "@ayaka-rag/tools",
   "version": "0.1.0",
-  "description": "Framework-agnostic read-only tool wrappers for ayaka-rag",
+  "description": "Framework-agnostic read-only tool wrappers for @ayaka-rag/core",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -40,7 +40,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "peerDependencies": {
-    "ayaka-rag": "workspace:^0.1.0"
+    "@ayaka-rag/core": "workspace:^0.1.0"
   },
   "publishConfig": {
     "access": "public"

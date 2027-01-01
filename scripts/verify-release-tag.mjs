@@ -12,8 +12,8 @@ if (typeof ref !== "string" || !/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(ref)
 }
 const expectedVersion = ref.slice(1);
 const packages = [
-  ["ayaka-rag", path.join(root, "package.json")],
-  ["ayaka-rag-tools", path.join(root, "packages", "tools", "package.json")],
+  ["@ayaka-rag/core", path.join(root, "package.json")],
+  ["@ayaka-rag/tools", path.join(root, "packages", "tools", "package.json")],
 ];
 let failed = false;
 for (const [name, manifestPath] of packages) {
@@ -26,4 +26,4 @@ for (const [name, manifestPath] of packages) {
   }
 }
 if (failed) process.exit(1);
-console.log(`verify-release-tag ok: ${ref} matches ayaka-rag and ayaka-rag-tools`);
+console.log(`verify-release-tag ok: ${ref} matches @ayaka-rag/core and @ayaka-rag/tools`);

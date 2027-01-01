@@ -41,9 +41,9 @@ describe("public documentation guards", () => {
       ["README.md", readme],
       ["README.zh.md", readmeZh],
     ] as const) {
-      expect(content, `${name} install`).toContain("npm install ayaka-rag");
+      expect(content, `${name} install`).toContain("npm install @ayaka-rag/core");
       expect(content, `${name} close`).toContain("rag.close()");
-      expect(content, `${name} tools package`).toContain("ayaka-rag-tools");
+      expect(content, `${name} tools package`).toContain("@ayaka-rag/tools");
       expect(content, `${name} architecture link`).toContain("docs/ARCHITECTURE.md");
     }
     expect(readme).toContain("README.zh.md");

@@ -1,5 +1,5 @@
-import type { SearchFilters } from "ayaka-rag";
-import { InvalidArgumentError } from "ayaka-rag";
+import type { SearchFilters } from "@ayaka-rag/core";
+import { InvalidArgumentError } from "@ayaka-rag/core";
 import type {
   GetDocumentToolInput,
   GetMediaToolInput,
@@ -69,7 +69,7 @@ function validateFilters(raw: unknown): SearchFilters | undefined {
     throw new InvalidArgumentError("search: filters must be an object");
   }
   // Field-level validation (unknown keys, metadata constraints, chunk types, ...)
-  // is enforced by ayaka-rag's public search API to keep one source of truth.
+  // is enforced by @ayaka-rag/core's public search API to keep one source of truth.
   return raw as unknown as SearchFilters;
 }
 

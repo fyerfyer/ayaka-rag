@@ -1,5 +1,5 @@
 {
-  "name": "ayaka-rag",
+  "name": "@ayaka-rag/core",
   "version": "0.1.0",
   "description": "Evidence-first minimal TypeScript RAG SDK with citations",
   "license": "MIT",
@@ -47,7 +47,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/build-resources.mjs && pnpm --filter ayaka-rag-tools build",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/build-resources.mjs && pnpm --filter @ayaka-rag/tools build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome check src tests scripts packages",
     "format": "biome check --write src tests scripts packages",

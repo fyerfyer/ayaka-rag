@@ -255,6 +255,7 @@ try {
     assert.equal(forbidden in mod, false, `package must not export ${forbidden}`);
   }
   const extractedPkg = JSON.parse(await readFile(path.join(packageDir, "package.json"), "utf8"));
+  assert.equal(extractedPkg.name, "@ayaka-rag/core");
   assert.deepEqual(extractedPkg.exports, {
     ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
     "./adapters": { types: "./dist/adapters.d.ts", import: "./dist/adapters.js" },
@@ -274,14 +275,14 @@ try {
   assert.equal(existsSync(path.join(packageDir, "LICENSE")), true);
 
   const consumerDir = path.join(temp, "consumer");
-  await mkdir(path.join(consumerDir, "node_modules"), { recursive: true });
-  await symlink(packageDir, path.join(consumerDir, "node_modules", "ayaka-rag"));
+  await mkdir(path.join(consumerDir, "node_modules", "@ayaka-rag"), { recursive: true });
+  await symlink(packageDir, path.join(consumerDir, "node_modules", "@ayaka-rag", "core"));
   const consumerOutput = execFileSync(
     process.execPath,
     [
       "--input-type=module",
       "-e",
-      'const root = await import("ayaka-rag"); const adapters = await import("ayaka-rag/adapters"); console.log([root.CONTRACT_VERSION, Object.keys(adapters).length, Object.keys(root).length].join(":"));',
+      'const root = await import("@ayaka-rag/core"); const adapters = await import("@ayaka-rag/core/adapters"); console.log([root.CONTRACT_VERSION, Object.keys(adapters).length, Object.keys(root).length].join(":"));',
     ],
     { cwd: consumerDir, encoding: "utf8" },
   ).trim();

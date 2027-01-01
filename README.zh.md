@@ -1,7 +1,7 @@
 # ayaka-rag
 
 [![CI](https://github.com/fyerfyer/ayaka-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/fyerfyer/ayaka-rag/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/ayaka-rag.svg)](https://www.npmjs.com/package/ayaka-rag)
+[![npm](https://img.shields.io/npm/v/%40ayaka-rag%2Fcore.svg)](https://www.npmjs.com/package/@ayaka-rag/core)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/fyerfyer/ayaka-rag/blob/main/LICENSE)
 
 [English](https://github.com/fyerfyer/ayaka-rag/blob/main/README.md) | 简体中文
@@ -16,7 +16,7 @@
 - **文档版本与生命周期**：同一 `sourcePath` 内容更新自动版本化（`version` 递增、旧投影/向量/artifacts 清理）、扁平 `userMetadata` 与 metadata filter、`listDocuments`/`getDocument`/`deleteDocuments`、`repairIndex` 对账修复。
 - **内置持久入库**：SQLite `ingest_jobs` + 首次 `submitDocuments()` 懒启动的进程内 worker；无需独立服务、CLI 或 Redis。
 - **严格 fail-fast**：严格配置/参数校验、索引就绪校验、稳定错误类/错误码、显式 `close()` 排空语义。
-- **最小依赖**：8 个运行时依赖；无 LLM/Agent 框架依赖。可选只读工具包 [`ayaka-rag-tools`](https://github.com/fyerfyer/ayaka-rag/tree/main/packages/tools) 提供框架无关的 JSON Schema 工具，供宿主 Agent 使用。
+- **最小依赖**：8 个运行时依赖；无 LLM/Agent 框架依赖。可选只读工具包 [`@ayaka-rag/tools`](https://github.com/fyerfyer/ayaka-rag/tree/main/packages/tools) 提供框架无关的 JSON Schema 工具，供宿主 Agent 使用。
 
 ## 环境要求与安装
 
@@ -27,14 +27,14 @@
   - 必需：OpenAI-compatible embedding HTTP endpoint（`POST /embeddings`）。
 
 ```bash
-npm install ayaka-rag
-# 或 pnpm add ayaka-rag / yarn add ayaka-rag
+npm install @ayaka-rag/core
+# 或 pnpm add @ayaka-rag/core / yarn add @ayaka-rag/core
 ```
 
 ## 快速开始
 
 ```ts
-import { Rag } from "ayaka-rag";
+import { Rag } from "@ayaka-rag/core";
 
 const rag = await Rag.open({
   dataDir: "./kb",
@@ -138,11 +138,11 @@ try {
 
 ## 注入 Adapters 与证据边界
 
-自定义 `Parser`/`VectorStore` 作为 `Rag.open` 第二参数传入：`Rag.open(config, { parser, vectorStore })`；SPI 类型位于子路径 `ayaka-rag/adapters`。注入时对应 `mineru`/`qdrant` 配置必须省略，成功 open 后所有权转移给 `Rag`。
+自定义 `Parser`/`VectorStore` 作为 `Rag.open` 第二参数传入：`Rag.open(config, { parser, vectorStore })`；SPI 类型位于子路径 `@ayaka-rag/core/adapters`。注入时对应 `mineru`/`qdrant` 配置必须省略，成功 open 后所有权转移给 `Rag`。
 
 ```ts
-import { Rag } from "ayaka-rag";
-import type { Parser, VectorStore } from "ayaka-rag/adapters";
+import { Rag } from "@ayaka-rag/core";
+import type { Parser, VectorStore } from "@ayaka-rag/core/adapters";
 
 const rag = await Rag.open(
   {
@@ -163,15 +163,15 @@ const rag = await Rag.open(
 
 ## 可选只读工具包
 
-`ayaka-rag-tools` 是独立包（本仓库 `packages/tools`），只依赖 `ayaka-rag` 公开 API，无框架/LLM 依赖；提供框架无关的 JSON Schema 工具描述，供宿主 Agent 包装到 MCP、AI SDK 或函数调用：
+`@ayaka-rag/tools` 是独立包（本仓库 `packages/tools`），只依赖 `@ayaka-rag/core` 公开 API，无框架/LLM 依赖；提供框架无关的 JSON Schema 工具描述，供宿主 Agent 包装到 MCP、AI SDK 或函数调用：
 
 ```bash
-npm install ayaka-rag ayaka-rag-tools
+npm install @ayaka-rag/core @ayaka-rag/tools
 ```
 
 ```ts
-import { Rag } from "ayaka-rag";
-import { createRagTools } from "ayaka-rag-tools";
+import { Rag } from "@ayaka-rag/core";
+import { createRagTools } from "@ayaka-rag/tools";
 
 const tools = createRagTools(rag);
 const result = await tools.search.execute({ query: "退款政策", topK: 5 });

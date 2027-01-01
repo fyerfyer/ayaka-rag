@@ -20,7 +20,8 @@
     "noEmit": true,
     "rootDir": ".",
     "paths": {
-      "ayaka-rag": ["./src/index.ts"]
+      "@ayaka-rag/core": ["./src/index.ts"],
+      "@ayaka-rag/core/adapters": ["./src/adapters.ts"]
     }
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "packages/tools/src/**/*.ts", "packages/tools/tests/**/*.ts"]

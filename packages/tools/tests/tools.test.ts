@@ -7,7 +7,7 @@ import {
   type SearchResult,
   type Table,
   type TableCell,
-} from "ayaka-rag";
+} from "@ayaka-rag/core";
 import { describe, expect, it, vi } from "vitest";
 import {
   createRagTools,

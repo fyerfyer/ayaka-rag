@@ -2,7 +2,7 @@ import type { JsonSchemaObject, RagToolName } from "./types.js";
 
 export const TOOL_DESCRIPTIONS: Record<RagToolName, string> = {
   search:
-    "Search the ayaka-rag evidence index. Returns cited evidence hits and budgeted context from ingested documents; use the citation fields (documentId, chunkId, source.version, locator) to reference evidence.",
+    "Search the @ayaka-rag/core evidence index. Returns cited evidence hits and budgeted context from ingested documents; use the citation fields (documentId, chunkId, source.version, locator) to reference evidence.",
   get_document:
     "Read the canonical metadata of one ingested document by documentId. Returns null when the document does not exist.",
   get_table:

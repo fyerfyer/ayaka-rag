@@ -1,4 +1,4 @@
-import { InvalidArgumentError, type Rag } from "ayaka-rag";
+import { InvalidArgumentError, type Rag } from "@ayaka-rag/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mediaResult } from "../../../tests/unit/facade/document-lifecycle-helpers.js";
 import {
@@ -9,7 +9,7 @@ import { createRagTools } from "../src/index.js";
 
 const harness = createDocumentInputsHarness();
 
-describe("ayaka-rag-tools integration with real Rag + fake services", () => {
+describe("@ayaka-rag/tools integration with real Rag + fake services", () => {
   let instance: Rag;
 
   beforeEach(async () => {

@@ -9,7 +9,7 @@ ayaka-rag 是轻量、可嵌入的 RAG SDK：用户只配置 RAG 参数（`embed
 ### 1.1 最小配置
 
 ```ts
-import { Rag } from "ayaka-rag";
+import { Rag } from "@ayaka-rag/core";
 
 const rag = await Rag.open({
   dataDir: "./kb",

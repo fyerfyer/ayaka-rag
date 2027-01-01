@@ -43,6 +43,7 @@ describe("runtime dependency policy", () => {
 
   it("declares npm metadata, publish config and public README files", () => {
     const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as {
+      name?: string;
       description?: string;
       repository?: { type?: string; url?: string };
       homepage?: string;
@@ -51,6 +52,7 @@ describe("runtime dependency policy", () => {
       files?: string[];
       publishConfig?: { access?: string };
     };
+    expect(pkg.name).toBe("@ayaka-rag/core");
     expect(pkg.description).toBeTruthy();
     expect(pkg.repository).toEqual({
       type: "git",

@@ -16,7 +16,8 @@ try {
     cwd: toolsDir,
     encoding: "utf8",
   });
-  const tarball = path.join(temp, `${toolsPkg.name}-${toolsPkg.version}.tgz`);
+  const tarballBase = `${toolsPkg.name.replace(/^@/, "").replaceAll("/", "-")}-${toolsPkg.version}.tgz`;
+  const tarball = path.join(temp, tarballBase);
   assert.equal(existsSync(tarball), true, `expected tarball ${tarball}`);
   const extractDir = path.join(temp, "extract");
   await mkdir(extractDir, { recursive: true });
@@ -24,13 +25,13 @@ try {
   const packageDir = path.join(extractDir, "package");
   const extractedPkg = JSON.parse(await readFile(path.join(packageDir, "package.json"), "utf8"));
 
-  assert.equal(extractedPkg.name, "ayaka-rag-tools");
+  assert.equal(extractedPkg.name, "@ayaka-rag/tools");
   assert.equal(extractedPkg.version, toolsPkg.version);
   assert.equal(extractedPkg.type, "module");
   assert.deepEqual(extractedPkg.exports, {
     ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
   });
-  assert.deepEqual(extractedPkg.peerDependencies, { "ayaka-rag": "^0.1.0" });
+  assert.deepEqual(extractedPkg.peerDependencies, { "@ayaka-rag/core": "^0.1.0" });
   assert.equal(extractedPkg.dependencies, undefined);
   assert.equal(extractedPkg.bin, undefined);
   assert.equal(JSON.stringify(extractedPkg).includes("workspace:"), false);
@@ -66,14 +67,14 @@ try {
 
   // Node resolves bare imports from the real path of a symlinked package, so link the
   // core peer package next to the extracted tools package as well as in the consumer.
-  await mkdir(path.join(packageDir, "node_modules"), { recursive: true });
-  await symlink(root, path.join(packageDir, "node_modules", "ayaka-rag"));
+  await mkdir(path.join(packageDir, "node_modules", "@ayaka-rag"), { recursive: true });
+  await symlink(root, path.join(packageDir, "node_modules", "@ayaka-rag", "core"));
   const consumerDir = path.join(temp, "consumer");
-  await mkdir(path.join(consumerDir, "node_modules"), { recursive: true });
-  await symlink(packageDir, path.join(consumerDir, "node_modules", "ayaka-rag-tools"));
-  await symlink(root, path.join(consumerDir, "node_modules", "ayaka-rag"));
+  await mkdir(path.join(consumerDir, "node_modules", "@ayaka-rag"), { recursive: true });
+  await symlink(packageDir, path.join(consumerDir, "node_modules", "@ayaka-rag", "tools"));
+  await symlink(root, path.join(consumerDir, "node_modules", "@ayaka-rag", "core"));
   const consumerScript = `
-    import { createRagTools, RAG_TOOL_NAMES } from "ayaka-rag-tools";
+    import { createRagTools, RAG_TOOL_NAMES } from "@ayaka-rag/tools";
     const calls = [];
     const rag = {
       async search(query, options) {
@@ -110,7 +111,7 @@ try {
   }).trim();
   assert.equal(output, "ok");
   console.log(
-    `verify-tools-package ok: ${path.basename(tarball)} (${extractedPkg.version}, peer ayaka-rag ${extractedPkg.peerDependencies["ayaka-rag"]})`,
+    `verify-tools-package ok: ${path.basename(tarball)} (${extractedPkg.version}, peer @ayaka-rag/core ${extractedPkg.peerDependencies["@ayaka-rag/core"]})`,
   );
 } finally {
   await rm(temp, { recursive: true, force: true });

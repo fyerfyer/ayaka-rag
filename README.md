@@ -1,7 +1,7 @@
 # ayaka-rag
 
 [![CI](https://github.com/fyerfyer/ayaka-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/fyerfyer/ayaka-rag/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/ayaka-rag.svg)](https://www.npmjs.com/package/ayaka-rag)
+[![npm](https://img.shields.io/npm/v/%40ayaka-rag%2Fcore.svg)](https://www.npmjs.com/package/@ayaka-rag/core)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/fyerfyer/ayaka-rag/blob/main/LICENSE)
 
 English | [简体中文](https://github.com/fyerfyer/ayaka-rag/blob/main/README.zh.md)
@@ -16,7 +16,7 @@ Evidence-first, minimal TypeScript RAG SDK. It turns documents into canonical ev
 - **Document lifecycle**: versioned updates by `sourcePath`, user metadata, metadata filters, `listDocuments`/`getDocument`/`deleteDocuments`, and `repairIndex` reconciliation.
 - **Durable in-process ingestion**: SQLite-backed ingest jobs + automatic in-process worker started lazily by `submitDocuments()`; no separate service, CLI or Redis required.
 - **Strict and explicit**: strict config/argument validation, fail-fast index readiness checks, stable error classes/codes, explicit `close()` drain semantics.
-- **Minimal dependencies**: 8 runtime dependencies; no LLM/agent framework dependencies. An optional read-only tool package, [`ayaka-rag-tools`](https://github.com/fyerfyer/ayaka-rag/tree/main/packages/tools), exposes framework-agnostic JSON Schema tools for host agents.
+- **Minimal dependencies**: 8 runtime dependencies; no LLM/agent framework dependencies. An optional read-only tool package, [`@ayaka-rag/tools`](https://github.com/fyerfyer/ayaka-rag/tree/main/packages/tools), exposes framework-agnostic JSON Schema tools for host agents.
 
 ## Requirements & Install
 
@@ -27,14 +27,14 @@ Evidence-first, minimal TypeScript RAG SDK. It turns documents into canonical ev
   - OpenAI-compatible embedding endpoint (`POST /embeddings`) is required.
 
 ```bash
-npm install ayaka-rag
-# or pnpm add ayaka-rag / yarn add ayaka-rag
+npm install @ayaka-rag/core
+# or pnpm add @ayaka-rag/core / yarn add @ayaka-rag/core
 ```
 
 ## Quick Start
 
 ```ts
-import { Rag } from "ayaka-rag";
+import { Rag } from "@ayaka-rag/core";
 
 const rag = await Rag.open({
   dataDir: "./kb",
@@ -138,11 +138,11 @@ try {
 
 ## Adapters & Evidence Boundaries
 
-Custom `Parser` and `VectorStore` implementations are passed as the second argument to `Rag.open(config, { parser, vectorStore })`; their SPI types live on the `ayaka-rag/adapters` subpath. Injected adapters must not be combined with the corresponding `mineru`/`qdrant` config, and ownership transfers to `Rag` on successful open.
+Custom `Parser` and `VectorStore` implementations are passed as the second argument to `Rag.open(config, { parser, vectorStore })`; their SPI types live on the `@ayaka-rag/core/adapters` subpath. Injected adapters must not be combined with the corresponding `mineru`/`qdrant` config, and ownership transfers to `Rag` on successful open.
 
 ```ts
-import { Rag } from "ayaka-rag";
-import type { Parser, VectorStore } from "ayaka-rag/adapters";
+import { Rag } from "@ayaka-rag/core";
+import type { Parser, VectorStore } from "@ayaka-rag/core/adapters";
 
 const rag = await Rag.open(
   {
@@ -163,15 +163,15 @@ Operational boundaries:
 
 ## Optional Read-Only Tools Package
 
-`ayaka-rag-tools` is a separate package (in this repository under `packages/tools`) that depends only on the `ayaka-rag` public API and has no framework/LLM dependencies. It exposes framework-agnostic JSON Schema tool descriptors for host agents:
+`@ayaka-rag/tools` is a separate package (in this repository under `packages/tools`) that depends only on the `@ayaka-rag/core` public API and has no framework/LLM dependencies. It exposes framework-agnostic JSON Schema tool descriptors for host agents:
 
 ```bash
-npm install ayaka-rag ayaka-rag-tools
+npm install @ayaka-rag/core @ayaka-rag/tools
 ```
 
 ```ts
-import { Rag } from "ayaka-rag";
-import { createRagTools } from "ayaka-rag-tools";
+import { Rag } from "@ayaka-rag/core";
+import { createRagTools } from "@ayaka-rag/tools";
 
 const tools = createRagTools(rag);
 const result = await tools.search.execute({ query: "refund policy", topK: 5 });

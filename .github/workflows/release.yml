@@ -63,7 +63,7 @@ jobs:
         run: |
           mkdir -p release-artifacts
           pnpm pack --pack-destination "$PWD/release-artifacts"
-          pnpm --filter ayaka-rag-tools pack --pack-destination "$PWD/release-artifacts"
+          pnpm --filter @ayaka-rag/tools pack --pack-destination "$PWD/release-artifacts"
 
       - name: Upload npm tarballs
         uses: actions/upload-artifact@v7
@@ -76,11 +76,13 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          for name in ayaka-rag ayaka-rag-tools; do
+          for entry in "@ayaka-rag/core:ayaka-rag-core" "@ayaka-rag/tools:ayaka-rag-tools"; do
+            name="${entry%%:*}"
+            tarball_base="${entry##*:}"
             if npm view "${name}@${version}" version >/dev/null 2>&1; then
               echo "${name}@${version} already exists on npm; skipping publish"
             else
-              npm publish "release-artifacts/${name}-${version}.tgz" --access public
+              npm publish "release-artifacts/${tarball_base}-${version}.tgz" --access public
             fi
           done
 

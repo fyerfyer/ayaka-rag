@@ -1,4 +1,4 @@
-import type { Document, Rag, SearchFilters, SearchResult, Table, TableCell } from "ayaka-rag";
+import type { Document, Rag, SearchFilters, SearchResult, Table, TableCell } from "@ayaka-rag/core";
 
 export const RAG_TOOL_NAMES = ["search", "get_document", "get_table", "get_media"] as const;
 
@@ -73,5 +73,5 @@ export interface RagTools {
   readonly get_media: RagTool<GetMediaToolInput, RagMediaResult | null>;
 }
 
-/** The read-only subset of the ayaka-rag public facade consumed by this package. */
+/** The read-only subset of the @ayaka-rag/core public facade consumed by this package. */
 export type RagToolsSource = Pick<Rag, "search" | "getDocument" | "getTable" | "getMedia">;
