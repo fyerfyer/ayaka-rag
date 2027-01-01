@@ -264,6 +264,14 @@ try {
   assert.equal(existsSync(path.join(packageDir, "dist", "models.js")), false);
   assert.equal(extractedPkg.bin, undefined);
   assert.equal(existsSync(path.join(packageDir, "dist", "cli.js")), false);
+  assert.equal(extractedPkg.repository?.url, "https://github.com/fyerfyer/ayaka-rag.git");
+  assert.equal(extractedPkg.homepage, "https://github.com/fyerfyer/ayaka-rag#readme");
+  assert.equal(extractedPkg.bugs?.url, "https://github.com/fyerfyer/ayaka-rag/issues");
+  assert.equal(Array.isArray(extractedPkg.keywords) && extractedPkg.keywords.length > 0, true);
+  assert.equal(extractedPkg.publishConfig?.access, "public");
+  assert.equal(existsSync(path.join(packageDir, "README.md")), true);
+  assert.equal(existsSync(path.join(packageDir, "README.zh.md")), true);
+  assert.equal(existsSync(path.join(packageDir, "LICENSE")), true);
 
   const consumerDir = path.join(temp, "consumer");
   await mkdir(path.join(consumerDir, "node_modules"), { recursive: true });
