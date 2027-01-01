@@ -7,6 +7,7 @@ const root = path.resolve(import.meta.dirname, "../..");
 function walk(dir: string, extensions: string[]): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
+    if (["node_modules", "dist", ".git", ".vitest-cache"].includes(entry)) continue;
     const full = path.join(dir, entry);
     if (statSync(full).isDirectory()) {
       out.push(...walk(full, extensions));

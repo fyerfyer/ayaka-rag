@@ -18,7 +18,10 @@
     "declaration": true,
     "sourceMap": true,
     "noEmit": true,
-    "rootDir": "."
+    "rootDir": ".",
+    "paths": {
+      "ayaka-rag": ["./src/index.ts"]
+    }
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts", "packages/tools/src/**/*.ts", "packages/tools/tests/**/*.ts"]
 }

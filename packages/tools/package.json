@@ -1,0 +1,48 @@
+{
+  "name": "ayaka-rag-tools",
+  "version": "0.1.0",
+  "description": "Framework-agnostic read-only tool wrappers for ayaka-rag",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fyerfyer/ayaka-rag.git",
+    "directory": "packages/tools"
+  },
+  "homepage": "https://github.com/fyerfyer/ayaka-rag/tree/main/packages/tools#readme",
+  "bugs": {
+    "url": "https://github.com/fyerfyer/ayaka-rag/issues"
+  },
+  "keywords": [
+    "rag",
+    "retrieval",
+    "tools",
+    "llm",
+    "typescript"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "peerDependencies": {
+    "ayaka-rag": "workspace:^0.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
