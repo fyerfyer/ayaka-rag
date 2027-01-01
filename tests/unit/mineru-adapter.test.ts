@@ -3,14 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ParserSource } from "../../src/adapters.js";
 import type { ResolvedMineruConfig } from "../../src/config/index.js";
+import { sha256Hex, stableHash } from "../../src/domain/ids.js";
+import { NORMALIZER_VERSION } from "../../src/domain/versions.js";
 import { ParserError } from "../../src/errors.js";
 import {
   MinerUAdapter,
   type MinerUAdapterOptions,
 } from "../../src/ingestion/parsers/mineru/index.js";
-import type { ParserSource } from "../../src/ingestion/parsers/types.js";
-import { NORMALIZER_VERSION, sha256Hex, stableHash } from "../../src/models.js";
 import { createFakeMineru, type FakeMineruOptions } from "../fakes/fake-mineru.js";
 
 const structuredContent = JSON.parse(

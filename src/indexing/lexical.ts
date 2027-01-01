@@ -1,18 +1,17 @@
+import type { SearchFilters } from "../contracts/retrieval.js";
 import { StorageError } from "../errors.js";
 import { errorMessage } from "../logging.js";
-import type { SearchFilters } from "../models.js";
 import { buildChunkFilterSql } from "../storage/chunk-filters.js";
+import { canonicalChunkHash } from "../storage/digest-state.js";
 import {
-  type Db,
   LEXICAL_BACKEND,
   LEXICAL_BM25_B,
   LEXICAL_BM25_K1,
   LEXICAL_TABLE_NAME,
   LEXICAL_TOKENIZER,
-  rebuildLexicalProjectionRows,
-  sqliteChunkHash,
-  withTransaction,
-} from "../storage/sqlite.js";
+} from "../storage/lexical-projection.js";
+import { type Db, rebuildLexicalProjectionRows, withTransaction } from "../storage/sqlite.js";
+import { prepareCached } from "../storage/statement-cache.js";
 import { prepareLexicalPhrase, prepareLexicalQuery } from "../text/lexical-tokens.js";
 
 interface LexicalHit {
@@ -27,6 +26,7 @@ interface ProjectionMetaRow {
   k1: number;
   b: number;
   chunk_hash: string;
+  row_count: number;
 }
 
 interface SearchOptions {
@@ -56,7 +56,7 @@ export class LexicalIndex {
       return this.rebuild();
     }
     try {
-      const row = this.db.prepare("SELECT COUNT(*) AS count FROM chunks").get() as {
+      const row = prepareCached(this.db, "SELECT COUNT(*) AS count FROM chunks").get() as {
         count: number;
       };
       return row.count;
@@ -69,21 +69,21 @@ export class LexicalIndex {
     }
   }
 
-  projectionIssue(): string | null {
+  projectionIssue(options?: { chunkHash?: string }): string | null {
     try {
       const db = this.db;
-      const table = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get(LEXICAL_TABLE_NAME) as { name: string } | undefined;
+      const table = prepareCached(
+        db,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+      ).get(LEXICAL_TABLE_NAME) as { name: string } | undefined;
       if (table === undefined) {
         return `lexical projection table ${LEXICAL_TABLE_NAME} is missing`;
       }
-      const meta = db
-        .prepare(
-          `SELECT table_name, backend, tokenizer, k1, b, chunk_hash
-           FROM lexical_projection_meta WHERE table_name = ?`,
-        )
-        .get(LEXICAL_TABLE_NAME) as ProjectionMetaRow | undefined;
+      const meta = prepareCached(
+        db,
+        `SELECT table_name, backend, tokenizer, k1, b, chunk_hash, row_count
+         FROM lexical_projection_meta WHERE table_name = ?`,
+      ).get(LEXICAL_TABLE_NAME) as ProjectionMetaRow | undefined;
       if (meta === undefined) {
         return "lexical projection metadata is missing";
       }
@@ -100,17 +100,40 @@ export class LexicalIndex {
         return `lexical projection b ${meta.b} does not match ${LEXICAL_BM25_B}`;
       }
       const ftsCount = (
-        db.prepare(`SELECT COUNT(*) AS count FROM ${LEXICAL_TABLE_NAME}`).get() as {
+        prepareCached(db, `SELECT COUNT(*) AS count FROM ${LEXICAL_TABLE_NAME}`).get() as {
           count: number;
         }
       ).count;
       const chunkCount = (
-        db.prepare("SELECT COUNT(*) AS count FROM chunks").get() as { count: number }
+        prepareCached(db, "SELECT COUNT(*) AS count FROM chunks").get() as { count: number }
       ).count;
       if (ftsCount !== chunkCount) {
         return `lexical projection has ${ftsCount} rows but chunks has ${chunkCount}`;
       }
-      const expectedHash = sqliteChunkHash(db);
+      if (meta.row_count !== ftsCount) {
+        return `lexical projection metadata row_count ${meta.row_count} does not match ${ftsCount} rows`;
+      }
+      const mappingCount = (
+        prepareCached(db, "SELECT COUNT(*) AS count FROM lexical_projection_rowids").get() as {
+          count: number;
+        }
+      ).count;
+      if (mappingCount !== chunkCount) {
+        return `lexical projection rowid mapping has ${mappingCount} rows but chunks has ${chunkCount}`;
+      }
+      const matchedRows = (
+        prepareCached(
+          db,
+          `SELECT COUNT(*) AS count
+           FROM lexical_projection_rowids AS r
+           JOIN ${LEXICAL_TABLE_NAME} AS f
+             ON f.rowid = r.rowid AND f.chunk_id = r.chunk_id`,
+        ).get() as { count: number }
+      ).count;
+      if (matchedRows !== mappingCount) {
+        return `lexical projection rowid mapping does not match ${LEXICAL_TABLE_NAME} rows`;
+      }
+      const expectedHash = options?.chunkHash ?? canonicalChunkHash(db);
       if (meta.chunk_hash !== expectedHash) {
         return `lexical projection chunk hash ${meta.chunk_hash} does not match expected ${expectedHash}`;
       }
@@ -201,7 +224,7 @@ export class LexicalIndex {
     params.push(limit);
 
     try {
-      const rows = this.db.prepare(sql).all(...params) as Array<{
+      const rows = prepareCached(this.db, sql).all(...params) as Array<{
         chunk_id: string;
         score: number;
       }>;

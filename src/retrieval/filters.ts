@@ -1,4 +1,5 @@
-import type { Chunk, SearchFilters } from "../models.js";
+import type { SearchFilters } from "../contracts/retrieval.js";
+import type { Chunk } from "../domain/chunks.js";
 
 type FilterableChunk = Pick<Chunk, "documentId" | "chunkType" | "pageStart" | "pageEnd">;
 

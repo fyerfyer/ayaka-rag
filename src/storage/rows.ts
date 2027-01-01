@@ -1,6 +1,9 @@
+import type { Block, Page } from "../adapters.js";
+import type { Table, TableCell, UserMetadata } from "../contracts/documents.js";
+import type { Chunk } from "../domain/chunks.js";
+import type { StoredDocument } from "../domain/documents.js";
 import { StorageError } from "../errors.js";
 import { validateUserMetadata } from "../metadata.js";
-import type { Block, Chunk, Document, Page, Table, TableCell, UserMetadata } from "../models.js";
 import { parseJsonColumn } from "./sqlite.js";
 
 export interface DocumentRow {
@@ -245,7 +248,7 @@ function parseNumberArrayOrNull(raw: string | null, label: string): number[] | n
   return value as number[];
 }
 
-export function mapDocumentRow(row: DocumentRow): Document {
+export function mapDocumentRow(row: DocumentRow): StoredDocument {
   if (typeof row.version !== "number" || !Number.isInteger(row.version) || row.version < 1) {
     throw new StorageError(`Invalid document version in documents for ${row.id}`, {
       code: "schema_mismatch",

@@ -1,15 +1,7 @@
+import type { Block, ImageAsset, Page } from "../../adapters.js";
+import type { Table, TableCell } from "../../contracts/documents.js";
+import { makeBlockId, makeFigureId, makeTableCellId, makeTableId } from "../../domain/ids.js";
 import { InvalidArgumentError } from "../../errors.js";
-import {
-  type Block,
-  type ImageAsset,
-  makeBlockId,
-  makeFigureId,
-  makeTableCellId,
-  makeTableId,
-  type Page,
-  type Table,
-  type TableCell,
-} from "../../models.js";
 import { computeTableCellHeaderPaths } from "../tables/index.js";
 import { extractImageAsset } from "./images.js";
 import {

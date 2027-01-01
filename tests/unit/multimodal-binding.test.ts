@@ -1,16 +1,15 @@
 import { describe, expect, it } from "vitest";
+import type { Block, ImageAsset } from "../../src/adapters.js";
 import { CHUNKING_CONFIG, PROJECTION_CONFIG } from "../../src/config/index.js";
-import { buildDocumentChunks } from "../../src/indexing/chunking.js";
-import { bindImages } from "../../src/indexing/multimodal.js";
+import type { Chunk } from "../../src/domain/chunks.js";
 import {
-  type Block,
-  type Chunk,
-  type ImageAsset,
   makeBlockId,
   makeChunkContentHash,
   makeChunkId,
   makeFigureId,
-} from "../../src/models.js";
+} from "../../src/domain/ids.js";
+import { buildDocumentChunks } from "../../src/indexing/chunking/index.js";
+import { bindImages } from "../../src/indexing/multimodal.js";
 
 const documentId = "doc-0123456789abcdef";
 

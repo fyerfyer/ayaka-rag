@@ -1,7 +1,8 @@
 import { raceWithAbort } from "../abort-signal.js";
+import type { RetrievedChunk } from "../domain/chunks.js";
+import type { StoredDocument } from "../domain/documents.js";
 import { IndexNotReadyError, InvalidArgumentError, RerankError } from "../errors.js";
 import { clipText, sanitizeErrorMessage } from "../logging.js";
-import type { Document, RetrievedChunk } from "../models.js";
 import type { RerankClient } from "./rerank.js";
 import { buildRerankCandidateText } from "./rerank-context.js";
 
@@ -47,7 +48,7 @@ export interface RerankCandidatesInput {
   queryTokens: readonly string[];
   queryHasExactIdentifiers: boolean;
   candidates: RetrievedChunk[];
-  documentCache: Map<string, Document>;
+  documentCache: Map<string, StoredDocument>;
   signal: AbortSignal | undefined;
 }
 

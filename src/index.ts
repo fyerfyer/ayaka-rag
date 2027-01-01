@@ -1,12 +1,60 @@
 export { Rag } from "./client.js";
 export type {
   EmbeddingConfigInput,
+  LanguageCode,
   MineruConfigInput,
   QdrantConfigInput,
   RagConfig,
   RagDependencies,
   RerankConfigInput,
-} from "./config/index.js";
+} from "./contracts/config.js";
+export type {
+  DeleteDocumentsResult,
+  DeleteDocumentsTargets,
+  Document,
+  IndexRepairReport,
+  MediaAsset,
+  MetadataValue,
+  SubmitDocumentInput,
+  Table,
+  TableCell,
+  UserMetadata,
+} from "./contracts/documents.js";
+export type {
+  IngestErrorInfo,
+  IngestItemReport,
+  IngestReport,
+  IngestStage,
+  JobCancelOutcome,
+  JobProgress,
+  JobRetryOutcome,
+  JobSnapshot,
+  JobState,
+  SubmitDocumentsOptions,
+  WaitForJobOptions,
+} from "./contracts/jobs.js";
+export type {
+  ChunkType,
+  Citation,
+  CitationLocator,
+  CitationSource,
+  EvidenceItem,
+  EvidenceRelation,
+  EvidenceScores,
+  MediaReference,
+  SearchFilters,
+  SearchOptions,
+  SearchResult,
+  SearchTraceEvent,
+  SearchTraceStage,
+} from "./contracts/retrieval.js";
+export type {
+  KBCounts,
+  KBStatus,
+  KBStatusIssue,
+  KBStatusIssueCode,
+} from "./contracts/status.js";
+export { CONTRACT_VERSION } from "./contracts/version.js";
 export {
   AyakaRagError,
   ConfigError,
@@ -22,69 +70,4 @@ export {
   StorageError,
   VectorStoreError,
 } from "./errors.js";
-export type {
-  CollectionSpec,
-  VectorFilters,
-  VectorHit,
-  VectorPayload,
-  VectorPointRef,
-  VectorQuery,
-  VectorRecord,
-  VectorStore,
-} from "./indexing/vectorstores/types.js";
-export type {
-  ParseContext,
-  ParseResult,
-  Parser,
-  ParserSource,
-  SourceRef,
-} from "./ingestion/parsers/types.js";
-export type {
-  Block,
-  Chunk,
-  ChunkType,
-  Citation,
-  CitationLocator,
-  CitationSource,
-  DeleteDocumentsResult,
-  DeleteDocumentsTargets,
-  Document,
-  EvidenceItem,
-  EvidenceRelation,
-  EvidenceScores,
-  ImageAsset,
-  IndexManifest,
-  IndexProjectionInfo,
-  IndexRepairReport,
-  IngestErrorInfo,
-  IngestItemReport,
-  IngestReport,
-  IngestStage,
-  JobCancelOutcome,
-  JobProgress,
-  JobRetryOutcome,
-  JobSnapshot,
-  JobState,
-  KBCounts,
-  KBStatus,
-  KBStatusIssue,
-  KBStatusIssueCode,
-  MediaAsset,
-  MediaReference,
-  MetadataValue,
-  Page,
-  SearchFilters,
-  SearchOptions,
-  SearchResult,
-  SearchTraceEvent,
-  SearchTraceStage,
-  SubmitDocumentInput,
-  SubmitDocumentsOptions,
-  Table,
-  TableCell,
-  UserMetadata,
-  WaitForJobOptions,
-} from "./models.js";
-export { CONTRACT_VERSION } from "./models.js";
 export { JobHandle } from "./queue/job-handle.js";
-export type { LanguageCode } from "./resources.js";

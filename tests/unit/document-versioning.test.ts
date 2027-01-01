@@ -2,10 +2,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ImageAsset, ParseResult, ParserSource } from "../../src/adapters.js";
 import { Rag } from "../../src/client.js";
-import type { RagConfig, RagDependencies } from "../../src/config/index.js";
-import type { ParseResult, ParserSource } from "../../src/ingestion/parsers/types.js";
-import { type ImageAsset, makeBlockId, NORMALIZER_VERSION, sha256Hex } from "../../src/models.js";
+import type { RagConfig, RagDependencies } from "../../src/contracts/config.js";
+import { makeBlockId, sha256Hex } from "../../src/domain/ids.js";
+import { NORMALIZER_VERSION } from "../../src/domain/versions.js";
 import { FakeEmbeddingServer } from "../fakes/fake-embedding-server.js";
 import { FakeParser } from "../fakes/fake-parser.js";
 import { FakeVectorStore } from "../fakes/fake-vector-store.js";
@@ -132,8 +133,10 @@ describe("document versioning", () => {
       version: 1,
       sourcePath: file,
       sourceHash: sha256Hex("content-v1"),
-      normalizerVersion: NORMALIZER_VERSION,
     });
+    expect(oldDoc).not.toHaveProperty("normalizerVersion");
+    expect(oldDoc).not.toHaveProperty("parserFingerprint");
+    expect(oldDoc).not.toHaveProperty("metadata");
     expect((await instance.listDocuments()).map((doc) => doc.id)).toEqual([oldId]);
     const oldSourceArtifact = path.join(dataDir, "artifacts", "sources", oldId, "report.pdf");
     const oldAssetArtifact = path.join(dataDir, "artifacts", "assets", oldId, "figure.png");
@@ -158,6 +161,9 @@ describe("document versioning", () => {
     const documents = await instance.listDocuments();
     expect(documents.map((doc) => doc.id)).toEqual([newId]);
     expect(documents[0]?.version).toBe(2);
+    expect(documents[0]).not.toHaveProperty("parserFingerprint");
+    expect(documents[0]).not.toHaveProperty("normalizerVersion");
+    expect(documents[0]).not.toHaveProperty("metadata");
 
     expect(existsSync(oldSourceArtifact)).toBe(false);
     expect(existsSync(oldAssetArtifact)).toBe(false);
@@ -284,10 +290,7 @@ describe("document versioning", () => {
     expect(first.ingested).toBe(1);
     const documentId = first.items[0]?.documentId;
     if (documentId === undefined) throw new Error("expected document id");
-    expect(await instance.getDocument(documentId)).toMatchObject({
-      normalizerVersion: "custom-normalizer-9",
-      version: 1,
-    });
+    expect(await instance.getDocument(documentId)).toMatchObject({ version: 1 });
     expect(customParser.parseCalls).toHaveLength(1);
 
     const second = await submit(instance, file);
@@ -310,10 +313,7 @@ describe("document versioning", () => {
     expect(reingested).toMatchObject({ total: 1, ingested: 1, skipped: 0, failed: 0 });
     expect(customParser.parseCalls).toHaveLength(2);
     expect(reingested.items[0]?.documentId).toBe(documentId);
-    expect(await instance.getDocument(documentId)).toMatchObject({
-      normalizerVersion: "custom-normalizer-10",
-      version: 1,
-    });
+    expect(await instance.getDocument(documentId)).toMatchObject({ version: 1 });
     const search = await instance.search("bananas");
     expect(search.hits[0]?.citation.documentId).toBe(documentId);
   });

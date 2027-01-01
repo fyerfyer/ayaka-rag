@@ -1,10 +1,13 @@
+import type { VectorStore } from "../adapters.js";
 import { EMBEDDING_DEFAULTS, PROJECTION_CONFIG, PROJECTION_VERSION } from "../config/index.js";
+import type { IndexManifest } from "../domain/manifest.js";
 import { IndexNotReadyError } from "../errors.js";
 import type { LexicalIndex } from "../indexing/lexical.js";
-import type { VectorStore } from "../indexing/vectorstores/types.js";
-import type { IndexManifest } from "../models.js";
-import type { EvidenceStore } from "../storage/evidence-store.js";
-import { assertIndexCompatible } from "../storage/index-compat.js";
+import type { EvidenceStore } from "../storage/evidence/index.js";
+import {
+  assertIndexCompatibleFor,
+  buildIndexCompatibilityExpectationFromFields,
+} from "../storage/index-compat.js";
 
 export interface IndexReadinessOptions {
   store: EvidenceStore;
@@ -45,39 +48,43 @@ export class IndexReadinessGuard {
         code: "index_missing",
       });
     }
-    if (store.corpusHash() !== manifest.corpusHash) {
+    const hashes = store.canonicalHashes();
+    if (hashes.corpusHash !== manifest.corpusHash) {
       throw new IndexNotReadyError(
         "Index corpus hash is stale; re-ingest documents to rebuild the index",
         { code: "index_stale" },
       );
     }
-    if (store.chunkHash() !== manifest.chunkHash) {
+    if (hashes.chunkHash !== manifest.chunkHash) {
       throw new IndexNotReadyError(
         "Index chunk hash is stale; re-ingest documents to rebuild the index",
         { code: "index_stale" },
       );
     }
-    if (store.denseTextHash() !== manifest.denseTextHash) {
+    if (hashes.denseTextHash !== manifest.denseTextHash) {
       throw new IndexNotReadyError(
         "Index dense text hash is stale; re-ingest documents to rebuild the index",
         { code: "index_stale" },
       );
     }
-    assertIndexCompatible(manifest, {
-      embeddingModel: this.options.embeddingModel,
-      embeddingNormalize: this.options.embeddingNormalize,
-      embeddingMaxInputChars:
-        this.options.embeddingMaxInputChars ?? EMBEDDING_DEFAULTS.maxInputChars,
-      embeddingQueryPrefix: this.options.embeddingQueryPrefix ?? EMBEDDING_DEFAULTS.queryPrefix,
-      embeddingDocumentPrefix:
-        this.options.embeddingDocumentPrefix ?? EMBEDDING_DEFAULTS.documentPrefix,
-      requirePositiveDimension: true,
-      chunkingHash: this.options.chunkingHash,
-      projectionVersion: PROJECTION_VERSION,
-      projections: PROJECTION_CONFIG,
-      vectorStore,
-    });
-    const projectionIssue = lexical.projectionIssue();
+    assertIndexCompatibleFor(
+      manifest,
+      buildIndexCompatibilityExpectationFromFields({
+        embedding: {
+          model: this.options.embeddingModel,
+          normalize: this.options.embeddingNormalize,
+          maxInputChars: this.options.embeddingMaxInputChars ?? EMBEDDING_DEFAULTS.maxInputChars,
+          queryPrefix: this.options.embeddingQueryPrefix ?? EMBEDDING_DEFAULTS.queryPrefix,
+          documentPrefix: this.options.embeddingDocumentPrefix ?? EMBEDDING_DEFAULTS.documentPrefix,
+        },
+        requirePositiveDimension: true,
+        chunkingHash: this.options.chunkingHash,
+        projectionVersion: PROJECTION_VERSION,
+        projections: PROJECTION_CONFIG,
+        vectorStore,
+      }),
+    );
+    const projectionIssue = lexical.projectionIssue({ chunkHash: hashes.chunkHash });
     if (projectionIssue !== null) {
       throw new IndexNotReadyError(`Lexical projection is not ready: ${projectionIssue}`, {
         code: "projection_missing",

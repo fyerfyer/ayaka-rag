@@ -23,6 +23,10 @@ try {
   await symlink(path.join(root, "node_modules"), path.join(packageDir, "node_modules"));
 
   const mod = await import(pathToFileURL(path.join(packageDir, "dist", "index.js")).href);
+  const adaptersMod = await import(
+    pathToFileURL(path.join(packageDir, "dist", "adapters.js")).href
+  );
+  assert.deepEqual(Object.keys(adaptersMod), []);
   const fakeParser = {
     name: "fake-parser",
     supports: () => true,
@@ -77,7 +81,7 @@ try {
   assert.equal(typeof mod.IngestCancelledError, "function");
   assert.equal(typeof mod.RagLockedError, "function");
   assert.equal(typeof mod.RerankError, "function");
-  assert.equal(mod.CONTRACT_VERSION, "4");
+  assert.equal(mod.CONTRACT_VERSION, "5");
   assert.equal(typeof mod.JobHandle, "function");
   assert.equal(typeof mod.Rag.open, "function");
   assert.equal(mod.Rag.open.length, 2);
@@ -85,21 +89,119 @@ try {
     () => new mod.JobHandle({ assertOpen() {} }, {}, "job-x"),
     (error) => error instanceof mod.InvalidArgumentError,
   );
+  assert.deepEqual(
+    Object.keys(mod).sort(),
+    [
+      "AyakaRagError",
+      "CONTRACT_VERSION",
+      "ConfigError",
+      "EmbeddingError",
+      "IndexNotReadyError",
+      "IngestCancelledError",
+      "IngestLockedError",
+      "InvalidArgumentError",
+      "JobError",
+      "JobHandle",
+      "ParserError",
+      "Rag",
+      "RagLockedError",
+      "RerankError",
+      "StorageError",
+      "VectorStoreError",
+    ].sort(),
+  );
   const indexDts = await readFile(path.join(packageDir, "dist", "index.d.ts"), "utf8");
-  for (const forbiddenType of ["RetrievedChunk", "IngestEvent"]) {
+  for (const forbiddenType of [
+    "Chunk",
+    "Page",
+    "Block",
+    "ImageAsset",
+    "IndexManifest",
+    "IndexProjectionInfo",
+    "RetrievedChunk",
+    "IngestEvent",
+    "AddDocumentsOptions",
+    "openRagInternal",
+    "RerankClient",
+  ]) {
     assert.equal(
-      indexDts.includes(forbiddenType),
+      new RegExp(`\\b${forbiddenType}\\b`).test(indexDts),
       false,
       `package types must not export ${forbiddenType}`,
     );
   }
-  for (const expectedType of ["KBStatusIssue", "KBStatusIssueCode"]) {
+  for (const forbiddenType of [
+    "Parser",
+    "ParserSource",
+    "SourceRef",
+    "ParseContext",
+    "ParseResult",
+    "VectorStore",
+    "VectorPayload",
+    "VectorRecord",
+    "VectorQuery",
+    "VectorFilters",
+    "VectorHit",
+    "VectorPointRef",
+    "CollectionSpec",
+  ]) {
+    assert.equal(
+      new RegExp(`\\b${forbiddenType}\\b`).test(indexDts),
+      false,
+      `root package types must not export SPI type ${forbiddenType}`,
+    );
+  }
+  assert.equal(
+    /\bResolved[A-Za-z]*\b/.test(indexDts),
+    false,
+    "must not export internal Resolved* types",
+  );
+  for (const expectedType of [
+    "KBStatusIssue",
+    "KBStatusIssueCode",
+    "Document",
+    "EvidenceItem",
+    "ChunkType",
+    "CitationSource",
+    "Table",
+    "TableCell",
+  ]) {
     assert.equal(
       indexDts.includes(expectedType),
       true,
       `package types must export ${expectedType}`,
     );
   }
+  const adaptersDts = await readFile(path.join(packageDir, "dist", "adapters.d.ts"), "utf8");
+  for (const expectedType of [
+    "Parser",
+    "ParserSource",
+    "SourceRef",
+    "ParseContext",
+    "ParseResult",
+    "Page",
+    "Block",
+    "ImageAsset",
+    "VectorStore",
+    "CollectionSpec",
+    "VectorPayload",
+    "VectorRecord",
+    "VectorFilters",
+    "VectorQuery",
+    "VectorHit",
+    "VectorPointRef",
+    "Table",
+    "TableCell",
+  ]) {
+    assert.equal(
+      adaptersDts.includes(expectedType),
+      true,
+      `adapters types must export ${expectedType}`,
+    );
+  }
+  const adapterDtsOldPath =
+    /(?:ingestion\/parsers\/types|indexing\/vectorstores\/types|models)\.js/.test(adaptersDts);
+  assert.equal(adapterDtsOldPath, false, "adapters types must not re-export old modules");
   for (const method of [
     "submitDocuments",
     "listDocuments",
@@ -127,14 +229,55 @@ try {
     "ask",
     "RetrievedChunk",
     "IngestEvent",
+    "AddDocumentsOptions",
+    "Chunk",
+    "Page",
+    "Block",
+    "ImageAsset",
+    "IndexManifest",
+    "IndexProjectionInfo",
+    "Parser",
+    "VectorStore",
+    "ParserSource",
+    "SourceRef",
+    "ParseContext",
+    "ParseResult",
+    "VectorPayload",
+    "VectorQuery",
+    "VectorFilters",
+    "VectorHit",
+    "VectorRecord",
+    "CollectionSpec",
+    "VectorPointRef",
     "openRagInternal",
     "JOB_HANDLE_CONSTRUCTION_TOKEN",
   ]) {
     assert.equal(forbidden in mod, false, `package must not export ${forbidden}`);
   }
   const extractedPkg = JSON.parse(await readFile(path.join(packageDir, "package.json"), "utf8"));
+  assert.deepEqual(extractedPkg.exports, {
+    ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+    "./adapters": { types: "./dist/adapters.d.ts", import: "./dist/adapters.js" },
+  });
+  assert.equal(existsSync(path.join(packageDir, "dist", "adapters.js")), true);
+  assert.equal(existsSync(path.join(packageDir, "dist", "adapters.d.ts")), true);
+  assert.equal(existsSync(path.join(packageDir, "dist", "models.js")), false);
   assert.equal(extractedPkg.bin, undefined);
   assert.equal(existsSync(path.join(packageDir, "dist", "cli.js")), false);
+
+  const consumerDir = path.join(temp, "consumer");
+  await mkdir(path.join(consumerDir, "node_modules"), { recursive: true });
+  await symlink(packageDir, path.join(consumerDir, "node_modules", "ayaka-rag"));
+  const consumerOutput = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      'const root = await import("ayaka-rag"); const adapters = await import("ayaka-rag/adapters"); console.log([root.CONTRACT_VERSION, Object.keys(adapters).length, Object.keys(root).length].join(":"));',
+    ],
+    { cwd: consumerDir, encoding: "utf8" },
+  ).trim();
+  assert.equal(consumerOutput, "5:0:16");
   console.log(`verify-package ok: ${packInfo[0].filename} (${packInfo[0].files.length} files)`);
 } finally {
   await rm(temp, { recursive: true, force: true });

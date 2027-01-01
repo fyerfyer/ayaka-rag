@@ -1,15 +1,20 @@
 import { isAbortSignalLike } from "../abort-signal.js";
+import type { VectorFilters } from "../adapters.js";
+import type {
+  ChunkType,
+  SearchFilters,
+  SearchOptions,
+  SearchTraceEvent,
+} from "../contracts/retrieval.js";
 import { EmbeddingError, IndexNotReadyError, InvalidArgumentError } from "../errors.js";
-import type { VectorFilters } from "../indexing/vectorstores/types.js";
 import { validateUserMetadata } from "../metadata.js";
-import type { ChunkType, SearchFilters, SearchOptions, SearchTraceEvent } from "../models.js";
 
 export interface ValidatedSearchOptions {
   topK: number;
   maxContextChars: number;
   filters: SearchFilters | undefined;
   rerank: boolean | undefined;
-  onTrace: ((event: SearchTraceEvent) => void) | undefined;
+  onTrace: ((event: SearchTraceEvent) => void | Promise<void>) | undefined;
   signal: AbortSignal | undefined;
 }
 

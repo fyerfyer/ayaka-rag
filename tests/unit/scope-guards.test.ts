@@ -55,11 +55,13 @@ describe("scope guards", () => {
     expect(content).toContain("IndexRepairReport");
     expect(content).toContain("KBStatusIssue");
     expect(content).toContain("KBStatusIssueCode");
-    const modelsSourceForFilters = readFileSync(path.join(root, "src/models.ts"), "utf8");
-    expect(modelsSourceForFilters).toContain("chunkTypes?: ChunkType[];");
-    expect(modelsSourceForFilters).toContain("excludeChunkTypes?: ChunkType[];");
-    expect(modelsSourceForFilters).toContain("issues: KBStatusIssue[];");
-    expect(modelsSourceForFilters).not.toContain("issueDetails");
+    const retrievalContract = readFileSync(path.join(root, "src/contracts/retrieval.ts"), "utf8");
+    expect(retrievalContract).toContain("chunkTypes?: ChunkType[];");
+    expect(retrievalContract).toContain("excludeChunkTypes?: ChunkType[];");
+    const statusContract = readFileSync(path.join(root, "src/contracts/status.ts"), "utf8");
+    expect(statusContract).toContain("issues: KBStatusIssue[];");
+    expect(statusContract).not.toContain("issueDetails");
+    expect(statusContract).not.toContain("manifest:");
     const lexicalSource = readFileSync(path.join(root, "src/indexing/lexical.ts"), "utf8");
     expect(lexicalSource).not.toContain("evidence-store");
     expect(lexicalSource).not.toContain("EvidenceStore");
@@ -84,7 +86,7 @@ describe("scope guards", () => {
       "VectorStoreError",
     ].sort();
     expect([...exported].sort()).toEqual(expectedExports);
-    expect(api.CONTRACT_VERSION).toBe("4");
+    expect(api.CONTRACT_VERSION).toBe("5");
     for (const forbiddenKey of [
       "asTool",
       "ask",
@@ -144,6 +146,9 @@ describe("scope guards", () => {
   it("removes external queue backends, worker APIs, CLI and custom queue interfaces", () => {
     for (const removed of [
       "src/cli.ts",
+      "src/models.ts",
+      "src/ingestion/parsers/types.ts",
+      "src/indexing/vectorstores/types.ts",
       "src/queue/bullmq-backend.ts",
       "src/queue/redis.ts",
       "src/queue/queue-backend.ts",
@@ -153,25 +158,67 @@ describe("scope guards", () => {
       "src/ingestion/normalizer.ts",
       "src/ingestion/normalizer/text.ts",
       "src/ingestion/tables.ts",
+      "src/indexing/chunking.ts",
+      "src/storage/evidence-store.ts",
     ]) {
       expect(existsSync(path.join(root, removed)), `${removed} must not exist`).toBe(false);
     }
     for (const present of [
+      "src/contracts/version.ts",
+      "src/contracts/documents.ts",
+      "src/contracts/retrieval.ts",
+      "src/contracts/jobs.ts",
+      "src/contracts/status.ts",
+      "src/contracts/config.ts",
+      "src/contracts/index.ts",
+      "src/adapters.ts",
+      "src/domain/versions.ts",
+      "src/domain/ids.ts",
+      "src/domain/documents.ts",
+      "src/domain/chunks.ts",
+      "src/domain/manifest.ts",
+      "src/domain/ingest.ts",
+      "src/retrieval/status.ts",
+      "src/ingestion/delete-targets.ts",
       "src/logging.ts",
       "src/media-types.ts",
       "src/ingestion/discovery.ts",
       "src/ingestion/document.ts",
       "src/ingestion/document-processor.ts",
+      "src/ingestion/document-upsert.ts",
+      "src/ingestion/engine.ts",
+      "src/ingestion/engine-parse.ts",
       "src/ingestion/embedding-config.ts",
       "src/ingestion/embedding-vectors.ts",
       "src/ingestion/versioning.ts",
       "src/ingestion/parsers/mineru/index.ts",
+      "src/ingestion/parsers/mineru/transport.ts",
+      "src/ingestion/parsers/mineru/remote.ts",
       "src/ingestion/normalizer/index.ts",
       "src/ingestion/normalizer/payload-text.ts",
       "src/ingestion/normalizer/title.ts",
       "src/ingestion/tables/index.ts",
       "src/ingestion/tables/header-inference.ts",
       "src/ingestion/tables/header-paths.ts",
+      "src/indexing/chunking/index.ts",
+      "src/indexing/chunking/hash.ts",
+      "src/indexing/chunking/embedding-text.ts",
+      "src/indexing/chunking/split.ts",
+      "src/indexing/chunking/blocks.ts",
+      "src/indexing/chunking/document.ts",
+      "src/runtime/open-runtime.ts",
+      "src/ingestion/delete-documents.ts",
+      "src/storage/evidence/index.ts",
+      "src/storage/evidence/store.ts",
+      "src/storage/evidence/documents.ts",
+      "src/storage/evidence/tables.ts",
+      "src/storage/evidence/chunks.ts",
+      "src/storage/evidence/stats.ts",
+      "src/storage/evidence/commit.ts",
+      "src/storage/evidence/delete.ts",
+      "src/storage/evidence/types.ts",
+      "src/retrieval/table-groups.ts",
+      "src/retrieval/result-assembly.ts",
     ]) {
       expect(existsSync(path.join(root, present)), `${present} must exist`).toBe(true);
     }
@@ -203,15 +250,86 @@ describe("scope guards", () => {
       "job-data.ts",
       "job-handle.ts",
       "progress.ts",
-      "sqlite-backend.ts",
-      "sqlite-store.ts",
+      "sqlite",
       "worker-core.ts",
     ]);
+    expect(existsSync(path.join(root, "src/queue/sqlite-backend.ts"))).toBe(false);
+    expect(existsSync(path.join(root, "src/queue/sqlite-store.ts"))).toBe(false);
+    expect(readdirSync(path.join(root, "src/queue/sqlite")).sort()).toEqual([
+      "backend.ts",
+      "errors.ts",
+      "index.ts",
+      "job-execution.ts",
+      "store-internals.ts",
+      "store.ts",
+      "types.ts",
+      "wait.ts",
+      "worker.ts",
+    ]);
+    expect(existsSync(path.join(root, "src/indexing/vectorstores/qdrant.ts"))).toBe(false);
+    expect(readdirSync(path.join(root, "src/indexing/vectorstores")).sort()).toEqual(["qdrant"]);
+    expect(readdirSync(path.join(root, "src/indexing/vectorstores/qdrant")).sort()).toEqual([
+      "adapter.ts",
+      "errors.ts",
+      "filters.ts",
+      "index.ts",
+      "types.ts",
+    ]);
+    expect(readdirSync(path.join(root, "src/indexing/chunking")).sort()).toEqual([
+      "blocks.ts",
+      "document.ts",
+      "embedding-text.ts",
+      "hash.ts",
+      "index.ts",
+      "split.ts",
+    ]);
+    expect(readdirSync(path.join(root, "src/storage/evidence")).sort()).toEqual([
+      "chunks.ts",
+      "commit.ts",
+      "delete.ts",
+      "documents.ts",
+      "index.ts",
+      "stats.ts",
+      "store.ts",
+      "tables.ts",
+      "types.ts",
+    ]);
+    const oldModuleImportPattern =
+      /storage\/evidence-store\.js|queue\/sqlite-(?:backend|store)\.js|indexing\/vectorstores\/qdrant\.js|indexing\/chunking\.js/;
+    for (const dir of ["src", "tests", "scripts"]) {
+      for (const file of walk(path.join(root, dir))) {
+        const relative = path.relative(root, file).replaceAll("\\", "/");
+        if (relative === "tests/unit/scope-guards.test.ts") continue;
+        if (!/\.(?:ts|mjs|js)$/u.test(relative)) continue;
+        expect(
+          oldModuleImportPattern.test(readFileSync(file, "utf8")),
+          `${relative} must not reference removed module paths`,
+        ).toBe(false);
+      }
+    }
     const clientSource = readFileSync(path.join(root, "src/client.ts"), "utf8");
     for (const forbidden of ["startWorker", "WorkerHandle", "QueueService", "jobId"]) {
       expect(clientSource).not.toContain(forbidden);
     }
-    const modelsSource = readFileSync(path.join(root, "src/models.ts"), "utf8");
+    const deleteDocumentsSource = readFileSync(
+      path.join(root, "src/ingestion/delete-documents.ts"),
+      "utf8",
+    );
+    const openRuntimeSource = readFileSync(path.join(root, "src/runtime/open-runtime.ts"), "utf8");
+    expect(existsSync(path.join(root, "src/indexing/chunking.ts"))).toBe(false);
+    expect(clientSource).not.toContain("validateDeleteDocumentsTargets");
+    expect(deleteDocumentsSource).toContain("validateDeleteDocumentsTargets");
+    expect(deleteDocumentsSource).toContain('runExclusive("delete-documents"');
+    expect(openRuntimeSource).toContain("RagInstanceLock");
+    expect(openRuntimeSource).not.toContain("validateDeleteDocumentsTargets");
+    expect(openRuntimeSource).not.toContain("client.js");
+    expect(clientSource).toContain("export async function openRagInternal");
+    const contractSources = [
+      ...walk(path.join(root, "src/contracts")),
+      path.join(root, "src/adapters.ts"),
+    ]
+      .map((file) => readFileSync(file, "utf8"))
+      .join("\n");
     for (const forbidden of [
       "WorkerHandle",
       "StartWorkerOptions",
@@ -222,7 +340,7 @@ describe("scope guards", () => {
       "prioritized",
       "waiting-children",
     ]) {
-      expect(modelsSource).not.toContain(forbidden);
+      expect(contractSources).not.toContain(forbidden);
     }
     expect(existsSync(path.join(root, "src/config.ts"))).toBe(false);
     for (const configFile of walk(path.join(root, "src/config"))) {

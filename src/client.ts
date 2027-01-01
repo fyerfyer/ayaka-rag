@@ -1,60 +1,35 @@
 import path from "node:path";
-import {
-  PROJECTION_CONFIG,
-  PROJECTION_VERSION,
-  type RagConfig,
-  type RagDependencies,
-  type ResolvedConfig,
-  type ResolvedQueueConfig,
-  resolveConfig,
-} from "./config/index.js";
-import {
-  AyakaRagError,
-  ConfigError,
-  InvalidArgumentError,
-  StorageError,
-  VectorStoreError,
-} from "./errors.js";
-import { getChunkingHash } from "./indexing/chunking.js";
-import { EmbeddingClient } from "./indexing/embeddings.js";
-import { LexicalIndex } from "./indexing/lexical.js";
-import { QdrantVectorStore } from "./indexing/vectorstores/qdrant.js";
-import type { VectorStore } from "./indexing/vectorstores/types.js";
-import { inferMimeType } from "./ingestion/discovery.js";
-import { IngestionEngine } from "./ingestion/engine.js";
-import { type IngestInput, validateSubmitInputs } from "./ingestion/inputs.js";
-import { MinerUAdapter } from "./ingestion/parsers/mineru/index.js";
-import type { Parser } from "./ingestion/parsers/types.js";
-import { repairVectorIndex } from "./ingestion/repair.js";
-import { clipText, errorMessage } from "./logging.js";
+import type { ResolvedQueueConfig } from "./config/index.js";
+import type { RagConfig, RagDependencies } from "./contracts/config.js";
 import type {
   DeleteDocumentsResult,
   DeleteDocumentsTargets,
   Document,
   IndexRepairReport,
-  KBStatus,
-  KBStatusIssue,
-  KBStatusIssueCode,
   MediaAsset,
-  SearchOptions,
-  SearchResult,
   SubmitDocumentInput,
-  SubmitDocumentsOptions,
   Table,
   TableCell,
-} from "./models.js";
+} from "./contracts/documents.js";
+import type { SubmitDocumentsOptions } from "./contracts/jobs.js";
+import type { SearchOptions, SearchResult } from "./contracts/retrieval.js";
+import type { KBStatus } from "./contracts/status.js";
+import type { StoredDocument } from "./domain/documents.js";
+import { AyakaRagError, InvalidArgumentError } from "./errors.js";
+import { deleteDocuments as deleteDocumentsOperation } from "./ingestion/delete-documents.js";
+import { inferMimeType } from "./ingestion/discovery.js";
+import { type IngestInput, validateSubmitInputs } from "./ingestion/inputs.js";
+import { repairVectorIndex } from "./ingestion/repair.js";
 import { validateSubmitOptions } from "./queue/job-data.js";
 import { JOB_HANDLE_CONSTRUCTION_TOKEN, JobHandle } from "./queue/job-handle.js";
-import { SqliteQueueBackend } from "./queue/sqlite-backend.js";
-import { loadLanguageResource } from "./resources.js";
-import { RetrievalPipeline } from "./retrieval/pipeline.js";
-import { RerankClient } from "./retrieval/rerank.js";
-import { ArtifactStore, assertSafePathSegment } from "./storage/artifacts.js";
-import { EvidenceStore } from "./storage/evidence-store.js";
-import { assertIndexCompatible, indexCompatibilityIssues } from "./storage/index-compat.js";
-import { RagInstanceLock } from "./storage/instance-lock.js";
-import { type Db, openDatabase } from "./storage/sqlite.js";
-import { IngestWriteLock } from "./storage/write-lock.js";
+import { inspectKbStatus } from "./retrieval/status.js";
+import { openRagRuntime, type RagRuntime } from "./runtime/open-runtime.js";
+import { assertSafePathSegment } from "./storage/artifacts.js";
+import {
+  assertIndexCompatibleFor,
+  buildIndexCompatibilityExpectation,
+} from "./storage/index-compat.js";
+import { closeDatabase } from "./storage/sqlite.js";
 
 function assertNonEmptyString(value: unknown, label: string): asserts value is string {
   if (typeof value !== "string" || value.trim().length === 0) {
@@ -62,63 +37,21 @@ function assertNonEmptyString(value: unknown, label: string): asserts value is s
   }
 }
 
-function validateDeleteDocumentsTargets(input: unknown): {
-  documentIds: string[];
-  paths: string[];
-} {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) {
-    throw new InvalidArgumentError("deleteDocuments targets must be an object");
-  }
-  const record = input as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (key !== "documentIds" && key !== "paths") {
-      throw new InvalidArgumentError(`Unknown deleteDocuments target field: ${key}`);
-    }
-  }
-  const parseTargets = (key: "documentIds" | "paths", resolvePaths: boolean): string[] => {
-    const raw = record[key];
-    if (raw === undefined) return [];
-    if (!Array.isArray(raw)) {
-      throw new InvalidArgumentError(`targets.${key} must be an array of non-empty strings`);
-    }
-    const result: string[] = [];
-    for (const item of raw) {
-      if (typeof item !== "string" || item.trim().length === 0) {
-        throw new InvalidArgumentError(`targets.${key} must contain non-empty strings`);
-      }
-      result.push(resolvePaths ? path.resolve(item) : item);
-    }
-    return result;
+function toPublicDocument(document: StoredDocument): Document {
+  return {
+    id: document.id,
+    version: document.version,
+    sourcePath: document.sourcePath,
+    sourceHash: document.sourceHash,
+    filename: document.filename,
+    title: document.title,
+    pageCount: document.pageCount,
+    parserVersion: document.parserVersion,
+    createdAt: document.createdAt,
+    userMetadata: { ...document.userMetadata },
   };
-  const documentIds = parseTargets("documentIds", false);
-  const paths = parseTargets("paths", true);
-  if (documentIds.length === 0 && paths.length === 0) {
-    throw new InvalidArgumentError(
-      "deleteDocuments requires at least one non-empty documentIds or paths array",
-    );
-  }
-  return { documentIds, paths };
 }
 
-interface RagRuntime {
-  resolved: ResolvedConfig;
-  chunkingHash: string;
-  db: Db;
-  store: EvidenceStore;
-  artifacts: ArtifactStore;
-  parser: Parser;
-  vectorStore: VectorStore;
-  embedder: EmbeddingClient;
-  rerank: RerankClient | null;
-  lexical: LexicalIndex;
-  engine: IngestionEngine;
-  pipeline: RetrievalPipeline;
-  queue: SqliteQueueBackend;
-  instanceLock: RagInstanceLock;
-}
-
-// Assigned by Rag's static block so the private constructor stays inaccessible while
-// the module-level openRagInstance factory can build instances.
 let createRagInstance!: (deps: RagRuntime) => Rag;
 
 export class Rag {
@@ -199,98 +132,32 @@ export class Rag {
   private assertIndexCompatibleForWrite(): void {
     const manifest = this.deps.store.getManifest();
     if (manifest === null) return;
-    assertIndexCompatible(manifest, {
-      embeddingModel: this.deps.resolved.embedding.model,
-      embeddingNormalize: this.deps.resolved.embedding.normalize,
-      embeddingMaxInputChars: this.deps.resolved.embedding.maxInputChars,
-      embeddingQueryPrefix: this.deps.resolved.embedding.queryPrefix,
-      embeddingDocumentPrefix: this.deps.resolved.embedding.documentPrefix,
-      chunkingHash: this.deps.chunkingHash,
-      projectionVersion: PROJECTION_VERSION,
-      projections: PROJECTION_CONFIG,
-      vectorStore: {
-        name: this.deps.vectorStore.name,
-        collection: this.deps.vectorStore.collection,
-      },
-    });
+    assertIndexCompatibleFor(
+      manifest,
+      buildIndexCompatibilityExpectation({
+        resolved: this.deps.resolved,
+        chunkingHash: this.deps.chunkingHash,
+        vectorStore: this.deps.vectorStore,
+      }),
+    );
   }
 
   async listDocuments(): Promise<Document[]> {
     this.assertOpen();
-    return this.deps.store.listDocuments();
+    return this.deps.store.listDocuments().map(toPublicDocument);
   }
 
   async getDocument(documentId: string): Promise<Document | null> {
     this.assertOpen();
     assertNonEmptyString(documentId, "documentId");
-    return this.deps.store.getDocument(documentId);
+    const document = this.deps.store.getDocument(documentId);
+    return document === null ? null : toPublicDocument(document);
   }
 
   async deleteDocuments(targets: DeleteDocumentsTargets): Promise<DeleteDocumentsResult> {
     this.assertOpen();
-    const normalized = validateDeleteDocumentsTargets(targets);
-    const lock = new IngestWriteLock(this.deps.resolved.dataDir);
-    return await this.trackOperation(
-      lock.runExclusive("delete-documents", async () => {
-        const { store, vectorStore, artifacts } = this.deps;
-        const found: Document[] = [];
-        const foundIds = new Set<string>();
-        const missing: DeleteDocumentsResult["missing"] = [];
-        const addFound = (document: Document): void => {
-          if (foundIds.has(document.id)) return;
-          foundIds.add(document.id);
-          found.push(document);
-        };
-        for (const documentId of normalized.documentIds) {
-          const document = store.getDocument(documentId);
-          if (document === null) {
-            missing.push({ kind: "documentId", value: documentId });
-          } else {
-            addFound(document);
-          }
-        }
-        for (const sourcePath of normalized.paths) {
-          const documents = store.getDocumentsBySourcePath(sourcePath);
-          if (documents.length === 0) {
-            missing.push({ kind: "path", value: sourcePath });
-          } else {
-            for (const document of documents) addFound(document);
-          }
-        }
-        if (found.length === 0) {
-          return { deleted: [], missing };
-        }
-        const result = store.deleteDocuments(found.map((document) => document.id));
-        try {
-          if (result.vectorRefs.length > 0) {
-            await vectorStore.delete(result.vectorRefs);
-          }
-        } catch (error) {
-          throw new VectorStoreError(
-            `Failed to delete vector points for deleted documents: ${errorMessage(error)}`,
-            { code: "cleanup_failed", retryable: false, cause: error },
-          );
-        }
-        for (const document of result.deleted) {
-          try {
-            artifacts.removeDocumentArtifacts(document.id);
-          } catch (error) {
-            if (error instanceof StorageError) throw error;
-            throw new StorageError(
-              `Failed to remove artifacts for document ${document.id}: ${errorMessage(error)}`,
-              { code: "artifact_error", cause: error },
-            );
-          }
-        }
-        return {
-          deleted: result.deleted.map((document) => ({
-            documentId: document.id,
-            sourcePath: document.sourcePath,
-            version: document.version,
-          })),
-          missing,
-        };
-      }),
+    return await deleteDocumentsOperation(this.deps, targets, (operation) =>
+      this.trackOperation(operation),
     );
   }
 
@@ -347,126 +214,24 @@ export class Rag {
 
   async status(): Promise<KBStatus> {
     this.assertOpen();
-    return await this.trackOperation(this.performStatus());
-  }
-
-  private async performStatus(): Promise<KBStatus> {
-    const { resolved, store, lexical, vectorStore } = this.deps;
-    const counts = store.counts();
-    const manifest = store.getManifest();
-    const localEmpty = counts.documents === 0 && counts.chunks === 0 && manifest === null;
-    const issues: KBStatusIssue[] = [];
-    const addIssue = (code: KBStatusIssueCode, message: string): void => {
-      issues.push({ code, message });
-    };
-
-    if (!localEmpty) {
-      if (manifest === null) {
-        addIssue(
-          "manifest_missing",
-          "index manifest is missing; ingest documents to rebuild the index",
-        );
-      }
-      if (counts.chunks === 0) {
-        addIssue("no_chunks", "index contains no chunks; ingest documents with text content");
-      }
-      if (manifest !== null) {
-        const corpusHash = store.corpusHash();
-        if (corpusHash !== manifest.corpusHash) {
-          addIssue(
-            "index_stale",
-            `corpus hash ${corpusHash} does not match manifest corpus hash ${manifest.corpusHash}`,
-          );
-        }
-        const chunkHash = store.chunkHash();
-        if (chunkHash !== manifest.chunkHash) {
-          addIssue(
-            "index_stale",
-            `chunk hash ${chunkHash} does not match manifest chunk hash ${manifest.chunkHash}`,
-          );
-        }
-        const denseTextHash = store.denseTextHash();
-        if (denseTextHash !== manifest.denseTextHash) {
-          addIssue(
-            "index_stale",
-            `dense text hash ${denseTextHash} does not match manifest dense text hash ${manifest.denseTextHash}`,
-          );
-        }
-        for (const issue of indexCompatibilityIssues(manifest, {
-          embeddingModel: resolved.embedding.model,
-          embeddingNormalize: resolved.embedding.normalize,
-          embeddingMaxInputChars: resolved.embedding.maxInputChars,
-          embeddingQueryPrefix: resolved.embedding.queryPrefix,
-          embeddingDocumentPrefix: resolved.embedding.documentPrefix,
-          requirePositiveDimension: counts.chunks > 0,
-          chunkingHash: this.deps.chunkingHash,
-          projectionVersion: PROJECTION_VERSION,
-          projections: PROJECTION_CONFIG,
-          vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
-        })) {
-          addIssue(issue.code, issue.message);
-        }
-        const projectionIssue = lexical.projectionIssue();
-        if (projectionIssue !== null) {
-          addIssue("projection_missing", `lexical projection is not ready: ${projectionIssue}`);
-        }
-        if (
-          manifest.counts.documents !== counts.documents ||
-          manifest.counts.chunks !== counts.chunks
-        ) {
-          addIssue(
-            "index_stale",
-            `manifest counts documents=${manifest.counts.documents}, chunks=${manifest.counts.chunks} do not match stored counts documents=${counts.documents}, chunks=${counts.chunks}`,
-          );
-        }
-      }
-    }
-
-    let vectorStatus: KBStatus["vectorStore"];
-    try {
-      const vectorCount = await vectorStore.count();
-      const matchesChunks = vectorCount === counts.chunks;
-      vectorStatus = { count: vectorCount, matchesChunks, error: null };
-      if (!localEmpty && !matchesChunks) {
-        addIssue(
-          "vector_count_mismatch",
-          `vector store count ${vectorCount} does not match chunk count ${counts.chunks}`,
-        );
-      }
-    } catch (error) {
-      const message = clipText(errorMessage(error));
-      vectorStatus = { count: null, matchesChunks: null, error: message };
-      addIssue("vector_store_unavailable", `vector store unavailable: ${message}`);
-    }
-
-    let state: KBStatus["state"];
-    if (localEmpty && issues.length === 0) {
-      state = "empty";
-    } else if (!localEmpty && issues.length === 0 && manifest !== null && counts.chunks > 0) {
-      state = "ready";
-    } else {
-      state = "not_ready";
-    }
-
-    return {
-      state,
-      issues,
-      dataDir: resolved.dataDir,
-      indexVersion: manifest?.indexVersion ?? null,
-      counts,
-      configuration: {
-        language: resolved.language,
-        embedding: { model: resolved.embedding.model },
-        chunkingHash: this.deps.chunkingHash,
-        lexical: { backend: "fts5_word_bm25", tokenizer: "porter unicode61" },
-        vectorStore: {
-          name: vectorStore.name,
-          collection: vectorStore.collection,
+    const { resolved, store, lexical, vectorStore, chunkingHash } = this.deps;
+    return await this.trackOperation(
+      inspectKbStatus({
+        store,
+        lexical,
+        vectorStore,
+        chunkingHash,
+        embedding: {
+          model: resolved.embedding.model,
+          normalize: resolved.embedding.normalize,
+          maxInputChars: resolved.embedding.maxInputChars,
+          queryPrefix: resolved.embedding.queryPrefix,
+          documentPrefix: resolved.embedding.documentPrefix,
         },
-      },
-      vectorStore: vectorStatus,
-      manifest,
-    };
+        dataDir: resolved.dataDir,
+        language: resolved.language,
+      }),
+    );
   }
 
   async close(): Promise<void> {
@@ -508,7 +273,7 @@ export class Rag {
       if (rerank !== null) await rerank.close();
     });
     await attempt(() => {
-      if (db.open) db.close();
+      if (db.open) closeDatabase(db);
     });
     await attempt(() => instanceLock.release());
     if (firstError !== undefined) throw firstError;
@@ -526,126 +291,8 @@ async function openRagInstance(
   deps?: RagDependencies,
   queueOverrides?: Partial<ResolvedQueueConfig>,
 ): Promise<Rag> {
-  const resolved = resolveConfig(config, process.env, deps, queueOverrides);
-  const language = loadLanguageResource(resolved.language);
-  const instanceLock = new RagInstanceLock(resolved.dataDir);
-  await instanceLock.acquire(`rag:${process.pid}`);
-  let db: Db | null = null;
-  let createdParser: Parser | null = null;
-  let createdVectorStore: VectorStore | null = null;
-  let embedder: EmbeddingClient | null = null;
-  let rerank: RerankClient | null = null;
-  try {
-    db = openDatabase(path.join(resolved.dataDir, "ayaka.sqlite3"));
-    const store = new EvidenceStore(db);
-    const artifacts = new ArtifactStore(resolved.dataDir);
-
-    let parser: Parser;
-    if (resolved.parser !== null) {
-      parser = resolved.parser;
-    } else {
-      if (resolved.mineru === null) {
-        throw new ConfigError("mineru.baseUrl is required when using the default parser", {
-          code: "invalid_config",
-        });
-      }
-      parser = new MinerUAdapter(resolved.mineru, {
-        genericTitlePrefixes: language.genericTitlePrefixes,
-      });
-      createdParser = parser;
-    }
-
-    let vectorStore: VectorStore;
-    if (resolved.vectorStore !== null) {
-      vectorStore = resolved.vectorStore;
-    } else {
-      if (resolved.qdrant === null) {
-        throw new ConfigError("qdrant.url is required when using the default vector store", {
-          code: "invalid_config",
-        });
-      }
-      vectorStore = new QdrantVectorStore(resolved.qdrant);
-      createdVectorStore = vectorStore;
-    }
-
-    embedder = new EmbeddingClient(resolved.embedding);
-    rerank = resolved.rerank === null ? null : new RerankClient(resolved.rerank);
-    const lexical = new LexicalIndex(db, { stopwords: language.stopwords });
-    const chunkingHash = getChunkingHash(language);
-    const engine = new IngestionEngine({
-      store,
-      artifacts,
-      parser,
-      embedder,
-      vectorStore,
-      embeddingModel: resolved.embedding.model,
-      embeddingNormalize: resolved.embedding.normalize,
-      embeddingMaxInputChars: resolved.embedding.maxInputChars,
-      embeddingQueryPrefix: resolved.embedding.queryPrefix,
-      embeddingDocumentPrefix: resolved.embedding.documentPrefix,
-      parseConcurrency: resolved.ingest.parseConcurrency,
-      embedBatchSize: resolved.embedding.batchSize,
-      upsertBatchSize: resolved.ingest.upsertBatchSize,
-      languageResource: language,
-      chunkingHash,
-    });
-    const pipeline = new RetrievalPipeline({
-      store,
-      lexical,
-      vectorStore,
-      embedder,
-      embeddingModel: resolved.embedding.model,
-      embeddingNormalize: resolved.embedding.normalize,
-      embeddingMaxInputChars: resolved.embedding.maxInputChars,
-      embeddingQueryPrefix: resolved.embedding.queryPrefix,
-      embeddingDocumentPrefix: resolved.embedding.documentPrefix,
-      chunkingHash,
-      defaultTopK: resolved.retrieval.topK,
-      defaultMaxContextChars: resolved.retrieval.maxContextChars,
-      rerankClient: rerank,
-      rerankEnabled: resolved.retrieval.rerank,
-      languageResource: language,
-    });
-    const queue = new SqliteQueueBackend({ db, queueConfig: resolved.queue, engine });
-
-    return createRagInstance({
-      resolved,
-      chunkingHash,
-      db,
-      store,
-      artifacts,
-      parser,
-      vectorStore,
-      embedder,
-      rerank,
-      lexical,
-      engine,
-      pipeline,
-      queue,
-      instanceLock,
-    });
-  } catch (error) {
-    const attempt = async (action: () => Promise<void> | void): Promise<void> => {
-      try {
-        await action();
-      } catch {
-        // Preserve the original construction failure.
-      }
-    };
-    const ownedParser = createdParser;
-    const ownedVectorStore = createdVectorStore;
-    const createdEmbedder = embedder;
-    const createdRerank = rerank;
-    if (ownedParser !== null) await attempt(() => ownedParser.close());
-    if (ownedVectorStore !== null) await attempt(() => ownedVectorStore.close());
-    if (createdEmbedder !== null) await attempt(() => createdEmbedder.close());
-    if (createdRerank !== null) await attempt(() => createdRerank.close());
-    await attempt(() => {
-      if (db?.open) db.close();
-    });
-    await attempt(() => instanceLock.release());
-    throw error;
-  }
+  const runtime = await openRagRuntime(config, deps, queueOverrides);
+  return createRagInstance(runtime);
 }
 
 export async function openRagInternal(

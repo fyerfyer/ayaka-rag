@@ -1,5 +1,6 @@
+import type { UserMetadata } from "../contracts/documents.js";
+import type { SearchFilters } from "../contracts/retrieval.js";
 import { validateUserMetadata } from "../metadata.js";
-import type { SearchFilters, UserMetadata } from "../models.js";
 
 export interface ChunkFilterSql {
   clauses: string[];

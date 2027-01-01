@@ -1,8 +1,9 @@
+import type { ParseResult, SourceRef, VectorRecord } from "../adapters.js";
+import type { UserMetadata } from "../contracts/documents.js";
+import type { Chunk } from "../domain/chunks.js";
+import type { StoredDocument } from "../domain/documents.js";
+import { sha256Hex, utcNow } from "../domain/ids.js";
 import { EmbeddingError } from "../errors.js";
-import type { VectorRecord } from "../indexing/vectorstores/types.js";
-import type { Chunk, Document, UserMetadata } from "../models.js";
-import { sha256Hex, utcNow } from "../models.js";
-import type { ParseResult, SourceRef } from "./parsers/types.js";
 
 function stripFinalExtension(filename: string): string {
   const dotIndex = filename.lastIndexOf(".");
@@ -25,7 +26,7 @@ export function buildDocument(input: {
   fingerprint: string;
   parseResult: ParseResult;
   userMetadata: UserMetadata;
-}): Document {
+}): StoredDocument {
   const { parseResult } = input;
   return {
     id: input.documentId,

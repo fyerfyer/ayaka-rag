@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { RetrievedChunk } from "../../src/models.js";
+import type { RetrievedChunk } from "../../src/domain/chunks.js";
 import { selectTopHits } from "../../src/retrieval/hit-selection.js";
 
 function makeCandidate(chunkId: string, overrides: Partial<RetrievedChunk> = {}): RetrievedChunk {

@@ -3,16 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PROJECTION_CONFIG } from "../../src/config/index.js";
+import type { Chunk } from "../../src/domain/chunks.js";
+import type { StoredDocument } from "../../src/domain/documents.js";
+import { makeBlockId, makeChunkContentHash, makeChunkId, sha256Hex } from "../../src/domain/ids.js";
 import { LexicalIndex, rebuildLexicalProjection } from "../../src/indexing/lexical.js";
-import {
-  type Chunk,
-  type Document,
-  makeBlockId,
-  makeChunkContentHash,
-  makeChunkId,
-  sha256Hex,
-} from "../../src/models.js";
-import { type CommitDocumentInput, EvidenceStore } from "../../src/storage/evidence-store.js";
+import { type CommitDocumentInput, EvidenceStore } from "../../src/storage/evidence/index.js";
 import { type Db, openDatabase } from "../../src/storage/sqlite.js";
 
 function makeChunk(
@@ -48,9 +43,9 @@ function commitDoc(
   documentId: string,
   chunks: Chunk[],
   title = `Title ${documentId}`,
-  overrides: Partial<Document> = {},
+  overrides: Partial<StoredDocument> = {},
 ): void {
-  const document: Document = {
+  const document: StoredDocument = {
     id: documentId,
     version: 1,
     sourcePath: `/tmp/${documentId}.pdf`,
@@ -458,6 +453,8 @@ describe("LexicalIndex", () => {
       "UPDATE lexical_projection_meta SET tokenizer = 'unicode61' WHERE table_name = 'chunks_fts_word'",
       "UPDATE lexical_projection_meta SET k1 = 2.0 WHERE table_name = 'chunks_fts_word'",
       "UPDATE lexical_projection_meta SET b = 0.5 WHERE table_name = 'chunks_fts_word'",
+      "UPDATE lexical_projection_meta SET row_count = 99 WHERE table_name = 'chunks_fts_word'",
+      `DELETE FROM lexical_projection_rowids WHERE chunk_id = '${newChunk.id}'`,
       "DELETE FROM lexical_projection_meta WHERE table_name = 'chunks_fts_word'",
       "DELETE FROM chunks_fts_word",
     ];

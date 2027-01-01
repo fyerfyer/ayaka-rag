@@ -9,10 +9,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import type { ImageAsset } from "../adapters.js";
 import { InvalidArgumentError, StorageError } from "../errors.js";
 import { errorMessage } from "../logging.js";
 import { imageMimeTypeForPath } from "../media-types.js";
-import type { ImageAsset } from "../models.js";
 
 const FALLBACK_FILENAME = "source.bin";
 

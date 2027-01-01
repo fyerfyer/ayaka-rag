@@ -1,7 +1,7 @@
 import path from "node:path";
+import type { UserMetadata } from "../contracts/documents.js";
 import { InvalidArgumentError } from "../errors.js";
 import { validateUserMetadata } from "../metadata.js";
-import type { UserMetadata } from "../models.js";
 
 export interface IngestInput {
   /** Logical Document.sourcePath: resolved absolute path or `memory:<filename>`. */

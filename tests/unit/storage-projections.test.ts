@@ -1,25 +1,27 @@
 import { describe, expect, it } from "vitest";
 import { PROJECTION_CONFIG, PROJECTION_VERSION } from "../../src/config/index.js";
-import { IndexNotReadyError, StorageError } from "../../src/errors.js";
-import { buildVectorRecords } from "../../src/ingestion/document.js";
+import type { Table, TableCell } from "../../src/contracts/documents.js";
+import type { Chunk } from "../../src/domain/chunks.js";
+import type { StoredDocument } from "../../src/domain/documents.js";
 import {
-  type Chunk,
-  type Document,
   makeChunkContentHash,
   makeChunkId,
   makeTableCellId,
   makeTableId,
   sha256Hex,
-  type Table,
-  type TableCell,
-} from "../../src/models.js";
-import { type CommitDocumentInput, EvidenceStore } from "../../src/storage/evidence-store.js";
-import { assertIndexCompatible } from "../../src/storage/index-compat.js";
+} from "../../src/domain/ids.js";
+import { IndexNotReadyError, StorageError } from "../../src/errors.js";
+import { buildVectorRecords } from "../../src/ingestion/document.js";
+import { type CommitDocumentInput, EvidenceStore } from "../../src/storage/evidence/index.js";
+import {
+  assertIndexCompatibleFor,
+  buildIndexCompatibilityExpectationFromFields,
+} from "../../src/storage/index-compat.js";
 import { type Db, openDatabase } from "../../src/storage/sqlite.js";
 
 const documentId = "doc-0123456789abcdef";
 
-function doc(): Document {
+function doc(): StoredDocument {
   return {
     id: documentId,
     version: 1,
@@ -187,20 +189,21 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
       expect(legacy).not.toBeNull();
       expect(legacy).not.toHaveProperty("projections");
       if (legacy === null) throw new Error("expected manifest");
-      expect(() =>
-        assertIndexCompatible(legacy, {
-          embeddingModel: "embed-model",
-          embeddingNormalize: true,
-          embeddingMaxInputChars: 12_000,
-          embeddingQueryPrefix: "",
-          embeddingDocumentPrefix: "",
-          embeddingDimension: 4,
-          chunkingHash: "chunking-hash",
-          projectionVersion: PROJECTION_VERSION,
-          projections: PROJECTION_CONFIG,
-          vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
-        }),
-      ).toThrow(IndexNotReadyError);
+      const expectation = buildIndexCompatibilityExpectationFromFields({
+        embedding: {
+          model: "embed-model",
+          normalize: true,
+          maxInputChars: 12_000,
+          queryPrefix: "",
+          documentPrefix: "",
+        },
+        embeddingDimension: 4,
+        chunkingHash: "chunking-hash",
+        projectionVersion: PROJECTION_VERSION,
+        projections: PROJECTION_CONFIG,
+        vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
+      });
+      expect(() => assertIndexCompatibleFor(legacy, expectation)).toThrow(IndexNotReadyError);
 
       // A mismatched projection version (including the previous v3) is also stale.
       const wrongVersion = {
@@ -215,20 +218,7 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
       );
       const stale = store.getManifest();
       if (stale === null) throw new Error("expected manifest");
-      expect(() =>
-        assertIndexCompatible(stale, {
-          embeddingModel: "embed-model",
-          embeddingNormalize: true,
-          embeddingMaxInputChars: 12_000,
-          embeddingQueryPrefix: "",
-          embeddingDocumentPrefix: "",
-          embeddingDimension: 4,
-          chunkingHash: "chunking-hash",
-          projectionVersion: PROJECTION_VERSION,
-          projections: PROJECTION_CONFIG,
-          vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
-        }),
-      ).toThrow(IndexNotReadyError);
+      expect(() => assertIndexCompatibleFor(stale, expectation)).toThrow(IndexNotReadyError);
 
       const wrongConfig = {
         ...PROJECTION_CONFIG,
@@ -242,20 +232,7 @@ describe("storage projections, manifest compatibility, and neighbor reads", () =
       );
       const staleConfig = store.getManifest();
       if (staleConfig === null) throw new Error("expected manifest");
-      expect(() =>
-        assertIndexCompatible(staleConfig, {
-          embeddingModel: "embed-model",
-          embeddingNormalize: true,
-          embeddingMaxInputChars: 12_000,
-          embeddingQueryPrefix: "",
-          embeddingDocumentPrefix: "",
-          embeddingDimension: 4,
-          chunkingHash: "chunking-hash",
-          projectionVersion: PROJECTION_VERSION,
-          projections: PROJECTION_CONFIG,
-          vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
-        }),
-      ).toThrow(IndexNotReadyError);
+      expect(() => assertIndexCompatibleFor(staleConfig, expectation)).toThrow(IndexNotReadyError);
     } finally {
       db.close();
     }

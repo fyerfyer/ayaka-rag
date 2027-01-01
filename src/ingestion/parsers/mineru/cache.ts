@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import type { ParserSource } from "../../../adapters.js";
+import { sha256Hex } from "../../../domain/ids.js";
 import { ParserError } from "../../../errors.js";
 import { clipText } from "../../../logging.js";
-import { sha256Hex } from "../../../models.js";
-import type { ParserSource } from "../types.js";
 import { MAX_DETAIL_CHARS } from "./constants.js";
 import type { OutputData } from "./outputs.js";
 import { errorText, isRecord } from "./protocol.js";

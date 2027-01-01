@@ -1,4 +1,6 @@
-import type { Block, ChunkType, Table, TableCell } from "../models.js";
+import type { Block } from "../adapters.js";
+import type { Table, TableCell } from "../contracts/documents.js";
+import type { ChunkType } from "../contracts/retrieval.js";
 
 export interface ChunkDraft {
   chunkType: ChunkType;

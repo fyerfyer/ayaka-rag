@@ -1,4 +1,4 @@
-import type { RetrievedChunk } from "../models.js";
+import type { RetrievedChunk } from "../domain/chunks.js";
 
 export interface HitSelectionOptions {
   topK: number;

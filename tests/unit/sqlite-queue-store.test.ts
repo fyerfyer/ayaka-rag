@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { IngestReport, JobProgress } from "../../src/models.js";
+import type { IngestReport, JobProgress } from "../../src/contracts/jobs.js";
 import { STALLED_FATAL_REASON } from "../../src/queue/constants.js";
 import {
   cancelJob,
@@ -16,7 +16,7 @@ import {
   renewLease,
   retryJob,
   updateJobProgress,
-} from "../../src/queue/sqlite-store.js";
+} from "../../src/queue/sqlite/index.js";
 import { type Db, openDatabase } from "../../src/storage/sqlite.js";
 
 const retention = { keepCompleted: 10, keepFailed: 10 };

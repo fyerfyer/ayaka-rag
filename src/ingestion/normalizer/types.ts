@@ -1,4 +1,5 @@
-import type { Block, ImageAsset, Page, Table, TableCell } from "../../models.js";
+import type { Block, ImageAsset, Page } from "../../adapters.js";
+import type { Table, TableCell } from "../../contracts/documents.js";
 
 export interface NormalizeParsedInput {
   payload: Record<string, unknown>;

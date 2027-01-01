@@ -1,39 +1,26 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
-import pMap from "p-map";
 import { isAbortSignalLike } from "../abort-signal.js";
+import type { Parser, VectorStore } from "../adapters.js";
 import { PROJECTION_CONFIG, PROJECTION_VERSION } from "../config/index.js";
-import { IngestCancelledError, InvalidArgumentError, ParserError } from "../errors.js";
-import { getChunkingHash } from "../indexing/chunking.js";
+import type { IngestItemReport, IngestReport } from "../contracts/jobs.js";
+import type { AddDocumentsOptions, IngestEvent } from "../domain/ingest.js";
+import { InvalidArgumentError } from "../errors.js";
+import { getChunkingHash } from "../indexing/chunking/index.js";
 import type { TableProjectionLabels } from "../indexing/table-projections.js";
-import type { VectorStore } from "../indexing/vectorstores/types.js";
-import {
-  type AddDocumentsOptions,
-  type IngestErrorInfo,
-  type IngestEvent,
-  type IngestItemReport,
-  type IngestReport,
-  makeDocumentId,
-  NORMALIZER_VERSION,
-  sha256Hex,
-  type UserMetadata,
-} from "../models.js";
 import type { LanguageResource } from "../resources.js";
 import type { ArtifactStore } from "../storage/artifacts.js";
-import type { EvidenceStore } from "../storage/evidence-store.js";
-import { assertIndexCompatible as assertManifestCompatible } from "../storage/index-compat.js";
+import type { EvidenceStore } from "../storage/evidence/index.js";
+import {
+  assertIndexCompatibleFor,
+  buildIndexCompatibilityExpectationFromFields,
+} from "../storage/index-compat.js";
 import { IngestWriteLock } from "../storage/write-lock.js";
 import { discoverEntries, inferMimeType } from "./discovery.js";
-import {
-  cancellationError,
-  DocumentProcessor,
-  type ParsedDocumentOutcome,
-} from "./document-processor.js";
+import { cancellationError, DocumentProcessor } from "./document-processor.js";
 import { embeddingCompatibilityInput } from "./embedding-config.js";
+import { emitFailedItem, emitSkippedItem, parseWave } from "./engine-parse.js";
 import { type IngestInput, validateIngestInputs } from "./inputs.js";
-import type { Parser, ParserSource, SourceRef } from "./parsers/types.js";
 import { validateInputPaths } from "./paths.js";
-import { resolveIngestTarget } from "./versioning.js";
 
 export interface IngestionEngineOptions {
   store: EvidenceStore;
@@ -55,23 +42,6 @@ export interface IngestionEngineOptions {
   tableProjectionLabels?: TableProjectionLabels;
   chunkingHash?: string;
 }
-
-type ParseOutcome =
-  | ({ kind: "parsed" } & ParsedDocumentOutcome)
-  | {
-      kind: "skipped";
-      entryIndex: number;
-      ref: SourceRef;
-      readPath: string;
-      staged: boolean;
-      documentId: string;
-    }
-  | {
-      kind: "failed";
-      entryIndex: number;
-      ref: SourceRef;
-      error: IngestErrorInfo;
-    };
 
 export class IngestionEngine {
   private readonly options: IngestionEngineOptions;
@@ -193,6 +163,7 @@ export class IngestionEngine {
         opts.progress?.(event);
       };
       emit({ type: "discover", total: entries.length });
+      const ensuredCollections = new Map<string, true>();
 
       const items: IngestItemReport[] = [];
       const parseConcurrency = this.options.parseConcurrency;
@@ -200,112 +171,20 @@ export class IngestionEngine {
       for (let waveStart = 0; waveStart < entries.length; waveStart += parseConcurrency) {
         throwIfCancelled();
         const wave = entries.slice(waveStart, waveStart + parseConcurrency);
-        const parseTargets: Array<{
-          entryIndex: number;
-          ref: SourceRef;
-          readPath: string;
-          metadata: UserMetadata;
-          staged: boolean;
-        }> = [];
-        for (let offset = 0; offset < wave.length; offset += 1) {
-          const entry = wave[offset];
-          if (entry !== undefined && entry.kind === "source") {
-            parseTargets.push({
-              entryIndex: waveStart + offset,
-              ref: entry.ref,
-              readPath: entry.readPath,
-              metadata: entry.metadata,
-              staged: entry.staged,
-            });
-          }
-        }
-
-        const outcomes = await pMap(
-          parseTargets,
-          async ({ entryIndex, ref, readPath, metadata, staged }): Promise<ParseOutcome> => {
-            try {
-              emit({ type: "file", path: ref.path, status: "started", stage: "parse" });
-              throwIfCancelled();
-              const buffer = await readFile(readPath);
-              throwIfCancelled();
-              const bytes = new Uint8Array(buffer);
-              const sourceHash = sha256Hex(bytes);
-              const documentId = makeDocumentId(sourceHash);
-              const source: ParserSource = { ...ref, documentId, sourceHash, bytes };
-              const fingerprint = await this.options.parser.fingerprint(source);
-              throwIfCancelled();
-              const existingByHash = this.options.store.getDocumentByHash(sourceHash);
-              const existingByPath = this.options.store.getDocumentsBySourcePath(ref.path);
-              const expectedNormalizerVersion =
-                this.options.parser.normalizerVersion ?? NORMALIZER_VERSION;
-              const target = resolveIngestTarget({
-                documentId,
-                sourceHash,
-                fingerprint,
-                expectedNormalizerVersion,
-                metadata,
-                force: opts.force === true,
-                existingByHash,
-                existingByPath,
-              });
-              if (target.kind === "skip") {
-                return {
-                  kind: "skipped",
-                  entryIndex,
-                  ref,
-                  readPath,
-                  staged,
-                  documentId: target.documentId,
-                };
-              }
-              const parseResult = await this.options.parser.parse(source, {
-                cacheDir: this.options.artifacts.parseCacheDir,
-                signal: controller.signal,
-              });
-              if (externalSignal?.aborted) throw cancellationError(externalSignal);
-              return {
-                kind: "parsed",
-                entryIndex,
-                ref,
-                readPath,
-                metadata,
-                staged,
-                bytes,
-                sourceHash,
-                documentId,
-                fingerprint,
-                version: target.version,
-                replaceDocumentIds: target.replaceDocumentIds,
-                parseResult,
-              };
-            } catch (error) {
-              if (externalSignal?.aborted) throw cancellationError(externalSignal);
-              if (error instanceof IngestCancelledError) throw cancellationError(externalSignal);
-              if (error instanceof ParserError) {
-                return {
-                  kind: "failed",
-                  entryIndex,
-                  ref,
-                  error: {
-                    stage: "parse",
-                    code: error.code,
-                    message: error.message,
-                    retryable: error.retryable,
-                  },
-                };
-              }
-              controller.abort(error);
-              throw error;
-            }
-          },
-          { concurrency: parseConcurrency, signal: controller.signal },
-        ).catch((error: unknown) => {
-          if (externalSignal?.aborted) throw cancellationError(externalSignal);
-          throw error;
+        const outcomeByIndex = await parseWave({
+          wave,
+          waveStart,
+          force: opts.force === true,
+          parseConcurrency,
+          parser: this.options.parser,
+          store: this.options.store,
+          artifacts: this.options.artifacts,
+          controller,
+          externalSignal,
+          emit,
+          throwIfCancelled,
+          cancellationError,
         });
-
-        const outcomeByIndex = new Map<number, ParseOutcome>();
-        for (const outcome of outcomes) outcomeByIndex.set(outcome.entryIndex, outcome);
 
         for (let offset = 0; offset < wave.length; offset += 1) {
           const entry = wave[offset];
@@ -313,8 +192,7 @@ export class IngestionEngine {
           const entryIndex = waveStart + offset;
           throwIfCancelled();
           if (entry.kind === "failed") {
-            emit({ type: "file", path: entry.path, status: "failed", error: entry.error });
-            items.push({ path: entry.path, status: "failed", error: entry.error });
+            items.push(emitFailedItem(entry.path, entry.error, emit));
             continue;
           }
           const outcome = outcomeByIndex.get(entryIndex);
@@ -322,24 +200,11 @@ export class IngestionEngine {
             throw new Error(`Missing parse outcome for ${entry.ref.path}`);
           }
           if (outcome.kind === "failed") {
-            emit({ type: "file", path: outcome.ref.path, status: "failed", error: outcome.error });
-            items.push({ path: outcome.ref.path, status: "failed", error: outcome.error });
+            items.push(emitFailedItem(outcome.ref.path, outcome.error, emit));
             continue;
           }
           if (outcome.kind === "skipped") {
-            emit({
-              type: "file",
-              path: outcome.ref.path,
-              status: "skipped",
-              documentId: outcome.documentId,
-            });
-            items.push({
-              path: outcome.ref.path,
-              status: "skipped",
-              documentId: outcome.documentId,
-              cacheHit: true,
-              reason: "already_ingested",
-            });
+            items.push(emitSkippedItem(outcome.ref.path, outcome.documentId, emit));
             continue;
           }
           const item = await this.documentProcessor.process(outcome.ref, outcome, {
@@ -347,6 +212,7 @@ export class IngestionEngine {
             signal: controller.signal,
             externalSignal,
             throwIfCancelled,
+            ensuredCollections,
           });
           items.push(item);
         }
@@ -377,16 +243,26 @@ export class IngestionEngine {
   private assertIndexCompatible(): void {
     const manifest = this.options.store.getManifest();
     if (manifest === null) return;
-    assertManifestCompatible(manifest, {
-      ...embeddingCompatibilityInput(this.options),
-      chunkingHash: this.chunkingHash,
-      projectionVersion: PROJECTION_VERSION,
-      projections: PROJECTION_CONFIG,
-      vectorStore: {
-        name: this.options.vectorStore.name,
-        collection: this.options.vectorStore.collection,
-      },
-    });
+    const compatibility = embeddingCompatibilityInput(this.options);
+    assertIndexCompatibleFor(
+      manifest,
+      buildIndexCompatibilityExpectationFromFields({
+        embedding: {
+          model: compatibility.embeddingModel,
+          normalize: compatibility.embeddingNormalize,
+          maxInputChars: compatibility.embeddingMaxInputChars,
+          queryPrefix: compatibility.embeddingQueryPrefix,
+          documentPrefix: compatibility.embeddingDocumentPrefix,
+        },
+        chunkingHash: this.chunkingHash,
+        projectionVersion: PROJECTION_VERSION,
+        projections: PROJECTION_CONFIG,
+        vectorStore: {
+          name: this.options.vectorStore.name,
+          collection: this.options.vectorStore.collection,
+        },
+      }),
+    );
   }
 
   cleanupStagedInputs(inputs: readonly IngestInput[]): void {

@@ -6,16 +6,19 @@ import type {
   VectorQuery,
   VectorRecord,
   VectorStore,
-} from "../../src/indexing/vectorstores/types.js";
+} from "../../src/adapters.js";
 
 export interface FakeVectorStoreOptions {
   name?: string;
   collection?: string | null;
+  /** When true, wait:false upserts stay hidden from search/count/listPointRefs until a wait:true upsert (default false). */
+  requireWaitForVisibility?: boolean;
 }
 
 export interface FakeVectorStoreCalls {
   ensureCollection: CollectionSpec[];
   upsert: VectorRecord[][];
+  upsertOptions: Array<{ wait?: boolean } | undefined>;
   search: VectorQuery[];
   delete: Array<Array<{ documentId: string; chunkId: string; vectorHash: string }>>;
   count: number;
@@ -83,6 +86,7 @@ function matchesFilters(payload: VectorPayload, filters: VectorFilters | undefin
 export class FakeVectorStore implements VectorStore {
   readonly name: string;
   collection: string | null;
+  private readonly requireWaitForVisibility: boolean;
 
   searchError: Error | null = null;
   countError: Error | null = null;
@@ -96,6 +100,7 @@ export class FakeVectorStore implements VectorStore {
   readonly calls: FakeVectorStoreCalls = {
     ensureCollection: [],
     upsert: [],
+    upsertOptions: [],
     search: [],
     delete: [],
     count: 0,
@@ -104,10 +109,12 @@ export class FakeVectorStore implements VectorStore {
   };
 
   readonly points = new Map<string, StoredPoint>();
+  readonly pendingPoints = new Map<string, StoredPoint>();
 
   constructor(options: FakeVectorStoreOptions = {}) {
     this.name = options.name ?? "fake-vector";
     this.collection = options.collection === undefined ? "fake_chunks" : options.collection;
+    this.requireWaitForVisibility = options.requireWaitForVisibility === true;
   }
 
   private pointKey(documentId: string, chunkId: string, vectorHash: string): string {
@@ -120,7 +127,7 @@ export class FakeVectorStore implements VectorStore {
     this.collection = spec.name;
   }
 
-  async upsert(records: VectorRecord[]): Promise<void> {
+  async upsert(records: VectorRecord[], options?: { wait?: boolean }): Promise<void> {
     this.calls.upsert.push(
       records.map((record) => ({
         ...record,
@@ -128,6 +135,7 @@ export class FakeVectorStore implements VectorStore {
         payload: clonePayload(record.payload),
       })),
     );
+    this.calls.upsertOptions.push(options === undefined ? undefined : { ...options });
     this.upsertAttempts += 1;
     if (
       this.upsertError !== null &&
@@ -135,14 +143,22 @@ export class FakeVectorStore implements VectorStore {
     ) {
       throw this.upsertError;
     }
+    const wait = options?.wait ?? true;
+    const target = this.requireWaitForVisibility && !wait ? this.pendingPoints : this.points;
     for (const record of records) {
-      this.points.set(this.pointKey(record.documentId, record.chunkId, record.vectorHash), {
+      target.set(this.pointKey(record.documentId, record.chunkId, record.vectorHash), {
         documentId: record.documentId,
         chunkId: record.chunkId,
         vectorHash: record.vectorHash,
         vector: [...record.vector],
         payload: clonePayload(record.payload),
       });
+    }
+    if (!this.requireWaitForVisibility || wait) {
+      for (const [key, point] of this.pendingPoints) {
+        this.points.set(key, point);
+      }
+      this.pendingPoints.clear();
     }
   }
 
@@ -181,7 +197,9 @@ export class FakeVectorStore implements VectorStore {
     this.calls.delete.push(refs.map((ref) => ({ ...ref })));
     if (this.deleteError !== null) throw this.deleteError;
     for (const ref of refs) {
-      this.points.delete(this.pointKey(ref.documentId, ref.chunkId, ref.vectorHash));
+      const key = this.pointKey(ref.documentId, ref.chunkId, ref.vectorHash);
+      this.points.delete(key);
+      this.pendingPoints.delete(key);
     }
   }
 
@@ -210,6 +228,7 @@ export class FakeVectorStore implements VectorStore {
   resetCalls(): void {
     this.calls.ensureCollection.length = 0;
     this.calls.upsert.length = 0;
+    this.calls.upsertOptions.length = 0;
     this.calls.search.length = 0;
     this.calls.delete.length = 0;
     this.calls.count = 0;
@@ -220,5 +239,6 @@ export class FakeVectorStore implements VectorStore {
 
   clear(): void {
     this.points.clear();
+    this.pendingPoints.clear();
   }
 }

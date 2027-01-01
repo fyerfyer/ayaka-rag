@@ -1,11 +1,9 @@
+import type { Parser, VectorStore } from "../adapters.js";
+import type { RagConfig, RagDependencies } from "../contracts/config.js";
 import { ConfigError } from "../errors.js";
-import type { VectorStore } from "../indexing/vectorstores/types.js";
-import type { Parser } from "../ingestion/parsers/types.js";
 import { INGEST_DEFAULTS, RETRIEVAL_DEFAULTS, resolveQueueConfig } from "./defaults.js";
 import { formatIssues, RawConfigSchema } from "./schemas.js";
 import type {
-  RagConfig,
-  RagDependencies,
   ResolvedConfig,
   ResolvedEmbeddingConfig,
   ResolvedMineruConfig,

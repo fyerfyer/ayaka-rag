@@ -1,3 +1,4 @@
+import type { IngestReport, JobProgress } from "../contracts/jobs.js";
 import {
   AyakaRagError,
   ConfigError,
@@ -12,7 +13,6 @@ import {
 } from "../errors.js";
 import type { IngestInput } from "../ingestion/inputs.js";
 import { clipText, notifyErrorSafely } from "../logging.js";
-import type { IngestReport, JobProgress } from "../models.js";
 import { CANCEL_REASON_PREFIX, DEFAULT_CANCEL_REASON, INGEST_JOB_NAME } from "./constants.js";
 import { parseIngestJobData } from "./job-data.js";
 import { IngestProgressTracker } from "./progress.js";
@@ -22,7 +22,7 @@ export interface IngestEngineLike {
     inputs: IngestInput[],
     opts: {
       force?: boolean;
-      progress?: (event: import("../models.js").IngestEvent) => void;
+      progress?: (event: import("../domain/ingest.js").IngestEvent) => void;
       signal?: AbortSignal;
     },
   ): Promise<IngestReport>;

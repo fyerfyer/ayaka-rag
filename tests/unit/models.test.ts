@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { EmbeddingError, ParserError, VectorStoreError } from "../../src/errors.js";
 import {
   makeBlockId,
   makeChunkContentHash,
@@ -10,7 +9,8 @@ import {
   normalizeTextKey,
   stableHash,
   utcNow,
-} from "../../src/models.js";
+} from "../../src/domain/ids.js";
+import { EmbeddingError, ParserError, VectorStoreError } from "../../src/errors.js";
 
 describe("canonical ids and hashes", () => {
   it("builds deterministic ids matching the design", () => {

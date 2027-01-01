@@ -1,39 +1,31 @@
 import { raceWithAbort } from "../abort-signal.js";
+import type { VectorQuery, VectorStore } from "../adapters.js";
 import { RETRIEVAL_POLICY } from "../config/index.js";
-import {
-  EmbeddingError,
-  IndexNotReadyError,
-  InvalidArgumentError,
-  RerankError,
-} from "../errors.js";
+import type {
+  SearchOptions,
+  SearchResult,
+  SearchTraceEvent,
+  SearchTraceStage,
+} from "../contracts/retrieval.js";
+import { CONTRACT_VERSION } from "../contracts/version.js";
+import type { Chunk } from "../domain/chunks.js";
+import type { StoredDocument } from "../domain/documents.js";
+import type { IndexManifest } from "../domain/manifest.js";
+import { EmbeddingError, InvalidArgumentError, RerankError } from "../errors.js";
 import type { LexicalIndex } from "../indexing/lexical.js";
-import type { VectorQuery, VectorStore } from "../indexing/vectorstores/types.js";
 import { clipText, sanitizeErrorMessage, writeDefaultLog } from "../logging.js";
-import {
-  CONTRACT_VERSION,
-  type Document,
-  type IndexManifest,
-  type RetrievedChunk,
-  type SearchOptions,
-  type SearchResult,
-  type SearchTraceEvent,
-  type SearchTraceStage,
-  sha256Hex,
-} from "../models.js";
 import { analyzeQuery } from "../query/rules.js";
 import type { LanguageResource } from "../resources.js";
-import type { EvidenceStore } from "../storage/evidence-store.js";
+import type { EvidenceStore } from "../storage/evidence/index.js";
 import { compactStructuredIdentifier } from "../text/identifiers.js";
 import { prepareLexicalQuery } from "../text/lexical-tokens.js";
-import { normalizeEmbeddingText, normalizeSearchText } from "../text/normalize.js";
-import { buildContext } from "./context.js";
-import { materializeRetrievedChunks, relationFromChunk, toEvidenceItem } from "./evidence.js";
+import { normalizeEmbeddingText } from "../text/normalize.js";
+import { materializeRetrievedChunks } from "./evidence.js";
 import { type RankedItem, reciprocalRankFusion } from "./fusion.js";
-import { selectTopHits } from "./hit-selection.js";
 import { IndexReadinessGuard } from "./index-check.js";
-import { collectNeighbors } from "./neighbors.js";
 import type { RerankClient } from "./rerank.js";
 import { rerankCandidates, resolveRerank } from "./rerank-stage.js";
+import { assembleHitsAndContext, canonicalDenseHits } from "./result-assembly.js";
 import {
   toVectorFilters,
   validateEmbeddingVector,
@@ -249,29 +241,11 @@ export class RetrievalPipeline {
       denseQuery.filters = toVectorFilters(filters, effectiveDocumentIds);
     }
     const denseStart = startTrace();
+    const chunkCache = new Map<string, Chunk>();
     let denseHits: RankedItem[];
     try {
       const rawDenseHits = await this.options.vectorStore.search(denseQuery);
-      const denseChunks = new Map(
-        this.options.store
-          .getChunksByIds(rawDenseHits.map((hit) => hit.chunkId))
-          .map((chunk) => [chunk.id, chunk]),
-      );
-      denseHits = [];
-      for (const hit of rawDenseHits) {
-        const chunk = denseChunks.get(hit.chunkId);
-        if (chunk === undefined) {
-          throw new IndexNotReadyError(
-            `Vector hit ${hit.chunkId} is missing from the canonical store; rebuild the index`,
-            { code: "index_stale" },
-          );
-        }
-        if (hit.vectorHash !== sha256Hex(chunk.embeddingText)) {
-          // Stale/orphan point from a failed upsert/commit/cleanup; canonical evidence wins.
-          continue;
-        }
-        denseHits.push({ chunkId: hit.chunkId, score: hit.score });
-      }
+      denseHits = canonicalDenseHits(this.options.store, rawDenseHits, chunkCache);
       emitTrace("dense", "ok", denseStart, { candidates: denseHits.length });
     } catch (error) {
       emitTrace("dense", "error", denseStart, { code: errorCode(error) });
@@ -279,7 +253,7 @@ export class RetrievalPipeline {
     }
 
     const fusionStart = startTrace();
-    const documentCache = new Map<string, Document>();
+    const documentCache = new Map<string, StoredDocument>();
     let candidates: ReturnType<typeof materializeRetrievedChunks>;
     try {
       const lists: Record<string, RankedItem[]> = {};
@@ -298,6 +272,7 @@ export class RetrievalPipeline {
         this.options.store,
         fused.slice(0, candidateDepth),
         documentCache,
+        chunkCache,
       );
       emitTrace("fusion", "ok", fusionStart, { candidates: fused.length });
     } catch (error) {
@@ -345,75 +320,15 @@ export class RetrievalPipeline {
 
     const contextStart = startTrace();
     try {
-      const tableGroupKeys = new Map<string, string>();
-      const tableRowGroupKey = (candidate: RetrievedChunk): string | null => {
-        if (candidate.chunkType !== "table_row") return null;
-        const tableId = candidate.tableId;
-        if (typeof tableId !== "string" || tableId.length === 0) return null;
-        const cached = tableGroupKeys.get(tableId);
-        if (cached !== undefined) return cached;
-        const table = this.options.store.getTable(tableId);
-        const caption = normalizeSearchText(table?.caption ?? "");
-        const section = normalizeSearchText(candidate.sectionPath.at(-1) ?? "");
-        const headerCells = this.options.store
-          .getTableCells(tableId)
-          .filter((cell) => cell.isHeader)
-          .map((cell) => normalizeSearchText(cell.text))
-          .filter((text) => text.length > 0);
-        const headers = [...new Set(headerCells)].sort().join("|");
-        const shape =
-          table === null ? "" : `${table.headerRows}:${table.headerCols}:${table.nCols}`;
-        const key =
-          caption && headers
-            ? `caption:${caption}|section:${section}|shape:${shape}|headers:${headers}`
-            : `table:${tableId}`;
-        tableGroupKeys.set(tableId, key);
-        return key;
-      };
-      const ranked = selectTopHits(orderedCandidates, {
-        topK,
-        maxTableRowsPerTable: RETRIEVAL_POLICY.maxTableRowsPerTableInHits,
-        tableRowGroupKey,
-      }).map((candidate, index) => ({
-        ...candidate,
-        rank: index + 1,
-      }));
-      const hitsRetrieved = ranked;
-      const baseContext = buildContext(hitsRetrieved, {
-        maxChunks: RETRIEVAL_POLICY.contextMaxChunks,
-        maxChars: maxContextChars,
-      }).context;
-      const neighbors = collectNeighbors({
-        anchors: baseContext,
+      const { hits, context } = assembleHitsAndContext({
         store: this.options.store,
+        orderedCandidates,
+        documentCache,
+        topK,
+        maxContextChars,
         filters,
-        excludedIds: new Set(hitsRetrieved.map((hit) => hit.chunkId)),
         metadataDocumentIds,
       });
-      const contextRetrieved = buildContext([...hitsRetrieved, ...neighbors], {
-        maxChunks: RETRIEVAL_POLICY.contextMaxChunks,
-        maxChars: maxContextChars,
-      }).context;
-
-      const getDocument = (documentId: string): Document => {
-        const cached = documentCache.get(documentId);
-        if (cached !== undefined) return cached;
-        const document = this.options.store.getDocument(documentId);
-        if (document === null) {
-          throw new IndexNotReadyError(
-            `Document ${documentId} is missing from the canonical store; rebuild the index`,
-            { code: "index_stale" },
-          );
-        }
-        documentCache.set(documentId, document);
-        return document;
-      };
-      const hits = hitsRetrieved.map((chunk) =>
-        toEvidenceItem(chunk, getDocument(chunk.documentId)),
-      );
-      const context = contextRetrieved.map((chunk) =>
-        toEvidenceItem(chunk, getDocument(chunk.documentId), relationFromChunk(chunk)),
-      );
       emitTrace("context", "ok", contextStart, { candidates: context.length });
       return {
         contractVersion: CONTRACT_VERSION,

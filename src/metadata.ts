@@ -1,5 +1,5 @@
+import type { UserMetadata } from "./contracts/documents.js";
 import { InvalidArgumentError } from "./errors.js";
-import type { UserMetadata } from "./models.js";
 
 export const MAX_METADATA_KEYS = 32;
 export const MAX_METADATA_KEY_LENGTH = 64;

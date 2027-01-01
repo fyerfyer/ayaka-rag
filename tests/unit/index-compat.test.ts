@@ -4,9 +4,13 @@ import {
   PROJECTION_CONFIG,
   PROJECTION_VERSION,
 } from "../../src/config/index.js";
+import type { IndexManifest } from "../../src/domain/manifest.js";
 import { IndexNotReadyError } from "../../src/errors.js";
-import type { IndexManifest } from "../../src/models.js";
-import { assertIndexCompatible, indexCompatibilityIssues } from "../../src/storage/index-compat.js";
+import {
+  assertIndexCompatibleFor,
+  buildIndexCompatibilityExpectationFromFields,
+  indexCompatibilityIssuesFor,
+} from "../../src/storage/index-compat.js";
 
 function manifest(overrides: Partial<IndexManifest> = {}): IndexManifest {
   return {
@@ -32,12 +36,14 @@ function manifest(overrides: Partial<IndexManifest> = {}): IndexManifest {
   };
 }
 
-const matchingInput = {
-  embeddingModel: "embed-model",
-  embeddingNormalize: true,
-  embeddingMaxInputChars: EMBEDDING_DEFAULTS.maxInputChars,
-  embeddingQueryPrefix: "",
-  embeddingDocumentPrefix: "",
+const matchingFields = {
+  embedding: {
+    model: "embed-model",
+    normalize: true,
+    maxInputChars: EMBEDDING_DEFAULTS.maxInputChars,
+    queryPrefix: "",
+    documentPrefix: "",
+  },
   embeddingDimension: 4,
   chunkingHash: "chunking-hash",
   projectionVersion: PROJECTION_VERSION,
@@ -45,12 +51,20 @@ const matchingInput = {
   vectorStore: { name: "qdrant", collection: "ayaka_chunks" },
 };
 
+const matchingInput = buildIndexCompatibilityExpectationFromFields(matchingFields);
+
 describe("index compatibility", () => {
   it("returns no issues for a matching manifest", () => {
-    expect(indexCompatibilityIssues(manifest(), matchingInput)).toEqual([]);
-    expect(() => assertIndexCompatible(manifest(), matchingInput)).not.toThrow();
+    expect(indexCompatibilityIssuesFor(manifest(), matchingInput)).toEqual([]);
+    expect(() => assertIndexCompatibleFor(manifest(), matchingInput)).not.toThrow();
     expect(
-      indexCompatibilityIssues(manifest(), { ...matchingInput, requirePositiveDimension: true }),
+      indexCompatibilityIssuesFor(
+        manifest(),
+        buildIndexCompatibilityExpectationFromFields({
+          ...matchingFields,
+          requirePositiveDimension: true,
+        }),
+      ),
     ).toEqual([]);
   });
 
@@ -58,25 +72,28 @@ describe("index compatibility", () => {
     const legacy = manifest({
       projections: { ...PROJECTION_CONFIG, version: "2" },
     });
-    const issues = indexCompatibilityIssues(legacy, matchingInput);
+    const issues = indexCompatibilityIssuesFor(legacy, matchingInput);
     expect(issues).toEqual([
       expect.objectContaining({
         code: "index_stale",
         message: expect.stringContaining("projection version"),
       }),
     ]);
-    expect(() => assertIndexCompatible(legacy, matchingInput)).toThrow(IndexNotReadyError);
+    expect(() => assertIndexCompatibleFor(legacy, matchingInput)).toThrow(IndexNotReadyError);
   });
 
   it("rejects a non-positive manifest dimension when chunks are expected", () => {
     const invalidDimension = manifest({
       embedding: { model: "embed-model", normalize: true, dimension: 0 },
     });
-    const issues = indexCompatibilityIssues(invalidDimension, {
-      ...matchingInput,
-      embeddingDimension: undefined,
-      requirePositiveDimension: true,
-    });
+    const issues = indexCompatibilityIssuesFor(
+      invalidDimension,
+      buildIndexCompatibilityExpectationFromFields({
+        ...matchingFields,
+        embeddingDimension: undefined,
+        requirePositiveDimension: true,
+      }),
+    );
     expect(issues).toEqual([
       { code: "index_stale", message: "manifest embedding dimension is invalid" },
     ]);
@@ -84,20 +101,24 @@ describe("index compatibility", () => {
 
   it("reports model, normalize, maxInputChars, prefixes, dimension, vectorStore, chunking, and lexical mismatches", () => {
     const mismatches = [
-      { ...matchingInput, embeddingModel: "other-model" },
-      { ...matchingInput, embeddingNormalize: false },
-      { ...matchingInput, embeddingMaxInputChars: 500 },
-      { ...matchingInput, embeddingQueryPrefix: "query: " },
-      { ...matchingInput, embeddingDocumentPrefix: "passage: " },
-      { ...matchingInput, embeddingDimension: 8 },
-      { ...matchingInput, vectorStore: { name: "other", collection: "other" } },
-      { ...matchingInput, chunkingHash: "other-chunking" },
+      { embedding: { ...matchingFields.embedding, model: "other-model" } },
+      { embedding: { ...matchingFields.embedding, normalize: false } },
+      { embedding: { ...matchingFields.embedding, maxInputChars: 500 } },
+      { embedding: { ...matchingFields.embedding, queryPrefix: "query: " } },
+      { embedding: { ...matchingFields.embedding, documentPrefix: "passage: " } },
+      { embeddingDimension: 8 },
+      { vectorStore: { name: "other", collection: "other" } },
+      { chunkingHash: "other-chunking" },
     ];
-    for (const input of mismatches) {
-      const issues = indexCompatibilityIssues(manifest(), input);
+    for (const mismatch of mismatches) {
+      const input = buildIndexCompatibilityExpectationFromFields({
+        ...matchingFields,
+        ...mismatch,
+      });
+      const issues = indexCompatibilityIssuesFor(manifest(), input);
       expect(issues.length).toBeGreaterThan(0);
       expect(issues.every((issue) => issue.code === "index_stale")).toBe(true);
-      expect(() => assertIndexCompatible(manifest(), input)).toThrow(IndexNotReadyError);
+      expect(() => assertIndexCompatibleFor(manifest(), input)).toThrow(IndexNotReadyError);
     }
     const badLexical = {
       ...manifest(),
@@ -106,7 +127,7 @@ describe("index compatibility", () => {
         k1: 2,
       },
     } as unknown as IndexManifest;
-    expect(indexCompatibilityIssues(badLexical, matchingInput)).toEqual([
+    expect(indexCompatibilityIssuesFor(badLexical, matchingInput)).toEqual([
       expect.objectContaining({ code: "index_stale" }),
     ]);
   });
@@ -114,7 +135,7 @@ describe("index compatibility", () => {
   it("treats legacy manifests without embedding limit/prefix fields as defaults and matches explicit values", () => {
     const legacy = manifest();
     expect(legacy.embedding).toEqual({ model: "embed-model", normalize: true, dimension: 4 });
-    expect(indexCompatibilityIssues(legacy, matchingInput)).toEqual([]);
+    expect(indexCompatibilityIssuesFor(legacy, matchingInput)).toEqual([]);
 
     const explicit = manifest({
       embedding: {
@@ -126,14 +147,17 @@ describe("index compatibility", () => {
         documentPrefix: "passage: ",
       },
     });
-    const explicitInput = {
-      ...matchingInput,
-      embeddingMaxInputChars: 500,
-      embeddingQueryPrefix: "query: ",
-      embeddingDocumentPrefix: "passage: ",
-    };
-    expect(indexCompatibilityIssues(explicit, explicitInput)).toEqual([]);
-    expect(indexCompatibilityIssues(legacy, explicitInput)).toEqual([
+    const explicitInput = buildIndexCompatibilityExpectationFromFields({
+      ...matchingFields,
+      embedding: {
+        ...matchingFields.embedding,
+        maxInputChars: 500,
+        queryPrefix: "query: ",
+        documentPrefix: "passage: ",
+      },
+    });
+    expect(indexCompatibilityIssuesFor(explicit, explicitInput)).toEqual([]);
+    expect(indexCompatibilityIssuesFor(legacy, explicitInput)).toEqual([
       expect.objectContaining({
         code: "index_stale",
         message: expect.stringContaining("maxInputChars"),
@@ -147,6 +171,6 @@ describe("index compatibility", () => {
         message: expect.stringContaining("documentPrefix"),
       }),
     ]);
-    expect(() => assertIndexCompatible(legacy, explicitInput)).toThrow(IndexNotReadyError);
+    expect(() => assertIndexCompatibleFor(legacy, explicitInput)).toThrow(IndexNotReadyError);
   });
 });

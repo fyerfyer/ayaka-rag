@@ -1,5 +1,6 @@
+import type { RetrievedChunk } from "../domain/chunks.js";
+import { normalizeTextKey } from "../domain/ids.js";
 import { InvalidArgumentError } from "../errors.js";
-import { normalizeTextKey, type RetrievedChunk } from "../models.js";
 
 interface ContextOptions {
   maxChunks?: number;

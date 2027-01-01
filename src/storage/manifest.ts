@@ -1,7 +1,10 @@
+import { stableHashWithLength, utcNow } from "../domain/ids.js";
+import type { IndexManifest } from "../domain/manifest.js";
 import { StorageError } from "../errors.js";
-import type { IndexManifest } from "../models.js";
-import { utcNow } from "../models.js";
-import { canonicalJson, type Db, parseJsonColumn } from "./sqlite.js";
+import { canonicalJson, parseJsonColumn } from "./json.js";
+import { LEXICAL_BACKEND, LEXICAL_TOKENIZER } from "./lexical-projection.js";
+import type { Db } from "./sqlite.js";
+import { prepareCached } from "./statement-cache.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -74,7 +77,7 @@ function parseManifestJson(raw: string): IndexManifest {
 }
 
 export function readManifest(db: Db): IndexManifest | null {
-  const row = db.prepare("SELECT manifest_json FROM index_manifest WHERE id = 1").get() as
+  const row = prepareCached(db, "SELECT manifest_json FROM index_manifest WHERE id = 1").get() as
     | { manifest_json: string }
     | undefined;
   if (!row) return null;
@@ -82,11 +85,37 @@ export function readManifest(db: Db): IndexManifest | null {
 }
 
 export function writeManifest(db: Db, manifest: IndexManifest): void {
-  db.prepare(
+  prepareCached(
+    db,
     `INSERT INTO index_manifest (id, manifest_json, updated_at)
      VALUES (1, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        manifest_json = excluded.manifest_json,
        updated_at = excluded.updated_at`,
   ).run(canonicalJson(manifest), utcNow());
+}
+
+export function computeIndexVersion(input: {
+  embeddingModel: string;
+  vectorStoreName: string;
+  vectorStoreCollection: string | null;
+  corpusHash: string;
+  chunkHash: string;
+  denseTextHash: string;
+  chunkingHash: string;
+  embeddingDimension: number;
+}): string {
+  return stableHashWithLength(
+    32,
+    input.embeddingModel,
+    input.vectorStoreName,
+    input.vectorStoreCollection,
+    input.corpusHash,
+    input.chunkHash,
+    input.denseTextHash,
+    input.chunkingHash,
+    input.embeddingDimension,
+    LEXICAL_BACKEND,
+    LEXICAL_TOKENIZER,
+  );
 }

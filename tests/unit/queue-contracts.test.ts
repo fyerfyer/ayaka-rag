@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { ResolvedQueueConfig } from "../../src/config/index.js";
+import type { IngestReport, JobProgress } from "../../src/contracts/jobs.js";
+import type { IngestEvent } from "../../src/domain/ingest.js";
 import {
   ConfigError,
   EmbeddingError,
@@ -14,7 +16,6 @@ import {
   VectorStoreError,
 } from "../../src/errors.js";
 import type { IngestInput } from "../../src/ingestion/inputs.js";
-import type { IngestEvent, IngestReport, JobProgress } from "../../src/models.js";
 import { CANCEL_REASON_PREFIX, INGEST_JOB_NAME } from "../../src/queue/constants.js";
 import {
   autoJobId,
@@ -29,7 +30,7 @@ import {
   parseIngestReport,
   parseJobProgress,
 } from "../../src/queue/progress.js";
-import { SqliteQueueBackend } from "../../src/queue/sqlite-backend.js";
+import { SqliteQueueBackend } from "../../src/queue/sqlite/index.js";
 import {
   type ExecuteIngestJobInput,
   executeIngestJob,

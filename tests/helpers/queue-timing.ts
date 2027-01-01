@@ -1,5 +1,7 @@
-import { openRagInternal, type Rag } from "../../src/client.js";
-import type { RagConfig, RagDependencies, ResolvedQueueConfig } from "../../src/config/index.js";
+import type { Rag } from "../../src/client.js";
+import { openRagInternal } from "../../src/client.js";
+import type { ResolvedQueueConfig } from "../../src/config/index.js";
+import type { RagConfig, RagDependencies } from "../../src/contracts/config.js";
 
 export const FAST_QUEUE_OVERRIDES: Partial<ResolvedQueueConfig> = {
   pollIntervalMs: 10,

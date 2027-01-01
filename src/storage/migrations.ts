@@ -1,12 +1,17 @@
 import { StorageError } from "../errors.js";
 import { errorMessage } from "../logging.js";
+import { rebuildDocumentDigests } from "./digest-state.js";
+import { finalizeChunkHash, finalizeCorpusHash, finalizeDenseTextHash } from "./digests.js";
+import { rebuildLexicalProjectionRows } from "./lexical-projection.js";
+import { computeIndexVersion, readManifest, writeManifest } from "./manifest.js";
 import type { Db } from "./sqlite.js";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 interface Migration {
   version: number;
   sql: string;
+  up?: (db: Db) => void;
 }
 
 const INITIAL_SCHEMA_SQL = `
@@ -177,11 +182,83 @@ const DOCUMENT_USER_METADATA_SQL = `
 ALTER TABLE documents ADD COLUMN user_metadata_json TEXT NOT NULL DEFAULT '{}';
 `;
 
+const STORAGE_INCREMENTAL_MAINTENANCE_SQL = `
+ALTER TABLE lexical_projection_meta ADD COLUMN row_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS lexical_projection_rowids (
+  chunk_id TEXT PRIMARY KEY,
+  rowid INTEGER NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS document_digests (
+  document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+  corpus_digest TEXT NOT NULL,
+  chunk_digest TEXT NOT NULL,
+  dense_digest TEXT NOT NULL,
+  chunk_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projection_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  corpus_sum TEXT NOT NULL,
+  chunk_sum TEXT NOT NULL,
+  dense_sum TEXT NOT NULL,
+  document_count INTEGER NOT NULL,
+  chunk_count INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_table_row
+  ON chunks(table_id, row_index) WHERE chunk_type = 'table_row';
+
+CREATE INDEX IF NOT EXISTS idx_tables_document
+  ON tables(document_id);
+
+CREATE INDEX IF NOT EXISTS idx_table_cells_document
+  ON table_cells(document_id);
+
+DROP INDEX IF EXISTS idx_chunks_document_chunk_index;
+`;
+
+function backfillStorageIncrementalMaintenance(db: Db): void {
+  const state = rebuildDocumentDigests(db);
+  const chunkHash = finalizeChunkHash(state);
+  rebuildLexicalProjectionRows(db, {
+    chunkHash,
+    keepAbsentMeta: state.documentCount === 0,
+  });
+  const manifest = readManifest(db);
+  if (manifest === null) return;
+  const corpusHash = finalizeCorpusHash(state);
+  const denseTextHash = finalizeDenseTextHash(state);
+  const indexVersion = computeIndexVersion({
+    embeddingModel: manifest.embedding.model,
+    vectorStoreName: manifest.vectorStore.name,
+    vectorStoreCollection: manifest.vectorStore.collection,
+    corpusHash,
+    chunkHash,
+    denseTextHash,
+    chunkingHash: manifest.chunkingHash,
+    embeddingDimension: manifest.embedding.dimension,
+  });
+  writeManifest(db, {
+    ...manifest,
+    corpusHash,
+    chunkHash,
+    denseTextHash,
+    indexVersion,
+  });
+}
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: INITIAL_SCHEMA_SQL },
   { version: 2, sql: INGEST_JOBS_SCHEMA_SQL },
   { version: 3, sql: DOCUMENT_VERSIONING_SQL },
   { version: 4, sql: DOCUMENT_USER_METADATA_SQL },
+  {
+    version: 5,
+    sql: STORAGE_INCREMENTAL_MAINTENANCE_SQL,
+    up: backfillStorageIncrementalMaintenance,
+  },
 ];
 
 function validateMigrations(migrations: readonly Migration[]): void {
@@ -198,7 +275,7 @@ function validateMigrations(migrations: readonly Migration[]): void {
       !Number.isInteger(migration.version) ||
       migration.version !== expectedVersion ||
       typeof migration.sql !== "string" ||
-      migration.sql.trim().length === 0
+      (migration.sql.trim().length === 0 && typeof migration.up !== "function")
     ) {
       throw new StorageError(
         `Invalid database migration list: expected sequential version ${expectedVersion}`,
@@ -229,12 +306,14 @@ export function migrateDatabase(db: Db, migrations: readonly Migration[] = MIGRA
   try {
     db.transaction(() => {
       for (const migration of pending) {
-        db.exec(migration.sql);
+        if (migration.sql.trim().length > 0) {
+          db.exec(migration.sql);
+        }
+        migration.up?.(db);
         db.pragma(`user_version = ${migration.version}`);
       }
     })();
   } catch (error) {
-    if (error instanceof StorageError) throw error;
     throw new StorageError(`Database migration failed: ${errorMessage(error)}`, {
       code: "sqlite_error",
       cause: error,

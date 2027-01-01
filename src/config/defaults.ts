@@ -1,4 +1,4 @@
-import type { IndexProjectionInfo } from "../models.js";
+import type { IndexProjectionInfo } from "../domain/manifest.js";
 import type { ResolvedQueueConfig } from "./types.js";
 
 export const DEFAULT_LANGUAGE = "en" as const;

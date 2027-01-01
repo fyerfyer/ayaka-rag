@@ -2,8 +2,8 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { makeDocumentId, sha256Hex } from "../../src/domain/ids.js";
 import { MinerUAdapter } from "../../src/ingestion/parsers/mineru/index.js";
-import { makeDocumentId, sha256Hex } from "../../src/models.js";
 
 const enabled = process.env.AYAKA_INTEGRATION === "1";
 const baseUrl = process.env.AYAKA_MINERU_URL ?? "http://127.0.0.1:8003";

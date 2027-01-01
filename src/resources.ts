@@ -1,11 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { LanguageCode } from "./contracts/config.js";
 import { ConfigError } from "./errors.js";
 import type { TableProjectionLabels } from "./indexing/table-projections.js";
 import type { IdentifierCues } from "./text/identifiers.js";
-
-export type LanguageCode = "en" | "zh";
 
 export interface LanguageResource {
   language: LanguageCode;

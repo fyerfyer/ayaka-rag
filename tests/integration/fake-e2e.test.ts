@@ -2,16 +2,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { Block, ParseResult, ParserSource } from "../../src/adapters.js";
 import { Rag } from "../../src/client.js";
+import { makeBlockId, makeChunkId, sha256Hex } from "../../src/domain/ids.js";
+import { NORMALIZER_VERSION } from "../../src/domain/versions.js";
 import { AyakaRagError } from "../../src/errors.js";
-import type { ParseResult, ParserSource } from "../../src/ingestion/parsers/types.js";
-import {
-  type Block,
-  makeBlockId,
-  makeChunkId,
-  NORMALIZER_VERSION,
-  sha256Hex,
-} from "../../src/models.js";
 import { FakeEmbeddingServer } from "../fakes/fake-embedding-server.js";
 import { FakeParser } from "../fakes/fake-parser.js";
 import { FakeVectorStore } from "../fakes/fake-vector-store.js";
@@ -252,7 +247,14 @@ describe("fake end-to-end ingestion and retrieval", () => {
     });
     expect(status.vectorStore).toEqual({ count: 3, matchesChunks: true, error: null });
     expect(status.configuration.language).toBe("en");
-    expect(status.configuration.embedding).toEqual({ model: "fake-embed-model" });
+    expect(status.configuration.embedding).toEqual({
+      model: "fake-embed-model",
+      dimension: 16,
+      normalize: true,
+      maxInputChars: 12_000,
+      queryPrefix: "",
+      documentPrefix: "",
+    });
     expect(status.configuration.lexical).toEqual({
       backend: "fts5_word_bm25",
       tokenizer: "porter unicode61",
@@ -261,7 +263,9 @@ describe("fake end-to-end ingestion and retrieval", () => {
       name: "fake-vector",
       collection: "fake_chunks",
     });
-    expect(status.manifest?.counts).toEqual({ documents: 2, chunks: 3 });
+    expect(status.counts).toMatchObject({ documents: 2, chunks: 3 });
+    expect(status).not.toHaveProperty("manifest");
+    expect(status.builtAt).not.toBeNull();
 
     const primary = await instance.search("harvested");
     expect(Object.keys(primary).sort()).toEqual([
@@ -271,7 +275,7 @@ describe("fake end-to-end ingestion and retrieval", () => {
       "indexVersion",
       "query",
     ]);
-    expect(primary.contractVersion).toBe("4");
+    expect(primary.contractVersion).toBe("5");
     expect(primary.query).toBe("harvested");
     expect(primary.indexVersion).toBe(report.indexVersion);
     expect(primary.hits.length).toBeGreaterThan(0);

@@ -1,10 +1,7 @@
-import {
-  type Block,
-  type Chunk,
-  type ImageAsset,
-  type MediaReference,
-  makeFigureId,
-} from "../models.js";
+import type { Block, ImageAsset } from "../adapters.js";
+import type { MediaReference } from "../contracts/retrieval.js";
+import type { Chunk } from "../domain/chunks.js";
+import { makeFigureId } from "../domain/ids.js";
 import type { ChunkDraft } from "./table-projections.js";
 
 export interface MultimodalConfig {

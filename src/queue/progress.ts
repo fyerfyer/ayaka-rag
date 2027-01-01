@@ -1,7 +1,8 @@
 import { z } from "zod";
+import type { IngestItemReport, IngestReport, JobProgress } from "../contracts/jobs.js";
+import type { IngestEvent } from "../domain/ingest.js";
 import { JobError } from "../errors.js";
 import { clipText } from "../logging.js";
-import type { IngestEvent, IngestItemReport, IngestReport, JobProgress } from "../models.js";
 import { CANCEL_REASON_PREFIX } from "./constants.js";
 
 const STAGES = [

@@ -3,25 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { Block, ParseResult, ParserSource } from "../../src/adapters.js";
 import { Rag } from "../../src/client.js";
-import type { RagConfig } from "../../src/config/index.js";
+import type { RagConfig } from "../../src/contracts/config.js";
+import type { Table, TableCell } from "../../src/contracts/documents.js";
+import { makeBlockId, makeFigureId, makeTableCellId, makeTableId } from "../../src/domain/ids.js";
+import { NORMALIZER_VERSION } from "../../src/domain/versions.js";
 import {
   ConfigError,
   IndexNotReadyError,
   InvalidArgumentError,
   RerankError,
 } from "../../src/errors.js";
-import type { ParseResult, ParserSource } from "../../src/ingestion/parsers/types.js";
-import {
-  type Block,
-  makeBlockId,
-  makeFigureId,
-  makeTableCellId,
-  makeTableId,
-  NORMALIZER_VERSION,
-  type Table,
-  type TableCell,
-} from "../../src/models.js";
 import { FakeEmbeddingServer } from "../fakes/fake-embedding-server.js";
 import { FakeParser } from "../fakes/fake-parser.js";
 import { FakeRerankServer } from "../fakes/fake-rerank-server.js";
@@ -259,11 +252,13 @@ describe("fake structured multimodal and rerank end-to-end", () => {
         tableCells: 4,
         chunks: 4,
       });
-      expect(status.manifest?.projections).toBeDefined();
-      expect(status.manifest).not.toHaveProperty("projectionStats");
+      expect(status).not.toHaveProperty("manifest");
+      expect(status).not.toHaveProperty("projectionStats");
+      expect(status.configuration.chunkingHash).toBeDefined();
+      expect(status.builtAt).not.toBeNull();
 
       const alpha = await rag.search("alpha", { topK: 5 });
-      expect(alpha.contractVersion).toBe("4");
+      expect(alpha.contractVersion).toBe("5");
       expect(alpha.hits).toHaveLength(4);
       expect(alpha.hits[0]?.scores?.rerank).toBe(0.9);
       expect(alpha.hits[0]?.scores?.fused).toBeGreaterThan(0);
@@ -322,7 +317,11 @@ describe("fake structured multimodal and rerank end-to-end", () => {
       rerankServer.handler = () => ({ status: 500, json: { error: "boom" } });
       const traceEvents: Array<Record<string, unknown>> = [];
       const failure = await rag
-        .search("alpha", { onTrace: (event) => traceEvents.push({ ...event }) })
+        .search("alpha", {
+          onTrace: (event) => {
+            traceEvents.push({ ...event });
+          },
+        })
         .catch((caught: unknown) => caught);
       expect(failure).toBeInstanceOf(RerankError);
       expect(failure).toMatchObject({

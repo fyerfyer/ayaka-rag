@@ -1,10 +1,14 @@
+import type { VectorPointRef, VectorStore } from "../adapters.js";
 import { EMBEDDING_DEFAULTS, PROJECTION_CONFIG, PROJECTION_VERSION } from "../config/index.js";
+import type { IndexRepairReport } from "../contracts/documents.js";
+import type { Chunk } from "../domain/chunks.js";
+import { sha256Hex } from "../domain/ids.js";
 import { IndexNotReadyError, VectorStoreError } from "../errors.js";
-import type { VectorPointRef, VectorStore } from "../indexing/vectorstores/types.js";
-import type { Chunk, IndexRepairReport } from "../models.js";
-import { sha256Hex } from "../models.js";
-import type { EvidenceStore } from "../storage/evidence-store.js";
-import { assertIndexCompatible } from "../storage/index-compat.js";
+import type { EvidenceStore } from "../storage/evidence/index.js";
+import {
+  assertIndexCompatibleFor,
+  buildIndexCompatibilityExpectationFromFields,
+} from "../storage/index-compat.js";
 import { IngestWriteLock } from "../storage/write-lock.js";
 import { buildVectorRecords } from "./document.js";
 import { validateEmbeddingVectors } from "./embedding-vectors.js";
@@ -22,7 +26,7 @@ export interface RepairVectorIndexOptions {
   embedBatchSize: number;
   upsertBatchSize: number;
   chunkingHash: string;
-  lexical: { projectionIssue(): string | null };
+  lexical: { projectionIssue(options?: { chunkHash?: string }): string | null };
 }
 
 function refKey(ref: VectorPointRef): string {
@@ -53,10 +57,11 @@ export async function repairVectorIndex(
     if (chunks.length === 0) {
       throw indexMissing("Index contains no chunks; ingest documents before repairing");
     }
+    const hashes = store.canonicalHashes();
     if (
-      store.corpusHash() !== manifest.corpusHash ||
-      store.chunkHash() !== manifest.chunkHash ||
-      store.denseTextHash() !== manifest.denseTextHash
+      hashes.corpusHash !== manifest.corpusHash ||
+      hashes.chunkHash !== manifest.chunkHash ||
+      hashes.denseTextHash !== manifest.denseTextHash
     ) {
       throw new IndexNotReadyError(
         "Index manifest hashes are stale; re-ingest documents before repairing the vector store",
@@ -73,20 +78,25 @@ export async function repairVectorIndex(
         { code: "index_stale" },
       );
     }
-    assertIndexCompatible(manifest, {
-      embeddingModel: options.embeddingModel,
-      embeddingNormalize: options.embeddingNormalize,
-      embeddingMaxInputChars: options.embeddingMaxInputChars ?? EMBEDDING_DEFAULTS.maxInputChars,
-      embeddingQueryPrefix: options.embeddingQueryPrefix ?? EMBEDDING_DEFAULTS.queryPrefix,
-      embeddingDocumentPrefix: options.embeddingDocumentPrefix ?? EMBEDDING_DEFAULTS.documentPrefix,
-      requirePositiveDimension: true,
-      chunkingHash: options.chunkingHash,
-      projectionVersion: PROJECTION_VERSION,
-      projections: PROJECTION_CONFIG,
-      vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
-    });
+    assertIndexCompatibleFor(
+      manifest,
+      buildIndexCompatibilityExpectationFromFields({
+        embedding: {
+          model: options.embeddingModel,
+          normalize: options.embeddingNormalize,
+          maxInputChars: options.embeddingMaxInputChars ?? EMBEDDING_DEFAULTS.maxInputChars,
+          queryPrefix: options.embeddingQueryPrefix ?? EMBEDDING_DEFAULTS.queryPrefix,
+          documentPrefix: options.embeddingDocumentPrefix ?? EMBEDDING_DEFAULTS.documentPrefix,
+        },
+        requirePositiveDimension: true,
+        chunkingHash: options.chunkingHash,
+        projectionVersion: PROJECTION_VERSION,
+        projections: PROJECTION_CONFIG,
+        vectorStore: { name: vectorStore.name, collection: vectorStore.collection },
+      }),
+    );
 
-    const projectionIssue = options.lexical.projectionIssue();
+    const projectionIssue = options.lexical.projectionIssue({ chunkHash: hashes.chunkHash });
     if (projectionIssue !== null) {
       throw new IndexNotReadyError(`Lexical projection is not ready: ${projectionIssue}`, {
         code: "projection_missing",

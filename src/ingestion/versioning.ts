@@ -1,4 +1,5 @@
-import type { Document, UserMetadata } from "../models.js";
+import type { UserMetadata } from "../contracts/documents.js";
+import type { StoredDocument } from "../domain/documents.js";
 import { canonicalJson } from "../storage/sqlite.js";
 
 export interface ResolveIngestTargetInput {
@@ -8,8 +9,8 @@ export interface ResolveIngestTargetInput {
   expectedNormalizerVersion: string;
   metadata: UserMetadata;
   force: boolean;
-  existingByHash: Document | null;
-  existingByPath: Document[];
+  existingByHash: StoredDocument | null;
+  existingByPath: StoredDocument[];
 }
 
 export type IngestTargetDecision =

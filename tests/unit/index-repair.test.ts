@@ -2,8 +2,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ParseResult, ParserSource, VectorStore } from "../../src/adapters.js";
 import { Rag } from "../../src/client.js";
-import type { RagConfig, RagDependencies } from "../../src/config/index.js";
+import type { RagConfig, RagDependencies } from "../../src/contracts/config.js";
+import { makeBlockId } from "../../src/domain/ids.js";
+import { NORMALIZER_VERSION } from "../../src/domain/versions.js";
 import {
   AyakaRagError,
   EmbeddingError,
@@ -11,9 +14,6 @@ import {
   IngestLockedError,
   VectorStoreError,
 } from "../../src/errors.js";
-import type { VectorStore } from "../../src/indexing/vectorstores/types.js";
-import type { ParseResult, ParserSource } from "../../src/ingestion/parsers/types.js";
-import { makeBlockId, NORMALIZER_VERSION } from "../../src/models.js";
 import { openDatabase } from "../../src/storage/sqlite.js";
 import { IngestWriteLock } from "../../src/storage/write-lock.js";
 import { FakeEmbeddingServer } from "../fakes/fake-embedding-server.js";
@@ -375,6 +375,54 @@ describe("Rag.repairIndex", () => {
       }
       await wrongDimensionServer.close();
     }
+  });
+
+  it("rejects repairIndex when lexical rowid mapping or row_count drifts", async () => {
+    const filePath = writeDoc("projection-drift.pdf", "projection-drift-bytes");
+    parser.result = chunkedResult(["alpha drift content", "beta drift content"]);
+    const instance = await openRag();
+    await submit(instance, filePath);
+    const db = openDatabase(path.join(dataDir, "ayaka.sqlite3"));
+    try {
+      db.prepare(
+        "UPDATE lexical_projection_meta SET row_count = 99 WHERE table_name = 'chunks_fts_word'",
+      ).run();
+    } finally {
+      db.close();
+    }
+    vectorStore.resetCalls();
+    const error = await expectError(
+      instance.repairIndex(),
+      IndexNotReadyError,
+      "projection_missing",
+    );
+    expect(error.message).toContain("row_count");
+    expect(vectorStore.calls.listPointRefs).toBe(0);
+    expect(vectorStore.calls.count).toBe(0);
+
+    const db2 = openDatabase(path.join(dataDir, "ayaka.sqlite3"));
+    try {
+      db2
+        .prepare(
+          "UPDATE lexical_projection_meta SET row_count = 2 WHERE table_name = 'chunks_fts_word'",
+        )
+        .run();
+      db2.prepare("DELETE FROM lexical_projection_rowids").run();
+    } finally {
+      db2.close();
+    }
+    const mappingError = await expectError(
+      instance.repairIndex(),
+      IndexNotReadyError,
+      "projection_missing",
+    );
+    expect(mappingError.message).toContain("mapping");
+
+    const reingest = await instance.submitDocuments(filePath, { force: true });
+    await reingest.wait();
+    const repaired = await instance.repairIndex();
+    expect(repaired.missingPointsReembedded).toBe(0);
+    expect(repaired.expectedPoints).toBe(2);
   });
 
   it("rejects repairIndex when lexical projection is stale without touching vectorStore", async () => {

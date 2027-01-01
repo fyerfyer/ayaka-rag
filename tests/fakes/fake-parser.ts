@@ -6,8 +6,8 @@ import type {
   Parser,
   ParserSource,
   SourceRef,
-} from "../../src/ingestion/parsers/types.js";
-import { NORMALIZER_VERSION } from "../../src/models.js";
+} from "../../src/adapters.js";
+import { NORMALIZER_VERSION } from "../../src/domain/versions.js";
 
 export interface FakeParserCall {
   source: ParserSource;

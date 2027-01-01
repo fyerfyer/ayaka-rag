@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { type RagConfig, type RagDependencies, resolveConfig } from "../../src/config/index.js";
+import type { Parser, VectorStore } from "../../src/adapters.js";
+import { resolveConfig } from "../../src/config/index.js";
+import type { RagConfig, RagDependencies } from "../../src/contracts/config.js";
 import { ConfigError } from "../../src/errors.js";
-import type { VectorStore } from "../../src/indexing/vectorstores/types.js";
-import type { Parser } from "../../src/ingestion/parsers/types.js";
 
 function baseConfig(): RagConfig {
   return {

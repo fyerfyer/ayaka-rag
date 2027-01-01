@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
+import type { RetrievedChunk } from "../../src/domain/chunks.js";
 import { InvalidArgumentError } from "../../src/errors.js";
-import type { RetrievedChunk } from "../../src/models.js";
 import { buildContext } from "../../src/retrieval/context.js";
 
 function makeChunk(

@@ -1,12 +1,13 @@
 import type { Dirent, Stats } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
+import type { Parser, SourceRef } from "../adapters.js";
+import type { UserMetadata } from "../contracts/documents.js";
+import type { IngestErrorInfo } from "../contracts/jobs.js";
 import { InvalidArgumentError } from "../errors.js";
 import { errorMessage } from "../logging.js";
 import { inferMimeTypeFromFilename } from "../media-types.js";
-import type { IngestErrorInfo, UserMetadata } from "../models.js";
 import type { IngestInput } from "./inputs.js";
-import type { Parser, SourceRef } from "./parsers/types.js";
 
 export interface DiscoveredSource {
   kind: "source";

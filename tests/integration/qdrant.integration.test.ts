@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { QdrantClient } from "@qdrant/js-client-rest";
 import { describe, expect, it } from "vitest";
-import { QdrantVectorStore } from "../../src/indexing/vectorstores/qdrant.js";
-import type { VectorRecord } from "../../src/indexing/vectorstores/types.js";
+import type { VectorRecord } from "../../src/adapters.js";
+import { QdrantVectorStore } from "../../src/indexing/vectorstores/qdrant/index.js";
 
 const enabled = process.env.AYAKA_INTEGRATION === "1";
 const url = process.env.AYAKA_QDRANT_URL ?? "http://127.0.0.1:6333";

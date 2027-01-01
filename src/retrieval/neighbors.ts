@@ -1,6 +1,11 @@
 import { RETRIEVAL_POLICY } from "../config/index.js";
-import type { Chunk, EvidenceRelation, RetrievedChunk, SearchFilters } from "../models.js";
-import type { EvidenceStore } from "../storage/evidence-store.js";
+import type { EvidenceRelation, SearchFilters } from "../contracts/retrieval.js";
+import type { Chunk, RetrievedChunk } from "../domain/chunks.js";
+import type {
+  AdjacentChunkRequest,
+  EvidenceStore,
+  TableRowChunkRequest,
+} from "../storage/evidence/index.js";
 import { pageRange } from "./evidence.js";
 import { matchesChunkFilters } from "./filters.js";
 
@@ -65,48 +70,6 @@ interface AnchorNeighborPlan {
   smallTableExpansion: boolean;
 }
 
-function buildAnchorPlan(anchor: RetrievedChunk, store: EvidenceStore): AnchorNeighborPlan {
-  const chunkIndex = anchor.metadata.chunkIndex;
-  const tableId = anchor.tableId ?? null;
-  const rowIndex = anchor.rowIndex ?? null;
-  if (anchor.chunkType === "table_row") {
-    if (typeof tableId === "string" && tableId.length > 0 && typeof rowIndex === "number") {
-      const table = store.getTable(tableId);
-      const dataRowCount =
-        table === null ? Number.POSITIVE_INFINITY : Math.max(0, table.nRows - table.headerRows);
-      const smallTable = dataRowCount <= RETRIEVAL_POLICY.smallTableMaxRows;
-      const window = smallTable
-        ? RETRIEVAL_POLICY.smallTableMaxRows
-        : RETRIEVAL_POLICY.neighborWindow;
-      return {
-        anchor,
-        adjacent: store.getTableRowChunks(tableId, rowIndex, window),
-        kind: "neighbor_table_row",
-        perAnchorLimit: smallTable
-          ? RETRIEVAL_POLICY.smallTableMaxRows
-          : RETRIEVAL_POLICY.neighborPerAnchor,
-        smallTableExpansion: smallTable,
-      };
-    }
-    return {
-      anchor,
-      adjacent: [],
-      kind: "neighbor_chunk",
-      perAnchorLimit: RETRIEVAL_POLICY.neighborPerAnchor,
-      smallTableExpansion: false,
-    };
-  }
-  return {
-    anchor,
-    adjacent: store
-      .getAdjacentChunks(anchor.documentId, chunkIndex, RETRIEVAL_POLICY.neighborWindow)
-      .filter((chunk) => neighborMatchesAnchor(anchor, chunk)),
-    kind: "neighbor_chunk",
-    perAnchorLimit: RETRIEVAL_POLICY.neighborPerAnchor,
-    smallTableExpansion: false,
-  };
-}
-
 export function collectNeighbors(input: CollectNeighborsInput): RetrievedChunk[] {
   const { anchors, store, filters, excludedIds, metadataDocumentIds } = input;
   if (anchors.length === 0) return [];
@@ -117,8 +80,98 @@ export function collectNeighbors(input: CollectNeighborsInput): RetrievedChunk[]
     const anchorKey = neighborContentKey(anchor);
     if (anchorKey !== null) seenContent.add(anchorKey);
   }
+
+  const neededTableIds = new Set<string>();
+  for (const anchor of anchors) {
+    if (anchor.chunkType !== "table_row") continue;
+    const tableId = anchor.tableId ?? null;
+    const rowIndex = anchor.rowIndex ?? null;
+    if (typeof tableId === "string" && tableId.length > 0 && typeof rowIndex === "number") {
+      neededTableIds.add(tableId);
+    }
+  }
+  const tablesById = new Map<string, { nRows: number; headerRows: number }>();
+  if (neededTableIds.size > 0) {
+    for (const table of store.getTablesByIds([...neededTableIds])) {
+      tablesById.set(table.id, table);
+    }
+  }
+
+  const tableRowRequests: TableRowChunkRequest[] = [];
+  const tableRowAnchorIndexes: number[] = [];
+  const adjacentRequests: AdjacentChunkRequest[] = [];
+  const adjacentAnchorIndexes: number[] = [];
+  const plans: AnchorNeighborPlan[] = anchors.map((anchor, anchorIndex) => {
+    if (anchor.chunkType === "table_row") {
+      const tableId = anchor.tableId ?? null;
+      const rowIndex = anchor.rowIndex ?? null;
+      if (typeof tableId === "string" && tableId.length > 0 && typeof rowIndex === "number") {
+        const table = tablesById.get(tableId) ?? null;
+        const dataRowCount =
+          table === null ? Number.POSITIVE_INFINITY : Math.max(0, table.nRows - table.headerRows);
+        const smallTable = dataRowCount <= RETRIEVAL_POLICY.smallTableMaxRows;
+        const window = smallTable
+          ? RETRIEVAL_POLICY.smallTableMaxRows
+          : RETRIEVAL_POLICY.neighborWindow;
+        tableRowRequests.push({ tableId, rowIndex, window });
+        tableRowAnchorIndexes.push(anchorIndex);
+        return {
+          anchor,
+          adjacent: [],
+          kind: "neighbor_table_row",
+          perAnchorLimit: smallTable
+            ? RETRIEVAL_POLICY.smallTableMaxRows
+            : RETRIEVAL_POLICY.neighborPerAnchor,
+          smallTableExpansion: smallTable,
+        };
+      }
+      return {
+        anchor,
+        adjacent: [],
+        kind: "neighbor_chunk",
+        perAnchorLimit: RETRIEVAL_POLICY.neighborPerAnchor,
+        smallTableExpansion: false,
+      };
+    }
+    adjacentRequests.push({
+      documentId: anchor.documentId,
+      chunkIndex: anchor.metadata.chunkIndex,
+      window: RETRIEVAL_POLICY.neighborWindow,
+    });
+    adjacentAnchorIndexes.push(anchorIndex);
+    return {
+      anchor,
+      adjacent: [],
+      kind: "neighbor_chunk",
+      perAnchorLimit: RETRIEVAL_POLICY.neighborPerAnchor,
+      smallTableExpansion: false,
+    };
+  });
+
+  if (tableRowRequests.length > 0) {
+    const batches = store.getTableRowChunksBatch(tableRowRequests);
+    for (let index = 0; index < tableRowAnchorIndexes.length; index += 1) {
+      const anchorIndex = tableRowAnchorIndexes[index];
+      if (anchorIndex === undefined) continue;
+      const plan = plans[anchorIndex];
+      if (plan === undefined) continue;
+      plan.adjacent = batches[index] ?? [];
+    }
+  }
+  if (adjacentRequests.length > 0) {
+    const batches = store.getAdjacentChunksBatch(adjacentRequests);
+    for (let index = 0; index < adjacentAnchorIndexes.length; index += 1) {
+      const anchorIndex = adjacentAnchorIndexes[index];
+      if (anchorIndex === undefined) continue;
+      const plan = plans[anchorIndex];
+      if (plan === undefined) continue;
+      plan.adjacent = (batches[index] ?? []).filter((chunk) =>
+        neighborMatchesAnchor(plan.anchor, chunk),
+      );
+    }
+  }
+
   let total = 0;
-  const plans = anchors.map((anchor) => buildAnchorPlan(anchor, store));
   const states = plans.map((plan) => ({ plan, cursor: 0, added: 0 }));
 
   const addNeighbors = (state: (typeof states)[number], maxAdded: number): void => {

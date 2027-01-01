@@ -1,11 +1,11 @@
-import { InvalidArgumentError } from "../errors.js";
 import type {
   IngestReport,
   JobCancelOutcome,
   JobRetryOutcome,
   JobSnapshot,
   WaitForJobOptions,
-} from "../models.js";
+} from "../contracts/jobs.js";
+import { InvalidArgumentError } from "../errors.js";
 import { validateWaitOptions } from "./job-data.js";
 
 interface OpenAwareService {

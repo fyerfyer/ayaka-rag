@@ -1,16 +1,16 @@
-import { IndexNotReadyError, StorageError } from "../errors.js";
 import type {
   Citation,
   CitationLocator,
   CitationSource,
-  Document,
   EvidenceItem,
   EvidenceRelation,
   EvidenceScores,
   MediaReference,
-  RetrievedChunk,
-} from "../models.js";
-import type { EvidenceStore } from "../storage/evidence-store.js";
+} from "../contracts/retrieval.js";
+import type { Chunk, RetrievedChunk } from "../domain/chunks.js";
+import type { StoredDocument } from "../domain/documents.js";
+import { IndexNotReadyError, StorageError } from "../errors.js";
+import type { EvidenceStore } from "../storage/evidence/index.js";
 import type { FusedHit } from "./fusion.js";
 import { isRecord } from "./search-validation.js";
 
@@ -72,7 +72,7 @@ export function relationFromChunk(chunk: RetrievedChunk): EvidenceRelation | und
 
 export function toEvidenceItem(
   chunk: RetrievedChunk,
-  document: Document,
+  document: StoredDocument,
   relation?: EvidenceRelation,
 ): EvidenceItem {
   const source: CitationSource = {
@@ -132,14 +132,42 @@ export function toEvidenceItem(
 export function materializeRetrievedChunks(
   store: EvidenceStore,
   fusedHits: FusedHit[],
-  documentCache: Map<string, Document>,
+  documentCache: Map<string, StoredDocument>,
+  chunkCache?: Map<string, Chunk>,
 ): RetrievedChunk[] {
   if (fusedHits.length === 0) return [];
-  const chunks = store.getChunksByIds(fusedHits.map((hit) => hit.chunkId));
-  const chunkById = new Map(chunks.map((chunk) => [chunk.id, chunk]));
+  const chunksById = chunkCache ?? new Map<string, Chunk>();
+  const missingChunkIds: string[] = [];
+  const seenMissingChunkIds = new Set<string>();
+  for (const fusedHit of fusedHits) {
+    if (chunksById.has(fusedHit.chunkId)) continue;
+    if (seenMissingChunkIds.has(fusedHit.chunkId)) continue;
+    seenMissingChunkIds.add(fusedHit.chunkId);
+    missingChunkIds.push(fusedHit.chunkId);
+  }
+  if (missingChunkIds.length > 0) {
+    for (const chunk of store.getChunksByIds(missingChunkIds)) {
+      chunksById.set(chunk.id, chunk);
+    }
+  }
+  const missingDocumentIds: string[] = [];
+  const seenMissingDocumentIds = new Set<string>();
+  for (const fusedHit of fusedHits) {
+    const chunk = chunksById.get(fusedHit.chunkId);
+    if (chunk === undefined) continue;
+    if (documentCache.has(chunk.documentId)) continue;
+    if (seenMissingDocumentIds.has(chunk.documentId)) continue;
+    seenMissingDocumentIds.add(chunk.documentId);
+    missingDocumentIds.push(chunk.documentId);
+  }
+  if (missingDocumentIds.length > 0) {
+    for (const document of store.getDocumentsByIds(missingDocumentIds)) {
+      documentCache.set(document.id, document);
+    }
+  }
   const retrieved: RetrievedChunk[] = [];
   for (const fusedHit of fusedHits) {
-    const chunk = chunkById.get(fusedHit.chunkId);
+    const chunk = chunksById.get(fusedHit.chunkId);
     if (chunk === undefined) {
       throw new IndexNotReadyError(
         `Fused chunk ${fusedHit.chunkId} is missing from the canonical store; rebuild the index`,
@@ -147,14 +175,10 @@ export function materializeRetrievedChunks(
       );
     }
     if (!documentCache.has(chunk.documentId)) {
-      const document = store.getDocument(chunk.documentId);
-      if (document === null) {
-        throw new IndexNotReadyError(
-          `Chunk ${chunk.id} references missing document ${chunk.documentId}; rebuild the index`,
-          { code: "index_stale" },
-        );
-      }
-      documentCache.set(chunk.documentId, document);
+      throw new IndexNotReadyError(
+        `Chunk ${chunk.id} references missing document ${chunk.documentId}; rebuild the index`,
+        { code: "index_stale" },
+      );
     }
     retrieved.push({
       rank: retrieved.length + 1,
