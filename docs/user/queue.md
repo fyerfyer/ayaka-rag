@@ -1,6 +1,6 @@
 # 入库任务与自动持久化（SDK 内置 SQLite 队列）
 
-ayaka-rag 是轻量、可嵌入的 RAG SDK：用户只配置 RAG 参数（`embedding`/`mineru`/`qdrant`/`retrieval`/`ingest`），调用 `Rag.open()`、`submitDocuments()`、`search()`、`status()`、`close()`（以及文档生命周期/回解/修复 API `listDocuments/getDocument/deleteDocuments/getTable/getMedia/repairIndex`）。入库任务默认持久化在 `<dataDir>/ayaka.sqlite3` 的 `ingest_jobs` 表（schema v4），由完全自动的进程内 worker 执行；**不需要也不提供**公开 worker API/配置、独立 worker 进程、CLI、队列 driver 选择或自定义任务 ID。`Rag.open` 不联网、不启动 worker、不创建定时器；首次 `submitDocuments()` 懒启动内部 worker。
+ayaka-rag 是轻量、可嵌入的 RAG SDK：用户只配置 RAG 参数（`embedding`/`mineru`/`qdrant`/`retrieval`/`ingest`），调用 `Rag.open()`、`submitDocuments()`、`search()`、`status()`、`close()`（以及文档生命周期/回解/修复 API `listDocuments/getDocument/deleteDocuments/getTable/getMedia/repairIndex`）。入库任务默认持久化在 `<dataDir>/ayaka.sqlite3` 的 `ingest_jobs` 表（schema v5），由完全自动的进程内 worker 执行；**不需要也不提供**公开 worker API/配置、独立 worker 进程、CLI、队列 driver 选择或自定义任务 ID。`Rag.open` 不联网、不启动 worker、不创建定时器；首次 `submitDocuments()` 懒启动内部 worker。
 
 > 公开 API 不提供 `Rag.addDocuments`。入库唯一公开入口是 `submitDocuments()` + `JobHandle`（`snapshot/wait/cancel/retry`）。`JobHandle` 只能由 `submitDocuments()` 返回，直接 `new JobHandle(...)` 会抛 `InvalidArgumentError`（constructor 需内部 token）。`JobHandle.id` 为内部自动生成的 `job-<uuid>`（只读），不接受用户指定或用于跨重启取回句柄。
 
@@ -189,30 +189,16 @@ v0.1 不暴露队列调参字段；`RagConfig` 传入未知字段（包括旧的
 | `AyakaRagError` | `closed` | `Rag.close()` 后（含排空期间）调用 `submitDocuments/listDocuments/getDocument/deleteDocuments/getTable/getMedia/repairIndex/search/status` 或 `JobHandle` 方法 | 不重试 |
 | `StorageError` | `sqlite_error` / `schema_mismatch` / `lock_error` / `lock_release_failed` / `artifact_error` | SQLite/迁移/锁文件/锁释放/artifact 读写清理失败；schema 高于支持版本 fail fast | 不重试（`schema_mismatch` 在队列内永久失败） |
 
-- 配置/参数错误在 `Rag.open`、`submitDocuments`、`wait` 等入口 fail fast，不创建坏任务、不发起网络；`deleteDocuments` 参数非法同样 fail fast，写入冲突抛 `IngestLockedError`；错误类与稳定 code 通过公开包导出类型与 API 文档说明。`status().issues` 为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`），`CONTRACT_VERSION="4"`。
+- 配置/参数错误在 `Rag.open`、`submitDocuments`、`wait` 等入口 fail fast，不创建坏任务、不发起网络；`deleteDocuments` 参数非法同样 fail fast，写入冲突抛 `IngestLockedError`；错误类与稳定 code 通过公开包导出类型与 API 文档说明。`status().issues` 为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`），`CONTRACT_VERSION="5"`。
 
-## 9. Schema v4 与回滚
+## 9. Schema v5 与回滚
 
-- 当前 `SCHEMA_VERSION = 4`：migration v2 追加 `ingest_jobs` 表与索引 `idx_ingest_jobs_ready(state, run_at, seq)`、`idx_ingest_jobs_retention(state, seq)`；migration v3 为 `documents` 增加 `version INTEGER NOT NULL DEFAULT 1` 并创建 `idx_documents_source_path` 索引；migration v4 为 `documents` 增加 `user_metadata_json TEXT NOT NULL DEFAULT '{}'`；v1 canonical/FTS/manifest 结构与 v2 队列表保持兼容。
-- 打开 v0/v1/v2/v3 数据库时在事务中按序迁移到 v4（已有 canonical/FTS/manifest/`ingest_jobs` 数据保留，旧文档 `version=1`、`userMetadata={}`）；若 `PRAGMA user_version > 4`（更新代码创建的库），`Rag.open` fail fast 抛 `StorageError(code="schema_mismatch")`，不修改 schema。
+- 当前 `SCHEMA_VERSION = 5`：migration v2 追加 `ingest_jobs` 表与索引 `idx_ingest_jobs_ready(state, run_at, seq)`、`idx_ingest_jobs_retention(state, seq)`；migration v3 为 `documents` 增加 `version INTEGER NOT NULL DEFAULT 1` 并创建 `idx_documents_source_path` 索引；migration v4 为 `documents` 增加 `user_metadata_json TEXT NOT NULL DEFAULT '{}'`；migration v5 增加增量维护所需的词法投影 rowid 映射/计数、按文档摘要与投影聚合状态表与邻接/文档级索引（移除重复索引），并在同一事务内重建词法投影、回填状态、更新已有 manifest 的 `corpusHash`/`chunkHash`/`denseTextHash`/`indexVersion`（保留原 `builtAt`/`counts`）。v1 canonical/FTS/manifest 结构与 v2 队列表保持兼容。
+- 打开 v0/v1/v2/v3/v4 数据库时在事务中按序迁移到 v5（已有 canonical/FTS/manifest/`ingest_jobs` 数据保留，旧文档 `version=1`、`userMetadata={}`；v5 迁移无需重新 ingest/embedding 或重建向量）；若 `PRAGMA user_version > 5`（更新代码创建的库），`Rag.open` fail fast 抛 `StorageError(code="schema_mismatch")`，不修改 schema。
 - **升级前备份**：停止所有打开该 `dataDir` 的进程，备份整个 `dataDir`（至少 `ayaka.sqlite3`、`-wal`/`-shm` 若存在，以及 `artifacts`、`cache/submissions` 与配置）。SQLite 运行中热复制可能不一致；优先停进程后复制，或使用 SQLite 备份 API/`VACUUM INTO`。不要删除 `.rag.lock`/`.ingest.lock` 来绕过占用；正常 `Rag.close()` 会释放锁。
-- **回滚到只认识 schema v3 的旧版本代码**（不推荐；旧代码无法打开 v4 库，会抛 `schema_mismatch`）：
-  1. 停止所有 `ayaka-rag` 进程；
-  2. 优先恢复升级前备份；
-  3. 或手工在 `ayaka.sqlite3` 执行（先备份；会丢失 v4 新增的 user metadata）：
-     ```sql
-     ALTER TABLE documents DROP COLUMN user_metadata_json;
-     PRAGMA user_version = 3;
-     ```
-     如需继续回滚到只认识 v2 的旧代码，再执行：
-     ```sql
-     DROP INDEX IF EXISTS idx_documents_source_path;
-     ALTER TABLE documents DROP COLUMN version;
-     PRAGMA user_version = 2;
-     ```
-     回滚到 v1 再执行 v2 回滚（`DROP TABLE IF EXISTS ingest_jobs; DROP INDEX ...; PRAGMA user_version = 1;`）。`Rag.open` 只向前迁移，不自动降级。
-- 迁移失败（例如 SQL 错误）会在事务中回滚并抛 `StorageError`，不会留下半迁移 schema。
-- 旧 schema v0/v1/v2/v3 数据仍可通过当前版本升级；不要同时运行支持不同 schema 版本的进程写同一 `dataDir`。
+- **回滚旧版本代码**（不推荐；旧代码无法打开 v5 库，会抛 `schema_mismatch`）：停止所有 `ayaka-rag` 进程并恢复升级前备份，或删除 `dataDir` 后重新入库；v5 改变了内部 manifest 摘要并新增投影/状态表，不支持手工降级。`Rag.open` 只向前迁移，不自动降级。
+- 迁移失败（例如 SQL 错误或约束失败）会在单个事务中回滚并抛 `StorageError(code="sqlite_error")`，schema/数据/投影/manifest 保持迁移前状态，不会留下半迁移 schema。
+- 旧 schema v0/v1/v2/v3/v4 数据仍可通过当前版本升级；不要同时运行支持不同 schema 版本的进程写同一 `dataDir`。
 
 ## 10. 限制
 

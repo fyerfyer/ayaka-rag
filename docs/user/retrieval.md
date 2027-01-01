@@ -1,6 +1,6 @@
 # 检索、过滤、取消与关闭行为
 
-`search(query, opts?)` 返回带 citation 的结构化 `SearchResult`（`CONTRACT_VERSION="4"`）。当前 schema 为 v4（新增 `documents.user_metadata_json`）。
+`search(query, opts?)` 返回带 citation 的结构化 `SearchResult`（`CONTRACT_VERSION="5"`）。当前 SQLite schema 为 v5（在 v4 的 `documents.user_metadata_json` 基础上增加增量维护的投影/摘要状态与索引，不改变公开检索契约）。
 
 ## 1. SearchOptions
 
@@ -39,7 +39,7 @@ const result = await rag.search("what is the refund policy?", {
 - 首次 `search()`（或进程内首次遇到某个 `manifest.indexVersion`）执行完整深度校验：manifest、corpus/chunk/dense-text hashes、index 兼容性（embedding model/normalize/`maxInputChars`/`queryPrefix`/`documentPrefix`、chunking/projection/vectorStore；旧 manifest 缺新字段按默认 `maxInputChars=12000` 与空前缀解释）、lexical projection、manifest counts、vector store count。`chunkingHash` 包含 segmentation 语义版本（当前 3）与 embedding surface 语义版本（当前 2），旧分块语义建立的索引会报 `IndexNotReadyError(code="index_stale")`，需重新入库。
 - 同一 `manifest.indexVersion` 的后续 `search()` 只做 O(1) manifest 读取，不重复全库 hash 扫描、COUNT 或 `vectorStore.count()` 网络调用。
 - 入库、同路径替换、`deleteDocuments()` 等变更都会写入新的 `manifest.indexVersion`，下一次 `search()` 自动重新深度校验；校验失败不会被缓存，下一次会重试。
-- `status()` 始终执行深度校验并读取 vector store count；`status().issues` 为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`），`message` 为人类可读文案。索引是进程内单写者假设：如果绕过 SDK 直接篡改 SQLite 而不改变 manifest，`search()` 缓存不会察觉，需通过 `status()` 或重新 `Rag.open()` 暴露。
+- `status()` 始终执行深度校验并读取 vector store count；返回精简摘要 `KBStatus`（`state`/`issues`/`dataDir`/`indexVersion`/`builtAt`/`counts`/`configuration`/`vectorStore`，不暴露内部 manifest；`configuration.embedding` 含 `model`/`dimension`/`normalize`/`maxInputChars`/`queryPrefix`/`documentPrefix`）。`status().issues` 为 `{ code, message }[]`（稳定 `KBStatusIssueCode`：`manifest_missing`/`no_chunks`/`index_stale`/`projection_missing`/`vector_count_mismatch`/`vector_store_unavailable`），`message` 为人类可读文案。索引是进程内单写者假设：如果绕过 SDK 直接篡改 SQLite 而不改变 manifest，`search()` 缓存不会察觉，需通过 `status()` 或重新 `Rag.open()` 暴露。
 
 ### `Citation.source.uri` 隐私与可移植性边界
 
@@ -85,9 +85,9 @@ const rag = await Rag.open({
 ```
 
 - `embedding.queryPrefix` / `documentPrefix` 为可选字符串（默认 `""`，保留原样不 trim）。入库与 `repairIndex()` 使用 document 前缀，查询使用 query 前缀；请求 `input` 为 `prefix + 原文.slice(0, maxInputChars)`（先截断原文再拼 prefix，prefix 不计入 `maxInputChars`）。`EmbeddingClient.embed(texts)` 保留 document 语义。
-- `embedding.maxInputChars` / `queryPrefix` / `documentPrefix` 会记录在 `IndexManifest.embedding` 中并参与索引兼容检查；对已有索引修改任一配置后，`status()` 报 `not_ready`，`search()`/`submitDocuments()`/`repairIndex()` 显式抛 `IndexNotReadyError(code="index_stale")`，需重新入库（旧 manifest 缺字段按默认值解释）。
+- `embedding.maxInputChars` / `queryPrefix` / `documentPrefix` 会记录在索引元数据中并参与索引兼容检查；对已有索引修改任一配置后，`status()` 报 `not_ready`，`search()`/`submitDocuments()`/`repairIndex()` 显式抛 `IndexNotReadyError(code="index_stale")`，需重新入库（旧 manifest 缺字段按默认值解释）。
 - `rerank.model` 可选非空字符串；配置后 `/rerank` 请求体包含 `model`，否则保持 `{ query, texts, truncate: true }`。rerank model 不参与索引兼容性检查。
 - `rerank.maxCandidates` 默认 `64`（范围 1..100）；默认 lexical/dense 通道深度与 fusion 候选深度也至少为 64，且会随 `topK`/`maxCandidates` 提高。rerank 输入文本策略：含 exact identifier 的查询始终带文档 metadata（`title`/`filename`/`sectionPath`/正文）；语义查询若正文对查询 token 的 lexical coverage 低于 `0.40` 也带 metadata，否则只发送正文。metadata 文本超过 `maxTextChars` 时回退为不含 filename 的 `title` + `sectionPath` + 正文并截断；纯正文文本同样按 `maxTextChars` 截断。
 - 检索 context 最多 14 个 chunks，每个查询最多 6 个 neighbor chunks；text/image neighbor 与 hits 及已选 neighbor 做规范化内容去重（仅标点/引号/空白差异视为重复）；非小表 anchor 第一轮按 rank 各取最多 1 个 neighbor，轮转后再补第 2 个（小表 table_row 首轮继续按 rank 补齐同表剩余行）。文本 anchor 的紧邻前一个同文档文本 chunk 即使属于不同 section，只要 trim 后长度 ≥ 20 且通过 filters/budget，就可作为 `neighbor_chunk` 进入 context（`table_row` 仍仅使用同表相邻行：小表 ≤16 data rows 命中时在 neighbor 预算内按 anchor rank 顺序优先补齐同表剩余行，大表保持相邻 1 行/每 anchor 最多 2 个）。
 - 前 `topK` 的 `hits` 选择对同一逻辑表组（canonical caption + section + 表结构 + header labels 相同的重复版本表归并；无 caption/header labels 时按 tableId）的 `table_row` 设上限 2（按排名顺序选取，超出的行保留为溢出候选；只有当非溢出候选不足以填满 `topK` 时才按原顺序回填；返回结果始终是原候选顺序的稳定子序列）；`table_schema`/`table_cell`/text/image 及其他表不受此上限影响。
-- 公开面：`RetrievedChunk` / `IngestEvent` 不再从包入口导出；`JobHandle` 只能由 `submitDocuments()` 返回（直接 `new JobHandle(...)` 运行时抛 `InvalidArgumentError`）；`Rag.open(config, deps?)` 只接受两个参数，运行时第三参数被忽略。
+- 公开面（contract v5）：根入口只导出策展 SDK API 与公共契约类型，不再导出 `Chunk`/`Page`/`Block`/`ImageAsset`/`IndexManifest`/`IndexProjectionInfo`/`RetrievedChunk`/`IngestEvent`/`AddDocumentsOptions` 及 adapter SPI 类型；`Parser`/`VectorStore` 等 SPI 类型从子路径 `ayaka-rag/adapters` 导入。`EvidenceItem.chunkType` 类型为 `ChunkType`，`EvidenceItem.scores`（含 `channels`）必填；`Citation.source` 的 `uri`/`filename`/`contentHash`/`version` 必填，`parserVersion` 可选；`SearchOptions.onTrace` 可返回 `void` 或 `Promise<void>`；公开 `Document` 不包含 `parserFingerprint`/`normalizerVersion`/`metadata`。`JobHandle` 只能由 `submitDocuments()` 返回（直接 `new JobHandle(...)` 运行时抛 `InvalidArgumentError`）；`Rag.open(config, deps?)` 只接受两个参数，运行时第三参数被忽略。
